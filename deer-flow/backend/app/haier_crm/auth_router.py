@@ -348,6 +348,25 @@ def _wants_json(request: Request) -> bool:
     return "application/json" in accept or "application/json" in content_type
 
 
+def _has_explicit_fixed_public_base() -> bool:
+    """判断是否配置了「显式具体」的公共基地址（非空、非 ``auto``、非回环/通配主机）。
+
+    用于决定认证链路中 ``redirect_uri`` 是否应固定采用配置值为权威值（不再信任请求头推导）。
+    """
+    from app.haier_crm.provider import _allow_loopback_public_url, _clean_non_placeholder, is_loopback_or_wildcard_host
+
+    for env_name in ("HAIER_AUTH_PUBLIC_BASE_URL", "HAIER_IAM_REDIRECT_URI", "HAIER_SSO_REDIRECT_URI"):
+        raw = _clean_non_placeholder(os.getenv(env_name))
+        if not raw or raw.lower() == "auto":
+            continue
+        if raw.startswith(("http://", "https://")):
+            host = urlsplit(raw).hostname or ""
+            if host and is_loopback_or_wildcard_host(host) and not _allow_loopback_public_url():
+                continue
+        return True
+    return False
+
+
 def _render_html_page(*, title: str, heading: str, body_html: str, status_code: int = 200) -> HTMLResponse:
     """渲染零缓存、自适应飞书移动端/桌面端 Webview 的简体中文安全认证页面。"""
     safe_title = html.escape(title)
@@ -483,10 +502,14 @@ async def haier_auth_login(
     from app.haier_crm.provider import get_token_provider
 
     provider = get_token_provider()
+    # 权威优先：仅当配置了「显式具体」公共基地址（非空、非 auto、非回环）时，一律以其
+    # 为准，绝不从请求头 Host / X-Forwarded-Host 推导，避免用户经由 VPN / 反向代理 /
+    # 旧书签等入口访问时 redirect_uri 被污染成不可达地址（如 192.168.110.190）。
+    # 若配置为 "auto" 或完全未配置，则保留按实际请求源推导的灵活语义。
     effective_redirect_uri = ""
-    if provider.has_explicit_non_loopback_redirect_uri():
+    if _has_explicit_fixed_public_base():
         effective_redirect_uri = provider.resolve_redirect_uri()
-    else:
+    if not effective_redirect_uri:
         request_origin = derive_request_public_base_url(request)
         if request_origin:
             effective_redirect_uri = f"{request_origin}/api/haier-auth/callback"
@@ -648,11 +671,19 @@ async def haier_auth_oauth_callback(
     from app.haier_crm.provider import get_token_provider
 
     provider = get_token_provider()
+    # redirect_uri 一致性：优先使用 login 阶段已固定在票据上的值；
+    # 其次若配置了显式具体公共基地址则以其为权威值；
+    # 最后才回退到请求头推导（与 login 阶段保持同一优先级语义）。
     pinned_redirect = claims.pinned_redirect_uri
-    if not pinned_redirect and not provider.has_explicit_non_loopback_redirect_uri():
-        req_origin = derive_request_public_base_url(request)
-        if req_origin:
-            pinned_redirect = f"{req_origin}/api/haier-auth/callback"
+    if not pinned_redirect:
+        if _has_explicit_fixed_public_base():
+            pinned_redirect = provider.resolve_redirect_uri()
+        if not pinned_redirect:
+            req_origin = derive_request_public_base_url(request)
+            if req_origin:
+                pinned_redirect = f"{req_origin}/api/haier-auth/callback"
+            else:
+                pinned_redirect = provider.resolve_redirect_uri()
 
     secret = None
     if code.strip():

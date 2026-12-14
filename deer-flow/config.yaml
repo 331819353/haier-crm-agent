@@ -172,8 +172,6 @@ channel_connections:
   notification_locale: zh-CN
 
 channels:
-  langgraph_url: http://127.0.0.1:8001/api
-  gateway_url: http://127.0.0.1:8001
   inbound_queue_maxsize: 1000
   max_concurrency: 5
   shutdown_grace_period_seconds: 3
