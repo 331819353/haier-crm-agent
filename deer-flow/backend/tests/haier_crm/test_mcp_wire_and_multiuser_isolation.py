@@ -23,7 +23,7 @@ from .conftest import (
     make_test_jwt,
 )
 
-DEERFLOW_ROOT = Path("/Users/susan/Documents/FeiShuRobot/deer-flow")
+DEERFLOW_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _discover_haier_mcp_tools() -> list[BaseTool]:

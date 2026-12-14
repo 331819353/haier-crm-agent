@@ -22,7 +22,7 @@ from .conftest import (
     make_test_jwt,
 )
 
-REPO_ROOT = Path("/Users/susan/Documents/FeiShuRobot")
+REPO_ROOT = Path(__file__).resolve().parents[4]
 DEERFLOW_ROOT = REPO_ROOT / "deer-flow"
 
 # 使用 Unicode 转义表示严格仅属于繁体中文的常用技术字集，确保测试源码自身亦保持 100% 简体中文
@@ -1909,6 +1909,87 @@ en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
             assert len(exchanged_payloads) == 2
             assert exchanged_payloads[0]["redirect_uri"] == "http://10.138.20.55:8001/api/haier-auth/callback"
             assert exchanged_payloads[1]["redirect_uri"] == "https://crm-agent.haier.net/api/haier-auth/callback"
+        finally:
+            with contextlib.suppress(Exception):
+                server.shutdown()
+                server.server_close()
+
+    @pytest.mark.asyncio
+    async def test_explicit_public_base_url_is_authoritative_and_never_polluted_by_request_host_headers(
+        self,
+        monkeypatch,
+    ):
+        """回归验证 a60168a：配置了显式非回环公共基地址时，任意 Host（含内网 IP 或伪造代理头）均不得污染 redirect_uri。"""
+        import contextlib
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlparse
+
+        from app.haier_crm import get_token_vault, issue_haier_auth_ticket
+
+        exchanged_payloads: list[dict[str, Any]] = []
+        jwt_fixed = make_test_jwt(sub="H_AUTHORITATIVE_BASE", exp_offset_seconds=3600)
+
+        class _AuthoritativeIAMAHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                exchanged_payloads.append(json.loads(self.rfile.read(length).decode("utf-8")))
+                resp_bytes = json.dumps(
+                    {"resultCode": "0", "data": {"access_token": jwt_fixed}},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(resp_bytes)))
+                self.end_headers()
+                self.wfile.write(resp_bytes)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _AuthoritativeIAMAHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        try:
+            monkeypatch.setenv("HAIER_IAM_HOST", f"http://127.0.0.1:{port}")
+            monkeypatch.setenv("HAIER_IAM_CLIENT_ID", "iam_auth_fixed_cid")
+            monkeypatch.setenv("HAIER_IAM_CLIENT_SECRET", f"iam_auth_fixed_sec_{uuid.uuid4().hex}")
+            monkeypatch.setenv("HAIER_AUTH_PUBLIC_BASE_URL", "https://crm-gateway.haier.net")
+
+            import app.gateway.app as gateway_app_mod
+
+            fastapi_app = gateway_app_mod.create_app()
+            transport = httpx.ASGITransport(app=fastapi_app)
+
+            ticket = issue_haier_auth_ticket("ou_fixed_base_user", "req_fixed_base")
+            async with httpx.AsyncClient(transport=transport, base_url="http://192.168.110.190:8001") as client:
+                r_login = await client.get(
+                    f"/api/haier-auth/login?ticket={ticket}",
+                    headers={
+                        "X-Forwarded-Proto": "http",
+                        "X-Forwarded-Host": "untrusted-bookmark.example.com:8358",
+                    },
+                    follow_redirects=False,
+                )
+                assert r_login.status_code == 302
+                loc = urlparse(r_login.headers["location"])
+                qs = parse_qs(loc.query)
+                assert qs["redirect_uri"] == ["https://crm-gateway.haier.net/api/haier-auth/callback"]
+
+                r_cb = await client.get(
+                    "/api/haier-auth/callback",
+                    params={"code": "code_authoritative", "state": ticket},
+                    headers={
+                        "Accept": "application/json",
+                        "X-Forwarded-Host": "untrusted-bookmark.example.com:8358",
+                    },
+                )
+                assert r_cb.status_code == 200
+                assert get_token_vault().get_secret("ou_fixed_base_user").get_secret_value() == jwt_fixed
+
+            assert len(exchanged_payloads) == 1
+            assert exchanged_payloads[0]["redirect_uri"] == "https://crm-gateway.haier.net/api/haier-auth/callback"
         finally:
             with contextlib.suppress(Exception):
                 server.shutdown()
