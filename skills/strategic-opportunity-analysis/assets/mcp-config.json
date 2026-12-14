@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "opportunity": {
+      "url": "https://pregecrm.haier.net/crm-mcp-server/mcp",
+      "headers": {
+        "Authorization": "Bearer <海尔单点登录token，运行时注入，严禁落盘>"
+      }
+    }
+  }
+}

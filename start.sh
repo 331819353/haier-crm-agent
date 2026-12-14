@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# =============================================================================
+# 海尔政企 CRM 战略商机智能分析飞书机器人 — 一键启动脚本
+# 启动 DeerFlow v2.3 网关服务 + 内嵌飞书长连接机器人通道
+# =============================================================================
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEERFLOW_DIR="${ROOT_DIR}/deer-flow"
+BACKEND_DIR="${DEERFLOW_DIR}/backend"
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH}"
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "❌ 未检测到 uv 工具，请先执行: brew install uv" >&2
+  exit 1
+fi
+
+# 加载项目根目录 .env 配置文件（若存在）
+if [[ -f "${ROOT_DIR}/.env" ]]; then
+  set -a
+  source "${ROOT_DIR}/.env"
+  set +a
+  export DEER_FLOW_ENV_FILE="${ROOT_DIR}/.env"
+else
+  echo "⚠️  未找到 ${ROOT_DIR}/.env，将使用当前终端环境变量（可执行 cp .env.example .env 创建）。"
+fi
+
+if [[ -z "${FEISHU_APP_ID:-}" || -z "${FEISHU_APP_SECRET:-}" ]]; then
+  echo "⚠️  提示：FEISHU_APP_ID 或 FEISHU_APP_SECRET 为空，网关接口仍可启动，飞书长连接通道将在配置凭证后连接。"
+fi
+
+export PYTHONPATH="${BACKEND_DIR}:${PYTHONPATH:-}"
+export DEER_FLOW_PROJECT_ROOT="${DEERFLOW_DIR}"
+export DEER_FLOW_CONFIG_PATH="${DEERFLOW_DIR}/config.yaml"
+export DEER_FLOW_EXTENSIONS_CONFIG_PATH="${DEERFLOW_DIR}/extensions_config.json"
+export DEER_FLOW_DATE_TIMEZONE="${DEER_FLOW_DATE_TIMEZONE:-Asia/Shanghai}"
+
+HOST="${GATEWAY_HOST:-127.0.0.1}"
+PORT="${GATEWAY_PORT:-8001}"
+
+# 关键约束：固定使用单进程（--workers 1）协程并发模式，确保进程内存态凭证保险箱与挂起查询暂存池一致且零落盘
+cd "${DEERFLOW_DIR}"
+
+if [[ "${1:-}" == "--dev" ]]; then
+  echo "🚀 以开发热重载模式启动海尔政企 CRM 飞书智能研判平台 (${HOST}:${PORT}) ..."
+  exec uv run --no-sync --project backend uvicorn app.gateway.app:app \
+    --host "${HOST}" \
+    --port "${PORT}" \
+    --workers 1 \
+    --reload \
+    --reload-dir "${BACKEND_DIR}/app" \
+    --reload-exclude ".deer-flow/*" \
+    --reload-exclude "backend/.deer-flow/*"
+else
+  echo "🚀 启动海尔政企 CRM 飞书智能研判平台 (${HOST}:${PORT}) ..."
+  exec uv run --no-sync --project backend uvicorn app.gateway.app:app \
+    --host "${HOST}" \
+    --port "${PORT}" \
+    --workers 1
+fi

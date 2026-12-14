@@ -1,0 +1,190 @@
+# DeerFlow v2.3.0 运行配置 — 海尔政企 CRM 战略商机智能分析飞书机器人
+# 安全红线（SKILL.md 第 2.1 节）：
+# 严禁在本配置文件中写入任何海尔政企 CRM 单点登录个人 Bearer Token 或真实 API 密钥！
+# 所有个人凭证仅存放于进程运行内存 InMemoryTokenVault 中，并在请求瞬间按发言人动态注入。
+
+config_version: 69
+
+log_level: info
+
+logging:
+  enhance:
+    enabled: false
+    format: text
+
+token_usage:
+  enabled: true
+
+token_budget:
+  enabled: false
+  max_tokens: 200000
+  max_input_tokens: null
+  max_output_tokens: null
+  warn_threshold: 0.8
+  hard_stop_threshold: 1.0
+
+recursion_limit: 100
+max_recursion_limit: 1000
+
+# ============================================================================
+# 大语言模型配置（优先读取 .env 中的海尔 AI 模型网关变量 AI_BASE_URL / AI_API_KEY / AI_BUSINESS_MODEL，
+# 并向下兼容 LLM_* 与 OPENAI_* 环境变量，默认业务模型为 DeepSeek-V4-Flash）
+# ============================================================================
+models:
+  - name: default-llm
+    display_name: 海尔政企战略商机研判大模型（DeepSeek-V4-Flash）
+    use: app.haier_crm.llm:EnvAwareChatOpenAI
+    model: DeepSeek-V4-Flash
+    request_timeout: 600.0
+    max_retries: 2
+    max_tokens: 8192
+    context_window: 128000
+    temperature: 0.2
+    supports_thinking: false
+    supports_vision: false
+
+# ============================================================================
+# 工具注册配置
+# - 海尔政企 CRM Opportunity MCP（按发言人内存凭证实时鉴权，冷启动零静态 Token）
+# - 外部网络公开情报（DuckDuckGo web_search + Jina Reader web_fetch）
+# - 只读文件工具（仅用于读取 /mnt/skills/public/strategic-opportunity-analysis/... 技能参考词库；
+#   HaierComplianceMiddleware 与 Guardrails 已彻底封锁 /mnt/user-data/uploads）
+# ============================================================================
+tool_groups:
+  - name: haier_crm
+  - name: web
+  - name: file:read
+
+tools:
+  - name: opportunity_mcp_query
+    group: haier_crm
+    use: app.haier_crm.mcp_bridge:opportunity_mcp_query_tool
+
+  - name: opportunity_mcp_list_tools
+    group: haier_crm
+    use: app.haier_crm.mcp_bridge:opportunity_mcp_list_tools_tool
+
+  - name: web_search
+    group: web
+    use: deerflow.community.ddg_search.tools:web_search_tool
+    max_results: 8
+
+  - name: web_fetch
+    group: web
+    use: deerflow.community.jina_ai.tools:web_fetch_tool
+    timeout: 15
+
+  - name: read_file
+    group: file:read
+    use: deerflow.sandbox.tools:read_file_tool
+
+  - name: ls
+    group: file:read
+    use: deerflow.sandbox.tools:ls_tool
+
+  - name: glob
+    group: file:read
+    use: deerflow.sandbox.tools:glob_tool
+    max_results: 100
+
+  - name: grep
+    group: file:read
+    use: deerflow.sandbox.tools:grep_tool
+    max_results: 100
+
+tool_search:
+  enabled: false
+  auto_promote_top_k: 3
+
+tool_output:
+  enabled: true
+  externalize_min_chars: 16000
+  preview_head_chars: 2500
+  preview_tail_chars: 1500
+  fallback_max_chars: 30000
+  fallback_head_chars: 8000
+  fallback_tail_chars: 3000
+  storage_subdir: ".tool-results"
+  exempt_tools:
+    - read_file
+    - read_file_tool
+    - opportunity_mcp_query
+
+# ============================================================================
+# 本地沙箱与公共技能挂载配置
+# ============================================================================
+sandbox:
+  use: deerflow.sandbox.local:LocalSandboxProvider
+  prewarm: false
+  prewarm_max_concurrent: 1
+  bash_output_max_chars: 20000
+  read_file_output_max_chars: 50000
+  ls_output_max_chars: 20000
+  bash_command_timeout: 600
+
+skills:
+  container_path: /mnt/skills
+
+skill_scan:
+  enabled: true
+
+title:
+  enabled: true
+  max_words: 6
+  max_chars: 60
+  model_name: null
+
+summarization:
+  enabled: true
+  model_name: null
+  trigger:
+    - type: tokens
+      value: 32000
+  keep:
+    type: messages
+    value: 10
+
+# ============================================================================
+# 安全护栏配置 — 强制落实 SKILL.md 规则 5（禁用本地上传文件枚举与图片读取）
+# ============================================================================
+guardrails:
+  enabled: true
+  fail_closed: true
+  provider:
+    use: deerflow.guardrails.builtin:AllowlistProvider
+    config:
+      denied_tools:
+        - list_uploaded_files
+        - view_image
+        - view_image_tool
+        - bash
+
+authorization:
+  enabled: false
+
+# ============================================================================
+# 即时通讯通道配置 — 飞书官方长连接 + Card Schema 2.0 卡片交互回调
+# ============================================================================
+channel_connections:
+  enabled: false
+  require_bound_identity: false
+  notification_locale: zh-CN
+
+channels:
+  langgraph_url: http://127.0.0.1:8001/api
+  gateway_url: http://127.0.0.1:8001
+  inbound_queue_maxsize: 1000
+  max_concurrency: 5
+  shutdown_grace_period_seconds: 3
+  session:
+    assistant_id: lead_agent
+    context:
+      thinking_enabled: false
+      is_plan_mode: false
+      subagent_enabled: false
+  feishu:
+    enabled: true
+    app_id: $FEISHU_APP_ID
+    app_secret: $FEISHU_APP_SECRET
+    domain: https://open.feishu.cn
+    card_interaction_enabled: true

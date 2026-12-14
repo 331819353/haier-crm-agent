@@ -1,0 +1,21 @@
+{
+  "middlewares": [
+    "app.haier_crm.compliance_middleware:HaierComplianceMiddleware"
+  ],
+  "mcpInterceptors": [
+    "app.haier_crm.mcp_bridge:build_haier_crm_interceptor"
+  ],
+  "mcpServers": {
+    "opportunity": {
+      "enabled": false,
+      "type": "http",
+      "url": "https://pregecrm.haier.net/crm-mcp-server/mcp",
+      "description": "海尔政企 CRM 战略商机唯一内部数据源（默认通过 config.yaml 中的 opportunity_mcp_query 按当前发言用户内存态 Bearer Token 按需直连 Streamable-HTTP MCP，避免无 Token 冷启动探测失败；若服务端允许匿名 tools/list，也可在此启用并由 build_haier_crm_interceptor 动态注入个人凭证）"
+    }
+  },
+  "skills": {
+    "strategic-opportunity-analysis": {
+      "enabled": true
+    }
+  }
+}

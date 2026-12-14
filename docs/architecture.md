@@ -1,0 +1,385 @@
+# 海尔政企 CRM 战略商机智能分析飞书机器人（DeerFlow + MCP）系统架构设计
+
+> **文档版本**：v1.0  
+> **适用技能**：`strategic-opportunity-analysis` (v1.3.0)  
+> **核心底座**：ByteDance DeerFlow + 飞书官方 Python SDK (`lark-oapi`) + 海尔政企 CRM Opportunity MCP (`https://pregecrm.haier.net/crm-mcp-server/mcp`)
+
+---
+
+## 1. 架构目标与核心合规红线
+
+本平台面向**决策领导层（综合视角）**与**授权战略客户经理**，在飞书（单聊与项目/领导群聊）中提供基于「商机 ID」或「客户名称」触发的战略商机分析与定级服务。系统在架构层面强制落实 `strategic-opportunity-analysis/SKILL.md` 的全部安全与数据口径红线：
+
+1. **零持久化单点登录凭证（Zero-Persistence SSO Token）**：
+   - 海尔政企 CRM MCP 服务认证头 `Authorization: Bearer <海尔单点登录token>` 必须在运行时按**当前触发用户（`sender_open_id`）**动态注入。
+   - **绝对禁止**将真实 Token 写入任何磁盘文件（`conf.yaml`、`.env`、`mcp-config.json`）、数据库/Checkpointer、日志/Traceback、LLM 上下文（Prompt / Tool Arguments / State）或机器人回复文本。
+2. **本地上传文件严格屏蔽（数据源屏蔽，Rule 5 & Step 0）**：
+   - 事实依据严格限定为两类：**海尔政企 CRM `opportunity` MCP 内部台账**（唯一内部事实源，通过统一社会信用代码聚合客户名下全量商机）+ **五维外部网络公开情报**（政策、业务、人事、标讯、竞争）。
+   - 飞书接入层、DeerFlow 网关层、Agent 提示词层三道防线联动，**一律拦截、剥离并忽略用户在飞书会话中发送或引用的任何本地文件、图片、音视频及富文本内嵌附件**。
+3. **纯「一话题一会话」多人协同不串台、个人凭证严隔离**：
+   - 全渠道（普通群聊、话题群、单聊）统一采用 **纯「一话题一会话」（Topic-per-Session）** 会话模型：**每一个话题即为一个独立新会话，每一个话题下支持多用户共同交互追问，每个用户均可随时创建新话题发起新商机分析，不再支持通过 `/new` 指令或按钮新建/重置会话**。
+   - 同一话题（`feishu_thread_id` / `root_id`）内领导与客户经理多轮协同追问共享该商机的 DeerFlow 分析上下文，但每次底层调用海尔 CRM MCP 时，**严格使用当前发言人自己的内存态 Token（认证卡片仅点击者本人可见）**，绝不跨用户借用凭证。
+4. **免公网 IP 开箱即用 + 企业级网关可扩展**：
+   - 默认采用 `lark-oapi` **WebSocket 长连接（`lark.ws.Client`）** 同时接收消息事件（`im.message.receive_v1`）与交互卡片回调（`card.action.trigger`），无需公网域名、反向代理或内网穿透；同时保留可选的 **FastAPI Webhook 适配器** 供生产 DMZ 部署切换。
+
+---
+
+## 2. 总体拓扑与数据流架构
+
+```mermaid
+flowchart TB
+    subgraph Feishu["飞书客户端 (单聊 P2P / 群聊 Group Thread)"]
+        U1["授权战略客户经理 (User A)"]
+        U2["决策领导层 (User B)"]
+        CardAuth["Card 2.0 密码掩码认证表单\n(群聊仅本人可见临时卡片 / 私聊卡片)"]
+        CardReport["Card 2.0 商机研判报告卡片\n(流式进度更新 + 口径说明 + 交互按钮)"]
+    end
+
+    subgraph Ingress["飞书接入与安全网关层 (feishu_bridge)"]
+        WS["lark.ws.Client 长连接 / FastAPI Webhook\n(im.message.receive_v1 + card.action.trigger)"]
+        Dedup["EventDeduplicator\n(event_id 内存幂等去重 & <3s 快速响应)"]
+        TokenGuard["PlaintextTokenGuard\n(正则拦截聊天框误发 JWT/Bearer 明文)"]
+        FileShield["LocalFileShield\n(拦截 file/image/media & 剥离 post 附件)"]
+        Router["SessionRouter\n(纯一话题一会话: feishu_thread_id / root_id / msg_id)"]
+    end
+
+    subgraph AuthVault["零持久化认证中心 (auth_vault)"]
+        Provider["HaierTokenProvider (双模可插拔)\nMode A: 企业 SSO/OAuth2 换票\nMode B: 飞书卡片 2.0 表单直填"]
+        Vault["InMemoryTokenVault\n(纯内存 Dict[feishu_open_id, SecretToken]\n绑定 JWT exp / TTL / /logout 瞬时擦除)"]
+        Pending["PendingQueryStore\n(未认证挂起请求队列, 认证后自动续跑)"]
+        Redactor["SensitiveTokenRedactionFilter\n(全局日志/异常堆栈脱敏过滤器)"]
+    end
+
+    subgraph Engine["DeerFlow 智能体运行时与 MCP 注入层 (deerflow_adapter)"]
+        CtxVar["contextvars.ContextVar\n(current_feishu_open_id 协程级上下文绑定)"]
+        Agent["DeerFlow Agent Graph\n(加载 strategic-opportunity-analysis 技能)"]
+        MCPInjector["Per-User MCP Header Injector\n(httpx 传输层实时读取 Vault 注入 Bearer)"]
+        WebSearch["外部公开情报检索工具\n(五维关键词族 + 高/中/低可信度标注)"]
+    end
+
+    subgraph External["内外部数据源"]
+        HaierMCP["海尔政企 CRM MCP Server\nhttps://pregecrm.haier.net/crm-mcp-server/mcp"]
+        Internet["权威公开网络渠道\n(政府网站/官网/巨潮公告/招投标平台等)"]
+    end
+
+    U1 & U2 -->|"消息 / @bot / 卡片交互"| WS
+    WS --> Dedup --> TokenGuard --> FileShield --> Router
+    WS -->|"card.action.trigger"| Provider
+    Provider <--> CardAuth
+    Provider --> Vault
+    Router -->|"无有效 Token 时挂起并推送临时认证卡"| Pending
+    Pending -->|"认证成功自动恢复"| CtxVar
+    Router -->|"已认证: 绑定 sender_open_id + session_id"| CtxVar
+    CtxVar --> Agent
+    Agent --> MCPInjector
+    MCPInjector -.->|"按 ContextVar open_id 实时取票(不经 LLM)"| Vault
+    MCPInjector -->|"Authorization: Bearer <token>"| HaierMCP
+    Agent --> WebSearch --> Internet
+    Agent -->|"Markdown 报告 + 高危预警标识"| CardReport
+    Redactor -.->|"全局拦截 Bearer / eyJ..."| Ingress & Engine
+```
+
+---
+
+## 3. 飞书 `lark-oapi` 接入层设计（长连接优先 + Webhook 可选）
+
+### 3.1 WebSocket 长连接主模式（`FEISHU_TRANSPORT_MODE=ws`，默认）
+
+使用官方 `lark-oapi` SDK 的 `lark.ws.Client` 建立出向加密长连接，单进程即可同时处理消息接收与卡片交互回调：
+
+- **事件分发器构造**：长连接模式下传输层已由飞书服务端完成鉴权与通道加密，`EventDispatcherHandler.builder("", "")` 的 `encrypt_key` 与 `verification_token` 均传空字符串 `""`：
+  - `.register_p2_im_message_receive_v1(on_im_message_receive)`：处理单聊消息与群聊消息。
+  - `.register_p2_card_action_trigger(on_card_action_trigger)`：处理 Card Schema 2.0 表单提交（`form_action_type: "submit"`）及功能按钮点击。
+- **3 秒回调超时防线与异步解耦**：
+  - 飞书要求长连接事件与 `card.action.trigger` 回调必须在 **3 秒内**返回响应（卡片回调需返回 `P2CardActionTriggerResponse`），否则客户端会提示「操作失败」或触发服务端重推。
+  - **幂等去重（`EventDeduplicator`）**：在内存中维护基于 `TTLCache(maxsize=4096, ttl=600)` 的 `header.event_id` 集合，重复投递直接快速返回空成功响应。
+  - **快收慢算**：`on_im_message_receive` 与 `on_card_action_trigger` 仅在 `< 50ms` 内完成参数校验、内存态 Token 写入与 `P2CardActionTriggerResponse`（Toast 提示或原地卡片脱敏替换）返回；耗时的 DeerFlow 商机研判任务通过主事件循环 `asyncio.run_coroutine_threadsafe(..., main_loop)` 投递至后台协程池执行。
+- **启动期机器人身份自发现**：
+  - 服务启动时调用一次 `GET /open-apis/bot/v3/info`（使用 `lark.Client` 的 `BaseRequest`），缓存当前机器人的 `bot_open_id`（`ou_xxx`）。
+  - 在群聊多用户同时被 `@` 的场景下，精确通过 `any(m.id and m.id.open_id == bot_open_id for m in (msg.mentions or []))` 判断是否 `@` 了本机器人，避免误判 `@_user_1` 占位符顺序。
+
+### 3.2 FastAPI Webhook 备选模式（`FEISHU_TRANSPORT_MODE=webhook`）
+
+当生产环境部署在企业 DMZ 网关后且需要多副本水平扩展（注：长连接仅支持单机或官方集群分片限制）时，可通过环境变量一键切换至 FastAPI Webhook 适配器：
+
+- 复用同一个 `EventDispatcherHandler`（此时注入 `FEISHU_ENCRYPT_KEY` 与 `FEISHU_VERIFICATION_TOKEN`），暴露 `POST /feishu/webhook` 路由，将 FastAPI `Request` 的 `headers`、`body` 封装为 `lark_oapi` 请求对象交由 `handler.do(...)` 完成签名校验、AES 解密、`challenge` 握手与回调路由。
+- 注意：切换为多副本模式时，需开启企业负载均衡器的按用户/会话粘性路由，或启用 Mode A 无状态实时换票以维持零落盘约束。
+
+### 3.3 飞书开放平台应用最小权限集（Scopes & Events）
+
+| 类别 | 配置项标识 | 用途说明 |
+| :--- | :--- | :--- |
+| **应用能力** | 机器人（Bot） | 允许入群、单聊收发消息、发送仅特定人可见临时卡片 |
+| **API 权限** | `im:message` / `im:message:send_as_bot` | 发送回复消息、话题回复（`reply_in_thread`）、发送临时卡片（`/ephemeral/v1/send`）与销毁临时卡片（`/ephemeral/v1/delete`） |
+| **API 权限** | `im:message.p2p_msg:readonly` | 接收用户私聊指令与商机查询 |
+| **API 权限** | `im:message.group_at_msg:readonly` | 接收群聊中 `@机器人` 的消息（最小权限原则：不订阅群内非 `@` 闲聊消息） |
+| **API 权限** | `im:message:update` | 通过 `PATCH /open-apis/im/v1/messages/:message_id` 流式刷新共享报告卡片进度 |
+| **可选权限** | `contact:user.employee_id:readonly` | 仅 Mode A 企业 SSO 自动换票模式使用：由飞书 `open_id` 映射海尔员工工号 |
+| **事件订阅** | `im.message.receive_v1` | 选择「使用长连接接收事件」 |
+| **回调订阅** | `card.action.trigger`（卡片回传交互） | 选择「使用长连接接收回调」 |
+
+---
+
+## 4. 海尔单点登录 Token 获取与零持久化安全架构
+
+### 4.1 零持久化四大安全不变量（Security Invariants）
+
+1. **存储零落盘**：Token 仅封装于自定义不可序列化值对象 `SecretToken` 中（重写 `__repr__`、`__str__`、`__reduce__`、`__getstate__`：任何打印统一输出 `"SecretToken(***REDACTED***)"`，任何 `pickle` / `json` 序列化直接抛出 `TypeError("SecretToken serialization is forbidden")`），保存在进程私有内存字典 `InMemoryTokenVault` 中。进程退出或容器重启后内存自动清零。
+2. **大模型上下文零可见（LLM-Blind Injection）**：
+   - LLM **永远不需要也不允许**知晓 Token 的存在。MCP 工具函数签名仅暴露业务查询入参（如 `opportunity_id`、`customer_name`、`credit_code`），不包含任何 `token` 或 `authorization` 参数。
+   - Token 注入点下沉至 **DeerFlow -> Opportunity MCP 的最底层 HTTP 客户端（`httpx.AsyncClient` 自定义 `httpx.Auth` 中间件）**：每次发起 `https://pregecrm.haier.net/crm-mcp-server/mcp` 请求时，直接通过 Python `contextvars.ContextVar` 读取当前协程绑定的 `feishu_open_id`，从 `InMemoryTokenVault` 取出明文构造请求头 `Authorization: Bearer <token>`，请求完毕后局部变量随栈帧销毁。
+3. **日志与追踪全链路脱敏（`SensitiveTokenRedactionFilter`）**：
+   - 在 Python 根 Logger（`logging.getLogger()`）、`lark-oapi` Logger、`httpx`/`httpcore` Logger 上统一挂载脱敏过滤器，将所有匹配 `Bearer\s+[A-Za-z0-9._\-+/=]+` 及 JWT 三段式 `eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+` 的字符串实时替换为 `[REDACTED_HAIER_TOKEN]`；强制将 `httpx` / `httpcore` 日志级别钳制在 `WARNING` 以上以杜绝 Header Dump。
+4. **聊天框明文防呆拦截（`PlaintextTokenGuard`）**：
+   - 若用户误在飞书单聊或群聊文本框中直接粘贴了形如 `eyJhbGci...`（JWT）或 `Bearer xxx` 的长串凭证，`PlaintextTokenGuard` 在消息进入任何日志、会话状态或 DeerFlow 之前**第一时间在内存中截断丢弃原消息内容**，绝不送入大模型，也绝不借此入库（惩罚不安全习惯），并立即回复高优安全告警提示用户**「请立即长按撤回刚才包含敏感凭证的消息！」**，同时自动向该用户弹出安全的加密卡片输入框。
+
+### 4.2 双模可插拔 `HaierTokenProvider` 设计
+
+定义统一抽象接口，支持从「开箱即用卡片安全授权」平滑演进至「海尔 IAM 企业单点登录自动换票」，业务层与 MCP 注入层代码零改动：
+
+```python
+class HaierTokenProvider(Protocol):
+    async def get_valid_token(self, feishu_open_id: str) -> SecretToken | None: ...
+    async def send_auth_challenge(
+        self,
+        *,
+        feishu_open_id: str,
+        chat_id: str,
+        chat_type: Literal["p2p", "group"],
+        thread_root_id: str | None,
+        pending_request_id: str | None,
+        reason: Literal["missing", "expired", "manual_refresh"] = "missing",
+    ) -> None: ...
+    async def revoke_token(self, feishu_open_id: str) -> bool: ...
+```
+
+#### 模式 A（企业级目标态）：`HaierTokenProvider`（`HAIER_AUTH_MODE=sso`）
+- **子模式 A1（工号/OpenID 静默换票 / RFC 8693 Token Exchange）**：通过 `HAIER_SSO_TOKEN_EXCHANGE_URL` 携带受信任应用凭证向海尔 IAM / SSO 网关实时换取代表该飞书 `open_id` 的短期 CRM Bearer Token，写入 `InMemoryTokenVault`（缓存至 JWT `exp`）。用户全程零感知。
+- **子模式 A2（专属签名票据网页弹窗 / OAuth2 授权回调）**：Gateway 挂载轻量级内存签名票据路由（`/api/haier-auth/login?ticket=...` 与 `/api/haier-auth/callback`），并在个人专属认证卡片中渲染 **`[🔐 点击进行海尔认证]`** 按钮；用户在飞书内嵌网页窗口或企业单点登录页完成认证后，凭证直接写入 `InMemoryTokenVault[open_id]` 并自动恢复挂起的商机分析任务。
+
+#### 模式 B（立即可用开箱态，默认启用）：`HaierTokenProvider`（`HAIER_AUTH_MODE=card`）+ 群聊 100% 仅本人可见认证
+无需依赖外部网关新增审批，利用 **飞书卡片 Schema 2.0 密码掩码表单 + 群聊“仅对你可见”临时卡片（Ephemeral Card）+ 点击者专属触发按钮** 确保群聊中每位成员的认证过程 **100% 仅其本人可见**：
+
+1. **按会话场景精准投递个人专属认证卡片**：
+   - **普通群聊（`chat_type == "group"`，主路径）**：调用 `POST /open-apis/ephemeral/v1/send`，传入 `chat_id` 与当前触发者 `open_id`。飞书客户端直接在群聊内弹出顶部标有**「仅对你可见」**的专属认证卡片（包含 `[🔐 点击进行海尔认证]` 链接按钮（若配置）+ 密码掩码输入框 + 提交按钮），群内领导及其他成员完全不可见。
+   - **群聊按钮触发与话题群自动降级（`action: "open_haier_auth"`）**：
+     - 当话题群（Topic Group）不支持 `/ephemeral/v1/send` 时，系统自动通过一对一私聊（`receive_id_type="open_id"`）向当前发言人推送专属认证卡片，并在群话题内回复附带 **`[🔐 点击进行海尔认证（仅本人可见）]`** 按钮的提示卡片（状态卡、帮助卡与报告卡底部亦常驻该按钮）。
+     - 群内**任何成员**点击 **`[🔐 点击进行海尔认证（仅本人可见）]`** 时，`card.action.trigger` 回调读取点击者自身的 `operator.open_id`，向点击者返回专属 Toast（`已为您开启专属认证卡片，仅您本人可见`），并仅向该 `operator.open_id` 推送临时认证卡片（不支持时自动发至该点击者一对一私聊），提交后严格写入 `InMemoryTokenVault[operator.open_id]` 并自动续跑其本人挂起的查询。
+   - **单聊（`chat_type == "p2p"`）**：直接在单聊中发送 Card 2.0 专属认证表单卡片，提交后原地替换为无输入框的脱敏状态卡。
+2. **Card Schema 2.0 密码掩码表单结构**：
+   ```json
+   {
+     "schema": "2.0",
+     "config": { "wide_screen_mode": true, "update_multi": false },
+     "header": {
+       "template": "wathet",
+       "title": { "tag": "plain_text", "content": "🔐 海尔政企 CRM 单点登录凭证授权" }
+     },
+     "body": {
+       "elements": [
+         {
+           "tag": "markdown",
+           "content": "当前操作需要调用 **政企CRM-MCP** 内部商机台账。您的 Token **仅保存在服务运行内存中**（随过期时间或 `/logout` 立即销毁），严禁也不会写入任何日志、文件或大模型上下文。"
+         },
+         {
+           "tag": "form",
+           "name": "haier_crm_auth_form",
+           "elements": [
+             {
+               "tag": "input",
+               "name": "haier_sso_token",
+               "input_type": "password",
+               "show_icon": true,
+               "required": true,
+               "max_length": 4096,
+               "placeholder": {
+                 "tag": "plain_text",
+                 "content": "请粘贴海尔单点登录 Bearer Token（输入自动掩码）"
+               }
+             },
+             {
+               "tag": "button",
+               "name": "submit_auth_btn",
+               "type": "primary",
+               "form_action_type": "submit",
+               "text": { "tag": "plain_text", "content": "安全注入并继续分析" },
+               "value": {
+                 "action": "submit_haier_token",
+                 "pending_request_id": "<uuid_or_empty>",
+                 "is_ephemeral": true
+               }
+             }
+           ]
+         }
+       ]
+     }
+   }
+   ```
+3. **回调处理、TTL 绑定与卡片即刻销毁（阅后即焚）**：
+   - `on_card_action_trigger` 收到 `action == "submit_haier_token"` 时：
+     - **校验操作者一致性**：直接以飞书服务端签发回调中的 `operator_open_id = data.event.operator.open_id` 作为 `InMemoryTokenVault` 的唯一主键（杜绝伪造他人 `open_id`）。
+     - **提取并归一化 Token**：从 `data.event.action.form_value["haier_sso_token"]` 读取文本，自动剥离首尾空白及可选的 `"Bearer "` 前缀；拒绝空串或包含非法控制字符的输入。
+     - **JWT `exp` 自解析与双重 TTL 钳制**：若 Token 符合三段式 JWT 格式，仅在内存中 Base64URL 解码第二段 Payload 提取 `exp` 时间戳（不记录任何 Payload 字段）；若 `exp <= now + 30s` 直接返回 Toast 报错「该 Token 已过期，请重新获取」。有效有效期计算公式为：
+       $$\text{expires\_at} = \min\big(\text{jwt\_exp} - 60,\; \text{now} + \text{TOKEN\_MAX\_TTL (8h)}\big)$$
+       若为非 JWT 不透明 Token，则采用默认内存存活期 `TOKEN_DEFAULT_TTL = 2h`。后台定时清理协程每 60 秒扫描并物理删除已过期条目。
+     - **阅后即焚销毁表单**：
+       - 若为群聊临时卡片（`is_ephemeral == True`），异步调用 `POST /open-apis/ephemeral/v1/delete`（传入 `data.event.context.open_message_id`）彻底从群界面抹除该临时卡片，同时在回调返回值 `P2CardActionTriggerResponse` 中返回成功 Toast。
+       - 若为单聊卡片，通过 `P2CardActionTriggerResponse` 的 `card` 字段**原地替换**卡片内容为无输入框的「✅ 凭证已激活（内存态有效至 HH:MM）+ `[🔒 立即注销 (/logout)]` 按钮」，确保聊天界面不残留表单。
+     - **挂起任务无缝续跑**：若 `pending_request_id` 命中 `PendingQueryStore`（10 分钟存活期），立即在后台协程唤醒刚才因缺票暂停的商机分析请求，用户无需二次输入查询指令。
+4. **运行时 401/403 自动熔断重认证**：
+   - 若海尔 CRM MCP 返回 HTTP `401 Unauthorized` 或 `403 Forbidden`，MCP 注入层抛出专用异常 `HaierMCPAuthError(status_code)`：
+     - 若 `401`（Token 失效/被服务端吊销）：立即调用 `InMemoryTokenVault.revoke(sender_open_id)` 清除失效票据，将当前查询存入 `PendingQueryStore`，并向用户弹出重新认证临时卡片。
+     - 若 `403`（该用户工号无权访问目标战略商机）：保留有效登录态，如实向用户反馈「政企 CRM-MCP 权限校验未通过（403）：当前登录账号无该商机访问权限，严禁编造数据，请核实授权范围」。
+
+---
+
+## 5. 纯「一话题一会话」会话架构与多用户协同凭证隔离
+
+### 5.1 核心设计原则
+
+围绕政企大客户战区真实协作习惯，系统全面采用 **纯「一话题一会话」（Topic-per-Session）+ 发送者级严格凭证隔离（Token-per-Sender）** 双轴正交模型：
+
+1. **每一个话题为一个独立新会话**：无论是飞书话题群中的独立话题（`feishu_thread_id = omt_xxx`），还是普通群聊或单聊中发送顶层新消息后由机器人通过 `reply_in_thread=True` 自动开启的新话题（`root_id = top_level_msg_id`），**每一个话题均唯一绑定一个独立的 DeerFlow `thread_id`**，不同商机话题之间零上下文串扰。
+2. **每个用户均可创建话题**：任何授权客户经理或决策领导均可在话题群直接创建新话题并 `@机器人`，或在普通群/单聊顶层发送新消息来开启全新的商机研判会话。
+3. **同一个话题下支持多用户协同交互**：客户经理发起某战略客户商机话题后，多位战区领导、行业专家均可进入该话题内 `@机器人` 共同追问（自动命中同一 `topic_id` 并复用同一个 DeerFlow `thread_id` 分析上下文）。
+4. **不再支持指令或按钮新建/重置会话**：系统已移除报告与帮助卡片上的新建会话按钮，并在通道入口拦截 `/new`、`/reset`、`新建会话`、`新商机` 等历史口令（绝不重置或换绑当前话题会话），统一返回简体中文引导提示引导用户直接**创建新话题**开启新会话。
+
+| 维度 | 作用域主键（Key） | 生命周期与隔离语义 |
+| :--- | :--- | :--- |
+| **分析对话上下文** (`deerflow_thread_id`) | **全渠道统一按话题绑定**：`feishu:{chat_id}:{topic_id}`<br>（其中 `topic_id = feishu_thread_id or root_id or parent_id or msg_id`） | **一话题一会话**。创建新话题（或发送顶层新消息触发 `reply_in_thread=True`）即自动分配全新 DeerFlow 会话 ID；任何成员在该话题内回复均延续并共享该商机上下文；创建另一个新话题即自然开启新会话，绝不串台。 |
+| **海尔 CRM 认证凭证** (`haier_token_key`) | **永远固定为当前发言人**：`sender_open_id` (`data.event.sender.sender_id.open_id`) | **一人一票，仅本人可见，绝不混用**。领导 B 在客户经理 A 创建的话题内追问时，若触发新的 `opportunity` MCP 工具调用，底层通过 `runtime.context["channel_user_id"]` 提取的是**领导 B 自己的 `open_id`** 去查 `InMemoryTokenVault`（若领导 B 未认证，仅向领导 B 本人弹出专属认证卡），严格遵守海尔政企 CRM 行级数据权限。 |
+
+### 5.2 多用户同话题协同与多话题隔离时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor AM as 客户经理 A (ou_aaa)
+    actor VP as 决策领导 B (ou_bbb)
+    participant FS as 飞书会话 (普通群 / 话题群 / 单聊)
+    participant Bot as FeishuChannel (纯一话题一会话路由)
+    participant Vault as InMemoryTokenVault
+    participant DF as DeerFlow + Haier MCP
+
+    AM->>FS: 创建新话题 1 (msg_id=om_100): "@机器人 分析商机 SJ2026001"
+    FS->>Bot: im.message.receive_v1 (sender=ou_aaa, topic_id=om_100)
+    Bot->>Vault: get_secret("ou_aaa") -> None (未认证)
+    Bot->>Pending: 暂存请求 req_1 (topic_id=om_100, query="分析商机 SJ2026001")
+    Bot->>FS: POST /ephemeral/v1/send (仅 ou_aaa 本人可见的专属密码/认证按钮临时卡)
+    AM->>Bot: 完成专属认证 (卡片 2.0 提交或 /api/haier-auth/callback)
+    Bot->>Vault: 存入 Vault["ou_aaa"] = SecretToken(exp) & 销毁临时卡
+    Bot->>FS: ReplyMessage(message_id=om_100, reply_in_thread=True) 开启话题 1 并推送进度卡
+    Bot->>DF: channel_user_id="ou_aaa", run(df_sess_01, "分析商机 SJ2026001")
+    DF->>Vault: 按 ou_aaa 读取个人凭证调用海尔 CRM MCP + 五维外部检索
+    DF-->>Bot: 返回四模块标准研判报告 (含口径说明)
+    Bot->>FS: PatchMessage 渲染完整报告卡 (底部仅含专属认证与注销凭证按钮)
+
+    VP->>FS: 在话题 1 内协同追问 (root_id=om_100): "@机器人 细化一下高层拜访资源建议"
+    FS->>Bot: im.message.receive_v1 (sender=ou_bbb, root_id="om_100")
+    Bot->>Bot: 命中话题 1 (topic_id=om_100) -> 共享复用 df_sess_01
+    Bot->>DF: channel_user_id="ou_bbb", run(df_sess_01, "细化一下高层拜访资源建议")
+    Note over DF,Vault: 严格校验并使用 Vault["ou_bbb"]，绝不借用 ou_aaa 的凭证！
+    DF-->>Bot: 返回针对性追问建议
+    Bot->>FS: ReplyMessage(reply_in_thread=True) 在话题 1 内回复
+
+    VP->>FS: 创建新话题 2 (msg_id=om_300): "@机器人 分析浪潮集团商机"
+    FS->>Bot: im.message.receive_v1 (sender=ou_bbb, topic_id=om_300)
+    Bot->>Bot: 新话题 om_300 -> 分配全新独立会话 df_sess_02 (与话题 1 完全隔离)
+```
+
+### 5.3 辅助指令与卡片快捷按钮（已禁用指令新建会话）
+
+| 指令 / 卡片按钮 | 适用场景 | 行为定义 |
+| :--- | :--- | :--- |
+| `/auth`、`绑定凭证`、`更新Token` 或点击 **`[🔐 点击进行海尔认证（仅本人可见）]`** | 任意话题 / 单聊 | 仅向当前触发者/点击者本人推送专属海尔政企 CRM 认证卡片（普通群发仅本人可见临时卡，话题群自动走一对一私聊专属卡），保护个人凭证隐私。 |
+| `/logout`、`退出登录`、`注销凭证` 或点击 **`[🔒 注销凭证]`** | 任意话题 / 单聊 | 立即从 `InMemoryTokenVault` 中彻底擦除当前操作人（`sender_open_id`）的内存凭证，返回脱敏确认提示（不影响同话题内其他成员的登录态）。 |
+| `/status`、`状态` | 任意话题 / 单聊 | 返回当前用户的认证状态（仅展示：`已认证 / 未认证` 及剩余有效分钟数，**绝不回显任何凭证字符**）、当前飞书话题标识及绑定的会话 ID。 |
+| `/help`、`帮助` | 任意话题 / 单聊 | 发送纯「一话题一会话」使用指南卡片（说明如何通过创建话题开启新会话、同话题多人协同追问及数据口径红线）。 |
+| `/new`、`/reset`、`新建会话`、`新商机`（已禁用重置） | 任意话题 / 单聊 | **不再重置或换绑任何会话**；在通道层直接拦截并回复引导提示：`💡 当前采用「一话题一会话」模式，已不再支持通过指令新建会话。请直接创建新话题并 @机器人（或发送新的顶层消息自动开启新话题）来发起新的商机分析会话；同一话题下支持多人协同追问。` |
+
+---
+
+## 6. 本地上传文件严格屏蔽机制（`LocalFileShield` 四层纵深防线）
+
+严格执行 `SKILL.md` 第二章数据规则第 5 条（**数据源屏蔽（本地上传文件）**）与第三章执行流程第 0 步：
+
+1. **第一层：飞书原生通道入站拦截与富文本 AST 净化（`deer-flow/backend/app/channels/feishu_haier.py` & `feishu.py`）**
+   - **纯媒体/文件消息直接拦截**：当 `event.message.message_type` 为 `"file"`、`"image"`、`"media"`、`"audio"`、`"sticker"`、`"folder"` 或负载仅含媒体键值时，**绝不调用** `receive_file` 或 `client.im.v1.message_resource.get` 下载任何字节流落盘，直接在当前会话/话题内回复合规提示卡片。
+   - **富文本消息（`post`）图文剥离**：仅保留 `"text"`、`"a"`、`"at"`、`"code_block"` 节点，**强制剥离所有 `"img"`、`"file"`、`"media"` 节点及顶层 `"files"` 数组**；纯附图富文本按纯附件拦截，图文混排消息仅将净化后的纯文本送入 DeerFlow 并标注已自动屏蔽附件。
+   - **引用父消息（`parent_id`）隔断**：绝不跨消息拉取被引用消息中的历史上传文件或图片资源。
+2. **第二层：中间件入站状态清洗（`app/haier_crm/compliance_middleware.py` -> `HaierComplianceMiddleware`）**
+   - 在智能体执行前自动清空 `HumanMessage.additional_kwargs["files"]`、`uploaded_files` 状态字段以及 `<current_uploads>` 注入块。
+3. **第三层：工具集与沙箱路径硬拦截（`HaierComplianceMiddleware` & `config.yaml` Guardrails）**
+   - 硬性禁用 `list_uploaded_files`、`view_image` 工具；拦截任何针对 `/mnt/user-data/uploads` 目录（含 `..` 路径穿越）的 `read_file` / `grep` / `glob` / `ls` / `bash` 调用，同时放行只读技能目录 `/mnt/skills/public/strategic-opportunity-analysis/...`（如读取 `references/search-keywords.md`）。
+4. **第四层：技能提示词与强制口径说明约束（`SKILL.md` 原生注入）**
+   - 即使用户在纯文本中要求「参考我上传的方案」，模型亦明确拒绝，并强制在四大研判模块下方逐一附上 `> **口径说明：**`（内部标明政企CRM-MCP快照日期与台账口径；外部同时标明具体渠道名/链接与高/中/低可信度评级；缺失字段标注 `内部无该数据，建议线下核实`）。
+
+---
+
+## 7. Card 2.0 报告流式交互与 30KB 超长报告自动分片
+
+战略商机综合研判需要串联「MCP 商机拉取 -> 统一社会信用代码全量商机聚合 -> 五维外部公开情报检索 -> 风险定级与四大模块报告生成」，耗时通常在 20～60 秒：
+
+1. **共享进度卡片原地刷新（`PATCH /open-apis/im/v1/messages/:message_id`）**：
+   - 收到合法查询且 Token 就绪后，立即在话题内回复一张 `"schema": "2.0"`、`"config": {"update_multi": true, "wide_screen_mode": true}` 的初始卡片（必须在更新前后均开启 `update_multi: true` 以支持群内全员同步刷新）。
+   - 订阅 DeerFlow 执行事件流（MCP 工具调用开始/完成、外部搜索关键词进度、报告流式生成），通过节流控制器（**最大刷新频率限制为 1.5 QPS，即间隔 >= 700ms**，严格低于飞书单消息 `PATCH` 5 QPS 的限流红线）动态更新当前阶段提示。
+2. **高危信号顶部强制高亮提醒（`SKILL.md` 第五章第 3 条）**：
+   - 卡片渲染器检测输出报告是否触发高危信号（如：**竞品已锁单**、**关键决策人离职/被查**、**预算取消**）。一旦命中，自动将飞书 Card 2.0 的 `header.template` 切换为醒目的 `"red"`（未命中高危则为 `"blue"` 或 `"indigo"`），并在卡片首部渲染高亮警示块。
+3. **30KB 卡片体积安全分片（防 `230025` 报错）**：
+   - 飞书单张 Card 2.0 序列化 JSON 体积上限约为 **30KB**。由于完整四模块报告包含详尽商机表格与多段 `> **口径说明：**`，卡片渲染器在发送最终 `PATCH` 前自动计算 UTF-8 字节长度：
+   - 若 `byte_len <= 25,000`：单张卡片完整呈现四大模块 + 底部操作按钮栏。
+   - 若 `byte_len > 25,000`：按一级章节标题（`### 1. 战略客户基本面画像` / `### 2. 海尔联动分析` vs `### 3. 综合风险评估` / `### 4. 综合定级与决策建议`）无损切分为「报告（上篇）」与同话题内紧随其后的 `ReplyMessage`「报告（下篇）」，确保表格与各自的 `> **口径说明：**` 绝不被拦腰截断。
+
+---
+
+## 8. DeerFlow v2.3.0 原生集成代码拓扑与模块职责边界
+
+系统直接深度集成于上游 **ByteDance DeerFlow v2.3.0 (`deer-flow/backend`)** 原生 `Gateway + ChannelService` 架构中（复用 `lark-oapi` 独立事件循环长连接、LangGraph 线程持久化映射以及 `runtime.context["channel_user_id"]` 运行时非落盘身份传递），无需额外部署割裂的旁路进程。
+
+### 8.1 最终代码目录结构
+
+```text
+/Users/susan/Documents/FeiShuRobot/
+├── README.md                                  # 项目快速启动、环境变量与飞书机器人配置说明（全简体中文）
+├── .env.example                               # 环境变量模板（零真实凭证）
+├── start.sh                                   # 一键启动脚本（校验环境并拉起 DeerFlow Gateway + Feishu 长连接）
+├── docs/
+│   └── architecture.md                        # 系统架构、零持久化认证、会话隔离与合规设计文档（本文档）
+├── skills/
+│   └── strategic-opportunity-analysis/        # 原始上传技能归档副本
+└── deer-flow/                                 # DeerFlow v2.3.0 核心工程
+    ├── config.yaml                            # 模型、五维联网检索工具、飞书通道、海尔 MCP 工具与安全护栏配置
+    ├── extensions_config.json                 # 注册 HaierComplianceMiddleware 与 build_haier_crm_interceptor
+    ├── skills/
+    │   └── public/
+    │       └── strategic-opportunity-analysis/# 对全员可见的战略用户商机智能分析公共技能包
+    │           ├── SKILL.md                   # v1.3.0 四大研判模块、评分逻辑与强制口径说明规范
+    │           ├── assets/mcp-config.json     # 仅保留占位符，严禁落盘真实 Token
+    │           └── references/search-keywords.md # 五维外部公开情报关键词族与高/中/低可信度规则
+    └── backend/
+        ├── app/
+        │   ├── haier_crm/                     # 【模块组 A：零持久化凭证中心、MCP 动态桥接与合规中间件】
+        │   │   ├── __init__.py                # 统一导出共享安全与认证契约
+        │   │   ├── secret.py                  # SecretToken 禁序列化封装 + SensitiveTokenRedactionFilter 全局日志脱敏
+        │   │   ├── vault.py                   # InMemoryTokenVault (绑定 feishu_open_id 与 JWT exp/TTL) + PendingQueryStore
+        │   │   ├── provider.py                # HaierTokenProvider (card 卡片直填模式 + sso 静默换票/签名票据网页认证)
+        │   │   ├── auth_router.py             # 可选轻量级内存签名票据认证路由 (/api/haier-auth/login & /callback)
+        │   │   ├── mcp_bridge.py              # 按调用者实时注入 Bearer 头连接海尔 Streamable-HTTP MCP (规避启动期无票 401 陷阱)
+        │   │   ├── compliance_middleware.py   # HaierComplianceMiddleware (阻断本地文件上传状态与 /mnt/user-data/uploads 访问)
+        │   │   └── llm.py                     # 运行时环境变量感知的 OpenAI 兼容模型封装
+        │   └── channels/                      # 【模块组 B：飞书原生长连接通道增强与 Card 2.0 交互层】
+        │       ├── commands.py                # 拦截 /new(引导创建新话题)，支持 /auth(绑定凭证)、/logout(注销凭证)、/status(状态)、/help(帮助)
+        │       ├── feishu_haier.py            # 群聊 @bot 门禁、LocalFileShield、Card 2.0 密码临时卡、一话题一会话引导卡、高危红头与口径说明无损分片
+        │       └── feishu.py                  # FeishuChannel 核心：bot/v3/info 自发现、全渠道一话题一会话路由、open_haier_auth 与网页回调续跑编排
+        └── tests/
+            └── haier_crm/                     # 【模块组 C：安全红线、并发凭证隔离与飞书全链路自动化测试套件】
+                └── test_*.py                  # 覆盖零落盘脱敏、真实 Streamable-HTTP 多人同话题凭证隔离、四层附件屏蔽与卡片交互
+```
+
+### 8.2 模块边界职责矩阵
+
+| 模块分组 | 代码路径边界 | 核心职责与安全合规验收项 |
+| :--- | :--- | :--- |
+| **海尔认证与 MCP 核心层** | `deer-flow/backend/app/haier_crm/**`<br>`deer-flow/config.yaml`<br>`deer-flow/extensions_config.json`<br>`deer-flow/skills/public/**` | 1. 维护纯内存态 `InMemoryTokenVault`、`SecretToken` 反序列化锁死与全局日志脱敏。<br>2. 在每次调用 `https://pregecrm.haier.net/crm-mcp-server/mcp` 时按 `runtime.context["channel_user_id"]` 动态取票注入 `Authorization: Bearer <token>`，自动处理 `401`（清理失效票据提示重认证）与 `403`（提示无权限、严禁编造）。<br>3. 通过 `HaierComplianceMiddleware` 阻断沙箱本地上传文件读取并放行公共技能参考文件。 |
+| **飞书原生接入与卡片交互层** | `deer-flow/backend/app/channels/feishu_haier.py`<br>`deer-flow/backend/app/channels/feishu.py`<br>`deer-flow/backend/app/channels/commands.py`<br>`docs/architecture.md` | 1. 启动期安装日志脱敏并自发现 `bot_open_id`，强制群聊 `@机器人` 过滤与 `reply_in_thread=True` 话题级商机上下文隔离。<br>2. 执行 `PlaintextTokenGuard`（拦截聊天框明文凭证并提醒撤回）与 `LocalFileShield`（拒绝下载附件、剥离富文本图片）。<br>3. 通过 `/open-apis/ephemeral/v1/send` 推送群内“仅对你可见”Card 2.0 密码表单（及 `[🔐 点击进行海尔认证（仅本人可见）]` 专属触发流），提交后销毁临时卡片并自动恢复挂起请求；支持高危红头预警与 `> **口径说明：**` 无损分片。 |
+| **安全与端到端质量验证层** | `deer-flow/backend/tests/haier_crm/**` | 通过自动化测试严格验证：全盘零明文凭证残留、同话题多用户并发调用 MCP 零串票、四层本地文件屏蔽 100% 生效、群聊专属认证与自动续跑闭环及全简体中文规范。 |

@@ -1,0 +1,44 @@
+# =============================================================================
+# 海尔政企 CRM 战略商机智能分析飞书机器人 — 全局 Git 忽略规则（全层级防泄密与防缓存入库）
+# =============================================================================
+
+# 本地环境变量与密钥文件（所有层级均忽略，仅放行脱敏模板 .env.example）
+.env
+**/.env
+.env.*
+**/.env.*
+!.env.example
+!**/.env.example
+
+# DeerFlow 运行期状态、数据库、进程标识与日志文件（全层级忽略，保护在线守护进程数据）
+.deer-flow/
+**/.deer-flow/
+*.log
+*.pid
+*.db
+*.sqlite*
+
+# Python 虚拟环境、字节码与测试缓存（全层级忽略）
+.venv/
+**/.venv/
+venv/
+**/venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+**/.pytest_cache/
+.hypothesis/
+**/.hypothesis/
+.ruff_cache/
+**/.ruff_cache/
+.mypy_cache/
+**/.mypy_cache/
+
+# 前端依赖与操作系统临时文件（全层级忽略）
+node_modules/
+**/node_modules/
+.DS_Store
+**/.DS_Store
+*.swp
