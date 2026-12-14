@@ -82,9 +82,9 @@
    - **关键先后顺序**：先在本地执行 `./start.sh` 建立长连接在线心跳后，再回到飞书后台 **事件与回调** 将订阅方式均设为 **使用长连接接收事件/回调**，添加事件 `im.message.receive_v1`（接收消息 v2.0）与回调 `card.action.trigger`（卡片回传交互），最后创建版本并发布生效。
 2. **海尔 AI 大模型网关配置**：
    - 在 `.env` 中配置 `AI_BASE_URL=https://modelapi.haier.net/model/v1`、`AI_BUSINESS_MODEL=DeepSeek-V4-Flash` 与 `AI_API_KEY=<YOUR_AI_API_KEY>`（同时向下兼容 `LLM_*` 与 `OPENAI_*` 变量）。
-3. **海尔集团统一身份认证（IAMA）配置**：
+3. **海尔集团统一身份认证（IAMA）与部署服务器 IP 自适应配置**：
    - 在 `.env` 中配置 `HAIER_IAM_HOST=https://iama.haier.net`、`HAIER_IAM_CLIENT_ID=<YOUR_HAIER_IAM_CLIENT_ID>` 与 `HAIER_IAM_CLIENT_SECRET=<YOUR_HAIER_IAM_CLIENT_SECRET>`（请勿提交至版本库）。
-   - 将 `HAIER_AUTH_PUBLIC_BASE_URL` 配置为员工浏览器/飞书客户端可访问的网关基地址，并确保在海尔 IAMA 应用后台登记对应的回调地址白名单：`${HAIER_AUTH_PUBLIC_BASE_URL}/api/haier-auth/callback`。
+   - `GATEWAY_HOST` 默认监听 `0.0.0.0`，`HAIER_AUTH_PUBLIC_BASE_URL` 默认设为 `auto`：服务启动时自动探测部署服务器真实网卡 IP（自动过滤 `127.0.0.1` 回环地址与代理虚拟网卡，并对历史 `.env` 中残留的 `http://127.0.0.1:8001` 自动升级为真实部署 IP）；若使用域名反向代理或多网卡指定 IP，亦可设置 `HAIER_AUTH_PUBLIC_BASE_URL=https://你的域名` 或 `HAIER_SERVER_IP=<服务器IP>`，并在海尔 IAMA 应用后台登记对应的回调白名单 `http(s)://<部署服务IP或域名>/api/haier-auth/callback`。
 
 ---
 

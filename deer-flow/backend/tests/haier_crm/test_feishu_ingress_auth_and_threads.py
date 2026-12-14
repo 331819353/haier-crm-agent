@@ -888,6 +888,7 @@ class TestHaierIAMNativeIntegration:
             DEFAULT_HAIER_IAM_AUTHORIZE_PATH,
             DEFAULT_HAIER_IAM_TOKEN_PATH,
             HaierTokenProvider,
+            detect_deployment_host_ip,
             is_haier_auth_route_enabled,
         )
 
@@ -904,6 +905,9 @@ class TestHaierIAMNativeIntegration:
         monkeypatch.setenv("HAIER_IAM_CLIENT_ID", synthetic_cid)
         monkeypatch.setenv("HAIER_IAM_CLIENT_SECRET", synthetic_secret)
 
+        detected_ip = detect_deployment_host_ip()
+        expected_callback = f"http://{detected_ip}:8001/api/haier-auth/callback"
+
         provider = HaierTokenProvider()
         assert provider.auth_mode == "sso"
         assert is_haier_auth_route_enabled() is True
@@ -911,9 +915,9 @@ class TestHaierIAMNativeIntegration:
         assert DEFAULT_HAIER_IAM_TOKEN_PATH == "/api/oauth/token/code"
         assert provider.resolve_authorize_url() == "https://iama.haier.net/#/login"
         assert provider.resolve_token_url() == "https://iama.haier.net/api/oauth/token/code"
-        assert provider.resolve_redirect_uri() == "http://127.0.0.1:8001/api/haier-auth/callback"
+        assert provider.resolve_redirect_uri() == expected_callback
 
-        # 3. 未设置 HAIER_AUTH_PUBLIC_BASE_URL 时，get_sso_authorize_url 直接构建海尔 IAMA HashRouter 登录地址
+        # 3. 未设置 HAIER_AUTH_PUBLIC_BASE_URL 时，get_sso_authorize_url 直接构建使用部署服务真实 IP 的海尔 IAMA 登录地址
         direct_iam_url = provider.get_sso_authorize_url("ou_iam_direct_user", "req_direct_01")
         assert direct_iam_url is not None
         parsed = urlparse(direct_iam_url)
@@ -923,7 +927,7 @@ class TestHaierIAMNativeIntegration:
         qs = parse_qs(parsed.query)
         assert qs.get("response_type") == ["code"]
         assert qs.get("client_id") == [synthetic_cid]
-        assert qs.get("redirect_uri") == ["http://127.0.0.1:8001/api/haier-auth/callback"]
+        assert qs.get("redirect_uri") == [expected_callback]
         assert qs.get("state") and len(qs["state"][0]) > 20
 
         # 4. 显式强制 HAIER_AUTH_MODE=card 时可覆盖为卡片模式
@@ -1680,3 +1684,226 @@ class TestHaierAIModelGatewayEnvAwareLLM:
         # LangChain 默认会将无文本 tool_calls 助手消息序列化为 content=None；EnvAwareChatOpenAI 必须规范化为 ""
         assert assistant_msgs[0]["content"] == ""
         assert assistant_msgs[0].get("reasoning_content") == "先调用海尔政企 CRM MCP 查询商机台账。"
+
+
+class TestDeploymentHostIPResolutionAndDynamicRedirectPinning:
+    """回归验证部署服务器 IP 自动检测、旧版 .env 回环地址 127.0.0.1 自愈升级与浏览器请求 Host 动态固定 redirect_uri。"""
+
+    def test_detect_deployment_host_ip_filters_loopback_utun_fake_ip_and_virtual_bridges(self):
+        from app.haier_crm.provider import (
+            _parse_ifconfig_output,
+            _parse_linux_ip_addr_output,
+            _select_best_deployment_ip,
+            detect_deployment_host_ip,
+            is_usable_deployment_ipv4,
+        )
+
+        # 1. 严格剔除回环、全零、链路本地、198.18.0.0/15 透明代理 Fake-IP 网段及 .0/.255 网桥占位地址
+        for bad_ip in (
+            "",
+            "127.0.0.1",
+            "127.0.1.1",
+            "0.0.0.0",
+            "169.254.12.34",
+            "198.18.0.1",
+            "198.18.0.208",
+            "198.19.255.10",
+            "172.17.0.0",
+            "192.168.1.255",
+        ):
+            assert is_usable_deployment_ipv4(bad_ip) is False, f"应当拒绝不可达或虚拟地址: {bad_ip}"
+
+        for good_ip in ("192.168.110.190", "10.138.20.55", "172.20.15.8"):
+            assert is_usable_deployment_ipv4(good_ip) is True, f"应当接受合法部署服务器地址: {good_ip}"
+
+        # 2. macOS / BSD 多网卡（含 lo0、utun 代理虚拟网卡、docker 网桥、未激活 en0 与激活 en1）筛选校验
+        sample_ifconfig = """
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+\tinet 198.18.0.1 --> 198.18.0.1 netmask 0xffff0000
+bridge100: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255
+\tstatus: active
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.1.99 netmask 0xffffff00 broadcast 192.168.1.255
+\tstatus: inactive
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.110.190 netmask 0xffffff00 broadcast 192.168.110.255
+\tstatus: active
+"""
+        parsed_mac = _parse_ifconfig_output(sample_ifconfig)
+        assert _select_best_deployment_ip(parsed_mac, default_route_iface="en1") == "192.168.110.190"
+
+        # 3. Linux 服务器 ip -4 -o addr 输出（含 lo、tun0、docker0 与 ens192 物理内网口）筛选校验
+        sample_linux_ip = """
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+3: tun0    inet 198.18.0.2/16 scope global tun0\\       valid_lft forever preferred_lft forever
+4: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever preferred_lft forever
+2: ens192    inet 10.138.20.55/24 brd 10.138.20.255 scope global ens192\\       valid_lft forever preferred_lft forever
+"""
+        parsed_linux = _parse_linux_ip_addr_output(sample_linux_ip)
+        assert _select_best_deployment_ip(parsed_linux, default_route_iface="ens192") == "10.138.20.55"
+
+        # 4. 当前宿主机实测自动识别结果绝不为 127.0.0.1 或 198.18.x.x
+        live_host_ip = detect_deployment_host_ip()
+        assert live_host_ip != "127.0.0.1"
+        assert not live_host_ip.startswith("198.18.")
+        assert not live_host_ip.startswith("198.19.")
+        assert is_usable_deployment_ipv4(live_host_ip) is True
+
+    def test_legacy_dotenv_loopback_auto_upgrades_to_deployment_ip_and_honors_overrides(self, monkeypatch):
+        """验证服务器残留旧版 HAIER_AUTH_PUBLIC_BASE_URL=http://127.0.0.1:8001 时自动升级为部署服务 IP，杜绝跳转 127.0.0.1。"""
+        from urllib.parse import urlparse
+
+        from app.haier_crm import HaierTokenProvider, detect_deployment_host_ip, resolve_public_base_url
+
+        live_ip = detect_deployment_host_ip()
+        monkeypatch.setenv("HAIER_IAM_HOST", "https://iama.haier.net")
+        monkeypatch.setenv("HAIER_IAM_CLIENT_ID", "iam_deploy_cid_01")
+        monkeypatch.setenv("HAIER_IAM_CLIENT_SECRET", f"iam_deploy_sec_{uuid.uuid4().hex}")
+
+        # 1. 模拟部署服务器旧版 .env 仍残留 http://127.0.0.1:8001 / localhost / 0.0.0.0 / auto
+        for legacy_val, expected_port in (
+            ("http://127.0.0.1:8001", 8001),
+            ("http://localhost:8001", 8001),
+            ("http://0.0.0.0:9001", 9001),
+            ("auto", 8001),
+        ):
+            monkeypatch.setenv("HAIER_AUTH_PUBLIC_BASE_URL", legacy_val)
+            resolved_base = resolve_public_base_url()
+            assert resolved_base == f"http://{live_ip}:{expected_port}"
+            provider = HaierTokenProvider()
+            btn_url = provider.get_sso_authorize_url("ou_deploy_am", "req_dep_01")
+            assert btn_url is not None
+            parsed_btn = urlparse(btn_url)
+            assert parsed_btn.hostname == live_ip, f"旧配置 {legacy_val} 绝不能生成 127.0.0.1 跳转链接: {btn_url}"
+            assert parsed_btn.port == expected_port
+            assert parsed_btn.path == "/api/haier-auth/login"
+
+        # 2. 显式配置 HAIER_SERVER_IP + GATEWAY_PORT 时按指定部署 IP 生成认证链接
+        monkeypatch.delenv("HAIER_AUTH_PUBLIC_BASE_URL", raising=False)
+        monkeypatch.setenv("HAIER_SERVER_IP", "10.138.20.55")
+        monkeypatch.setenv("GATEWAY_PORT", "8088")
+        provider_ip = HaierTokenProvider()
+        ip_btn_url = provider_ip.get_sso_authorize_url("ou_deploy_am", "req_dep_02")
+        assert ip_btn_url is not None
+        assert ip_btn_url.startswith("http://10.138.20.55:8088/api/haier-auth/login?ticket=")
+
+        # 3. 显式配置非回环企业域名 HAIER_AUTH_PUBLIC_BASE_URL 时原样保留
+        monkeypatch.delenv("HAIER_SERVER_IP", raising=False)
+        monkeypatch.setenv("HAIER_AUTH_PUBLIC_BASE_URL", "https://crm-bot.haier.net")
+        domain_btn_url = HaierTokenProvider().get_sso_authorize_url("ou_deploy_am", "req_dep_03")
+        assert domain_btn_url is not None
+        assert domain_btn_url.startswith("https://crm-bot.haier.net/api/haier-auth/login?ticket=")
+
+        # 4. 显式开启 HAIER_ALLOW_LOOPBACK_PUBLIC_URL=1 开关时允许本机回环调试
+        monkeypatch.setenv("HAIER_ALLOW_LOOPBACK_PUBLIC_URL", "1")
+        monkeypatch.setenv("HAIER_AUTH_PUBLIC_BASE_URL", "http://127.0.0.1:8001")
+        loopback_btn_url = HaierTokenProvider().get_sso_authorize_url("ou_deploy_am", "req_dep_04")
+        assert loopback_btn_url is not None
+        assert loopback_btn_url.startswith("http://127.0.0.1:8001/api/haier-auth/login?ticket=")
+
+    @pytest.mark.asyncio
+    async def test_request_host_and_x_forwarded_headers_pin_exact_redirect_uri_across_login_and_code_exchange(
+        self,
+        monkeypatch,
+    ):
+        """验证浏览器访问 /api/haier-auth/login 时按 Host 或 X-Forwarded-Host 动态生成并锁定 redirect_uri，回调换票完全一致。"""
+        import contextlib
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlparse
+
+        from app.haier_crm import get_token_vault, issue_haier_auth_ticket
+
+        synthetic_cid = "iam_pin_cid_2026"
+        synthetic_secret = f"iam_pin_secret_{uuid.uuid4().hex}"
+        jwt_host_a = make_test_jwt(sub="H_HOST_IP_A", exp_offset_seconds=3600)
+        jwt_host_b = make_test_jwt(sub="H_FWD_DOMAIN_B", exp_offset_seconds=3600)
+        exchanged_payloads: list[dict[str, Any]] = []
+
+        class _PinVerifyIAMAHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                exchanged_payloads.append(data)
+                tok = jwt_host_a if data.get("code") == "code_direct_ip" else jwt_host_b
+                resp_bytes = json.dumps(
+                    {"resultCode": "0", "data": {"access_token": tok}},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(resp_bytes)))
+                self.end_headers()
+                self.wfile.write(resp_bytes)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _PinVerifyIAMAHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        try:
+            monkeypatch.setenv("HAIER_IAM_HOST", f"http://127.0.0.1:{port}")
+            monkeypatch.setenv("HAIER_IAM_CLIENT_ID", synthetic_cid)
+            monkeypatch.setenv("HAIER_IAM_CLIENT_SECRET", synthetic_secret)
+            monkeypatch.setenv("HAIER_AUTH_PUBLIC_BASE_URL", "auto")
+
+            import app.gateway.app as gateway_app_mod
+
+            fastapi_app = gateway_app_mod.create_app()
+            transport = httpx.ASGITransport(app=fastapi_app)
+
+            # 场景 A：员工浏览器通过部署服务器真实内网 IP Host: 10.138.20.55:8001 访问 /api/haier-auth/login
+            ticket_a = issue_haier_auth_ticket("ou_host_ip_user", "req_host_a")
+            async with httpx.AsyncClient(transport=transport, base_url="http://10.138.20.55:8001") as client_a:
+                r_login_a = await client_a.get(f"/api/haier-auth/login?ticket={ticket_a}", follow_redirects=False)
+                assert r_login_a.status_code == 302
+                loc_a = urlparse(r_login_a.headers["location"])
+                assert loc_a.fragment == "/login"
+                qs_a = parse_qs(loc_a.query)
+                assert qs_a["redirect_uri"] == ["http://10.138.20.55:8001/api/haier-auth/callback"]
+
+                r_cb_a = await client_a.get(
+                    "/api/haier-auth/callback",
+                    params={"code": "code_direct_ip", "state": ticket_a},
+                    headers={"Accept": "application/json"},
+                )
+                assert r_cb_a.status_code == 200
+                assert get_token_vault().get_secret("ou_host_ip_user").get_secret_value() == jwt_host_a
+
+            # 场景 B：经反向代理（X-Forwarded-Proto: https + X-Forwarded-Host: crm-agent.haier.net）访问
+            ticket_b = issue_haier_auth_ticket("ou_fwd_domain_user", "req_host_b")
+            async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8001") as client_b:
+                r_login_b = await client_b.get(
+                    f"/api/haier-auth/login?ticket={ticket_b}",
+                    headers={
+                        "X-Forwarded-Proto": "https",
+                        "X-Forwarded-Host": "crm-agent.haier.net",
+                    },
+                    follow_redirects=False,
+                )
+                assert r_login_b.status_code == 302
+                loc_b = urlparse(r_login_b.headers["location"])
+                qs_b = parse_qs(loc_b.query)
+                assert qs_b["redirect_uri"] == ["https://crm-agent.haier.net/api/haier-auth/callback"]
+
+                # 即使回调请求经内部回环转发未携带 X-Forwarded-Host，票据锁定的 pinned_redirect_uri 仍确保换票参数精确一致
+                r_cb_b = await client_b.get(
+                    "/api/haier-auth/callback",
+                    params={"code": "code_forwarded_https", "state": ticket_b},
+                    headers={"Accept": "application/json"},
+                )
+                assert r_cb_b.status_code == 200
+                assert get_token_vault().get_secret("ou_fwd_domain_user").get_secret_value() == jwt_host_b
+
+            assert len(exchanged_payloads) == 2
+            assert exchanged_payloads[0]["redirect_uri"] == "http://10.138.20.55:8001/api/haier-auth/callback"
+            assert exchanged_payloads[1]["redirect_uri"] == "https://crm-agent.haier.net/api/haier-auth/callback"
+        finally:
+            with contextlib.suppress(Exception):
+                server.shutdown()
+                server.server_close()

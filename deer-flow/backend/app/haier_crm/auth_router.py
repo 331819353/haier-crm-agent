@@ -1,11 +1,14 @@
 """海尔政企 CRM 临时签名票据（Signed Ticket）与私有认证 FastAPI 路由模块。
 
 当配置了海尔集团统一身份认证（``HAIER_IAM_HOST`` / ``HAIER_IAM_CLIENT_ID``）、
-``HAIER_AUTH_PUBLIC_BASE_URL`` 或 ``HAIER_SSO_AUTHORIZE_URL`` 时，网关自动挂载
-``/api/haier-auth/login`` 与 ``/api/haier-auth/callback`` 路由，供飞书卡片中的
+``HAIER_AUTH_PUBLIC_BASE_URL``、``HAIER_SERVER_IP`` 或 ``HAIER_SSO_AUTHORIZE_URL`` 时，
+网关自动挂载 ``/api/haier-auth/login`` 与 ``/api/haier-auth/callback`` 路由，供飞书卡片中的
 「🔐 点击进行海尔认证」按钮打开**仅本人可见**的飞书内置安全网页（Webview）/ 独立浏览器窗口
-或自动跳转海尔集团统一身份认证平台（``https://iama.haier.net``）完成单点登录，并将换取到的
-个人 Bearer Token 直接写入进程内存 :class:`InMemoryTokenVault` 对应 ``open_id`` 槽位，
+或自动跳转海尔集团统一身份认证平台（``https://iama.haier.net``）完成单点登录。
+
+路由支持从浏览器实际请求的 ``X-Forwarded-Proto`` + ``X-Forwarded-Host`` / ``Host`` 请求头动态推导
+网关访问源地址，并将 ``redirect_uri`` 绑定固定在当前内存认证票据上，确保授权请求与回调换票阶段的
+``redirect_uri`` 100% 一致，随后将换取到的个人 Bearer Token 直接写入 :class:`InMemoryTokenVault`，
 全程零磁盘、零 Cookie、零日志落盘。
 """
 
@@ -23,9 +26,9 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -55,7 +58,7 @@ def _non_placeholder_env(name: str) -> str:
 
 
 def _get_ticket_signing_secret() -> bytes:
-    """获取内存签名密钥（优先使用显式签名密钥或海尔 IAM 客户端密钥派生，否则使用当前进程随机内存密钥）。"""
+    """获取内存签名密钥（优先使用显式签名密钥，否则使用当前进程随机内存密钥）。"""
     configured = (
         _non_placeholder_env("HAIER_SSO_STATE_SECRET")
         or _non_placeholder_env("HAIER_AUTH_TICKET_SECRET")
@@ -67,16 +70,17 @@ def _get_ticket_signing_secret() -> bytes:
 
 @dataclass(frozen=True, slots=True)
 class AuthTicketClaims:
-    """短期内存签名认证票据载荷（严格绑定单个飞书用户 ``open_id``）。"""
+    """短期内存签名认证票据载荷（严格绑定单个飞书用户 ``open_id`` 及实际回调 ``redirect_uri``）。"""
 
     open_id: str
     pending_request_id: str
     nonce: str
     expires_at: float
+    pinned_redirect_uri: str = ""
 
 
 class HaierAuthTicketStore:
-    """纯内存短期单次认证票据管理器（防篡改、防重放、防跨用户冒用）。"""
+    """纯内存短期单次认证票据管理器（防篡改、防重放、防跨用户冒用，并支持回调地址绑定）。"""
 
     def __init__(
         self,
@@ -101,6 +105,7 @@ class HaierAuthTicketStore:
         pending_request_id: str | None = None,
         *,
         ttl_seconds: int | float | None = None,
+        pinned_redirect_uri: str = "",
     ) -> str:
         """为指定飞书 ``open_id`` 签发短期内存签名票据（默认有效期 5 分钟）。"""
         if not isinstance(open_id, str) or not open_id.strip():
@@ -119,6 +124,7 @@ class HaierAuthTicketStore:
             pending_request_id=normalized_req_id,
             nonce=nonce,
             expires_at=expires_at,
+            pinned_redirect_uri=pinned_redirect_uri.strip() if isinstance(pinned_redirect_uri, str) else "",
         )
 
         with self._lock:
@@ -145,6 +151,20 @@ class HaierAuthTicketStore:
             hashlib.sha256,
         ).hexdigest()
         return f"{encoded_payload}.{signature}"
+
+    def pin_redirect_uri(self, ticket: str, redirect_uri: str) -> bool:
+        """在 ``GET /api/haier-auth/login`` 阶段将实际请求源派生的 ``redirect_uri`` 固定在内存票据上。"""
+        if not isinstance(redirect_uri, str) or not redirect_uri.strip():
+            return False
+        claims = self.verify_ticket(ticket, consume=False)
+        if claims is None:
+            return False
+        with self._lock:
+            current = self._tickets.get(claims.nonce)
+            if current is None:
+                return False
+            self._tickets[claims.nonce] = replace(current, pinned_redirect_uri=redirect_uri.strip())
+            return True
 
     def verify_ticket(self, ticket: str, *, consume: bool = False) -> AuthTicketClaims | None:
         """校验签名票据有效性；当 ``consume=True`` 时原子销毁票据防止二次重放。"""
@@ -221,12 +241,14 @@ def issue_haier_auth_ticket(
     pending_request_id: str | None = None,
     *,
     ttl_seconds: int | float | None = None,
+    pinned_redirect_uri: str = "",
 ) -> str:
     """签发绑定 ``open_id`` 的短期内存签名认证票据。"""
     return get_auth_ticket_store().issue_ticket(
         open_id,
         pending_request_id,
         ttl_seconds=ttl_seconds,
+        pinned_redirect_uri=pinned_redirect_uri,
     )
 
 
@@ -242,15 +264,12 @@ def register_haier_auth_resume_handler(handler: Callable[[str, str], Any] | None
 
 
 def is_haier_auth_route_enabled() -> bool:
-    """判断是否应在网关上挂载 ``/api/haier-auth/*`` 路由。
-
-    当配置了 ``HAIER_IAM_HOST``、``HAIER_IAM_CLIENT_ID``、``HAIER_AUTH_PUBLIC_BASE_URL``、
-    ``HAIER_SSO_AUTHORIZE_URL`` 或显式开启 ``HAIER_AUTH_ENABLE_ROUTES=1`` 时返回 ``True``。
-    """
+    """判断是否应在网关上挂载 ``/api/haier-auth/*`` 路由。"""
     for env_name in (
         "HAIER_IAM_HOST",
         "HAIER_IAM_CLIENT_ID",
         "HAIER_AUTH_PUBLIC_BASE_URL",
+        "HAIER_SERVER_IP",
         "HAIER_SSO_AUTHORIZE_URL",
     ):
         if _non_placeholder_env(env_name):
@@ -265,16 +284,62 @@ def build_haier_auth_login_url(
     *,
     public_base_url: str | None = None,
 ) -> str | None:
-    """构建飞书「🔐 点击进行海尔认证」专属单人认证页面链接（含短期内存签名票据）。"""
+    """构建飞书「🔐 点击进行海尔认证」专属单人认证页面链接（自动将环境变量中的回环地址升级为部署服务 IP）。"""
     if not isinstance(open_id, str) or not open_id.strip():
         return None
-    raw_base = public_base_url if public_base_url is not None else os.getenv("HAIER_AUTH_PUBLIC_BASE_URL", "")
-    base_url = raw_base.strip() if isinstance(raw_base, str) else ""
-    if not base_url or (base_url.startswith("<") and base_url.endswith(">")):
+    from app.haier_crm.provider import resolve_public_base_url
+
+    base_url = resolve_public_base_url(public_base_url, default_auto=False)
+    if not base_url:
         return None
     ticket = issue_haier_auth_ticket(open_id.strip(), pending_request_id)
     query = urlencode({"ticket": ticket})
     return f"{base_url.rstrip('/')}/api/haier-auth/login?{query}"
+
+
+def _first_forwarded_token(header_val: str | None) -> str:
+    if not isinstance(header_val, str) or not header_val.strip():
+        return ""
+    return header_val.split(",", 1)[0].strip()
+
+
+def derive_request_public_base_url(request: Request) -> str | None:
+    """从浏览器实际访问请求的 ``X-Forwarded-Proto`` + ``X-Forwarded-Host`` / ``Host`` 推导网关源地址。
+
+    自动忽略 Starlette ``TestClient`` 的虚拟主机 ``testserver`` 以及回环地址 ``127.0.0.1`` / ``localhost``
+    （除非显式开启 ``HAIER_ALLOW_LOOPBACK_PUBLIC_URL=1``），防止反向代理或测试环境中误回退为不可达地址。
+    """
+    from app.haier_crm.provider import _allow_loopback_public_url, is_loopback_or_wildcard_host
+
+    raw_proto = _first_forwarded_token(request.headers.get("x-forwarded-proto")) or request.url.scheme or "http"
+    scheme = raw_proto.lower()
+    if scheme not in {"http", "https"}:
+        scheme = "http"
+
+    raw_host = (
+        _first_forwarded_token(request.headers.get("x-forwarded-host"))
+        or _first_forwarded_token(request.headers.get("host"))
+        or request.url.netloc
+    )
+    if not raw_host or any(ch.isspace() or ch in "/\\?#@'\"" for ch in raw_host):
+        return None
+
+    try:
+        parsed = urlsplit(f"{scheme}://{raw_host}")
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+
+    if not hostname or hostname.lower() == "testserver":
+        return None
+    if is_loopback_or_wildcard_host(hostname) and not _allow_loopback_public_url():
+        return None
+
+    formatted_host = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{formatted_host}"
+    return f"{scheme}://{formatted_host}:{port}"
 
 
 def _wants_json(request: Request) -> bool:
@@ -402,7 +467,7 @@ async def haier_auth_login(
     ticket: str = "",
     mode: str = "",
 ) -> Response:
-    """飞书「🔐 点击进行海尔认证」专属入口：校验短期票据并跳转海尔 IAMA 单点登录或打开私有认证页。"""
+    """飞书「🔐 点击进行海尔认证」专属入口：绑定请求源 ``redirect_uri`` 并跳转海尔 IAMA 单点登录。"""
     claims = verify_haier_auth_ticket(ticket, consume=False)
     if claims is None:
         msg = "认证链接无效、已过期（有效期 5 分钟）或已被使用，请返回飞书会话重新点击「🔐 点击进行海尔认证」。"
@@ -418,7 +483,23 @@ async def haier_auth_login(
     from app.haier_crm.provider import get_token_provider
 
     provider = get_token_provider()
-    oauth_redirect_url = provider.build_iam_authorize_redirect_url(ticket=ticket.strip())
+    effective_redirect_uri = ""
+    if provider.has_explicit_non_loopback_redirect_uri():
+        effective_redirect_uri = provider.resolve_redirect_uri()
+    else:
+        request_origin = derive_request_public_base_url(request)
+        if request_origin:
+            effective_redirect_uri = f"{request_origin}/api/haier-auth/callback"
+        else:
+            effective_redirect_uri = provider.resolve_redirect_uri()
+
+    if effective_redirect_uri:
+        get_auth_ticket_store().pin_redirect_uri(ticket.strip(), effective_redirect_uri)
+
+    oauth_redirect_url = provider.build_iam_authorize_redirect_url(
+        ticket=ticket.strip(),
+        redirect_uri=effective_redirect_uri or None,
+    )
     if mode.strip().lower() != "form" and provider.auth_mode == "sso" and oauth_redirect_url:
         return RedirectResponse(url=oauth_redirect_url, status_code=302, headers=dict(_NO_STORE_HEADERS))
 
@@ -539,7 +620,7 @@ async def haier_auth_oauth_callback(
     access_token: str = "",
     error: str = "",
 ) -> Response:
-    """接收海尔集团统一身份认证（IAMA / OAuth2）授权码回调，换取个人凭证并存入内存保险箱。"""
+    """接收海尔集团统一身份认证（IAMA / OAuth2）授权码回调，使用固定 ``redirect_uri`` 换取凭证并存入内存保险箱。"""
     effective_ticket = (state or ticket).strip()
     claims = verify_haier_auth_ticket(effective_ticket, consume=True)
     if claims is None:
@@ -567,9 +648,19 @@ async def haier_auth_oauth_callback(
     from app.haier_crm.provider import get_token_provider
 
     provider = get_token_provider()
+    pinned_redirect = claims.pinned_redirect_uri
+    if not pinned_redirect and not provider.has_explicit_non_loopback_redirect_uri():
+        req_origin = derive_request_public_base_url(request)
+        if req_origin:
+            pinned_redirect = f"{req_origin}/api/haier-auth/callback"
+
     secret = None
     if code.strip():
-        secret = provider.exchange_authorization_code(code.strip(), open_id=claims.open_id)
+        secret = provider.exchange_authorization_code(
+            code.strip(),
+            open_id=claims.open_id,
+            redirect_uri=pinned_redirect or None,
+        )
     elif access_token.strip():
         try:
             get_token_vault().put(claims.open_id, access_token.strip())

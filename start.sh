@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # 海尔政企 CRM 战略商机智能分析飞书机器人 — 一键启动脚本
-# 启动 DeerFlow v2.3 网关服务 + 内嵌飞书长连接机器人通道
+# 启动 DeerFlow v2.3 网关服务（默认监听 0.0.0.0 支持远程单点登录回调）+ 内嵌飞书长连接机器人通道
 # =============================================================================
 set -euo pipefail
 
@@ -36,12 +36,29 @@ export DEER_FLOW_CONFIG_PATH="${DEERFLOW_DIR}/config.yaml"
 export DEER_FLOW_EXTENSIONS_CONFIG_PATH="${DEERFLOW_DIR}/extensions_config.json"
 export DEER_FLOW_DATE_TIMEZONE="${DEER_FLOW_DATE_TIMEZONE:-Asia/Shanghai}"
 
-HOST="${GATEWAY_HOST:-127.0.0.1}"
+HOST="${GATEWAY_HOST:-0.0.0.0}"
 PORT="${GATEWAY_PORT:-8001}"
 
-# 关键约束：固定使用单进程（--workers 1）协程并发模式，确保进程内存态凭证保险箱与挂起查询暂存池一致且零落盘
+# 向后兼容自愈：若历史 .env 残留 GATEWAY_HOST=127.0.0.1 且未强制开启仅本机监听，自动升级为 0.0.0.0，
+# 确保飞书用户点击「🔐 点击进行海尔认证」时可从外部电脑/手机访问本部署服务端口
+if [[ ("${HOST}" == "127.0.0.1" || "${HOST}" == "localhost") && "${GATEWAY_BIND_LOOPBACK_ONLY:-0}" != "1" ]]; then
+  echo "ℹ️  检测到旧版 GATEWAY_HOST=${HOST}，已自动升级监听地址为 0.0.0.0 以支持远程浏览器访问海尔 IAM 认证回调。"
+  HOST="0.0.0.0"
+fi
+export GATEWAY_HOST="${HOST}"
+export GATEWAY_PORT="${PORT}"
+
 cd "${DEERFLOW_DIR}"
 
+RESOLVED_AUTH_BASE_URL="$(
+  uv run --no-sync --project backend python -c \
+    "from app.haier_crm.provider import resolve_public_base_url; print(resolve_public_base_url(default_auto=True))" \
+    2>/dev/null || echo "http://0.0.0.0:${PORT}"
+)"
+echo "🔗 海尔 IAM 认证基地址（自动识别部署服务 IP 或环境变量）: ${RESOLVED_AUTH_BASE_URL}"
+echo "🔗 海尔 IAM 授权回调地址（redirect_uri）: ${RESOLVED_AUTH_BASE_URL}/api/haier-auth/callback"
+
+# 关键约束：固定使用单进程（--workers 1）协程并发模式，确保进程内存态凭证保险箱与挂起查询暂存池一致且零落盘
 if [[ "${1:-}" == "--dev" ]]; then
   echo "🚀 以开发热重载模式启动海尔政企 CRM 飞书智能研判平台 (${HOST}:${PORT}) ..."
   exec uv run --no-sync --project backend uvicorn app.gateway.app:app \

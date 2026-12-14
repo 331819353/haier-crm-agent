@@ -72,6 +72,10 @@ def reset_haier_singletons(monkeypatch):
     monkeypatch.setenv("FEISHU_APP_ID", "cli_unit_test_offline")
     monkeypatch.setenv("FEISHU_APP_SECRET", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
     for env_key in (
+        "GATEWAY_HOST",
+        "GATEWAY_PORT",
+        "HAIER_SERVER_IP",
+        "HAIER_ALLOW_LOOPBACK_PUBLIC_URL",
         "AI_BASE_URL",
         "AI_API_KEY",
         "AI_BUSINESS_MODEL",

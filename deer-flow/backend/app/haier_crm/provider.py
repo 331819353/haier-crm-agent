@@ -1,21 +1,25 @@
-"""海尔政企 CRM 双模可插拔认证凭证提供器（飞书安全卡片模式 + 海尔集团统一身份认证 IAMA/SSO 模式）。
+"""海尔政企 CRM 双模可插拔认证凭证提供器与部署服务器 IP 自适应解析模块。
 
-原生支持海尔集团统一身份认证平台（``HAIER_IAM_HOST=https://iama.haier.net``）：
-1. 当配置了 ``HAIER_IAM_HOST`` 与 ``HAIER_IAM_CLIENT_ID`` 时，除非 ``HAIER_AUTH_MODE`` 显式指定为
-   ``card``，系统自动启用 ``sso`` 企业单点登录模式。
-2. 自动派生经线上实测验证的海尔 IAMA 统一登录页路径（默认 ``/#/login``，即
-   ``https://iama.haier.net/?response_type=code&client_id=...&redirect_uri=...&state=...#/login``）
-   与授权码换票接口（默认 ``/api/oauth/token/code``，携带 ``Application-Key: <client_id>``），
-   同时兼容通过 ``HAIER_IAM_AUTHORIZE_PATH`` / ``HAIER_SSO_AUTHORIZE_URL`` 与
-   ``HAIER_IAM_TOKEN_PATH`` / ``HAIER_SSO_TOKEN_URL`` 显式覆盖。
-3. 换票响应同时支持顶层 ``body["access_token"]`` 与海尔 IAMA 嵌套信封 ``body["data"]["access_token"]``，
-   并兼容 JSON 载荷、表单载荷（form-urlencoded）与 HTTP Basic Auth 自动降级重试。
+原生支持海尔集团统一身份认证平台（``HAIER_IAM_HOST=https://iama.haier.net``）与多机部署场景：
+1. 自动识别部署服务器真实网卡局域网/内网/公网 IPv4 地址（:func:`detect_deployment_host_ip`），
+   严格过滤回环地址（``127.0.0.0/8``）、链路本地地址（``169.254.0.0/16``）、代理/TUN 虚拟假地址段
+   （``198.18.0.0/15``）以及 ``utun*``/``tun*``/``docker*``/``bridge*``/``veth*`` 等虚拟网卡，
+   彻底杜绝群聊或话题提问时单点登录误跳转至 ``127.0.0.1`` 或不可达虚拟网卡 IP。
+2. 对历史未跟踪的 ``.env`` 文件具备向后自愈能力：即使服务器已有 ``.env`` 仍残留
+   ``HAIER_AUTH_PUBLIC_BASE_URL=http://127.0.0.1:8001``，只要未显式开启
+   ``HAIER_ALLOW_LOOPBACK_PUBLIC_URL=1``，系统会自动将其中的回环主机升级为当前部署服务器真实 IP。
+3. 支持 ``HAIER_SERVER_IP`` 快捷配置及请求头 ``Host`` / ``X-Forwarded-Host`` 动态固定 ``redirect_uri``，
+   确保授权跳转与 ``/api/oauth/token/code`` 换票使用完全一致的回调地址。
 """
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
+import re
+import socket
+import subprocess
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -23,18 +27,62 @@ from urllib.parse import urlencode, urlparse, urlunparse
 
 import httpx
 
-from app.haier_crm.auth_router import build_haier_auth_login_url, issue_haier_auth_ticket
+from app.haier_crm.auth_router import (
+    build_haier_auth_login_url,
+    get_auth_ticket_store,
+    issue_haier_auth_ticket,
+)
 from app.haier_crm.secret import SecretToken
 from app.haier_crm.vault import InMemoryTokenVault, get_token_vault
 
 logger = logging.getLogger(__name__)
 
 # 经海尔集团统一身份认证中心（https://iama.haier.net）实测确认的默认端点路径：
-# - 前端 HashRouter 登录入口读取 location.search 中的 response_type/client_id/redirect_uri/state 并路由至 #/login
-# - 后端授权码换取 Token 接口为 POST /api/oauth/token/code（JSON 请求体 + Application-Key 请求头）
 DEFAULT_HAIER_IAM_AUTHORIZE_PATH = "/#/login"
 DEFAULT_HAIER_IAM_TOKEN_PATH = "/api/oauth/token/code"
-DEFAULT_LOCAL_GATEWAY_BASE_URL = "http://127.0.0.1:8001"
+DEFAULT_GATEWAY_PORT = 8001
+
+# RFC 2544 基准测试网段（常被 Clash / Surge / sing-box 等透明代理 TUN 网卡用作 Fake-IP 段，外部不可达）
+_BENCHMARK_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+# 明确排除的虚拟网卡、隧道网卡、容器网桥与系统内部点对点接口前缀
+_IGNORED_INTERFACE_PREFIXES: tuple[str, ...] = (
+    "lo",
+    "utun",
+    "tun",
+    "tap",
+    "docker",
+    "br-",
+    "bridge",
+    "veth",
+    "virbr",
+    "vmnet",
+    "vmenet",
+    "vboxnet",
+    "awdl",
+    "llw",
+    "anpi",
+    "gif",
+    "stf",
+    "ap",
+    "cni",
+    "flannel",
+    "calico",
+    "kube",
+    "tailscale",
+    "wg",
+    "zt",
+)
+
+_LOOPBACK_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "127.0.0.1",
+        "localhost",
+        "0.0.0.0",
+        "::1",
+        "[::1]",
+    }
+)
 
 
 def _clean_non_placeholder(value: str | None) -> str:
@@ -44,6 +92,367 @@ def _clean_non_placeholder(value: str | None) -> str:
     if stripped.startswith("<") and stripped.endswith(">"):
         return ""
     return stripped
+
+
+def _allow_loopback_public_url() -> bool:
+    """判断是否显式允许使用 ``127.0.0.1`` / ``localhost`` 作为对外认证回调基地址。"""
+    flag = os.getenv("HAIER_ALLOW_LOOPBACK_PUBLIC_URL", "").strip().lower()
+    return flag in {"1", "true", "yes", "on"}
+
+
+def _default_gateway_port() -> int:
+    raw = os.getenv("GATEWAY_PORT", "").strip()
+    if raw.isdigit():
+        port = int(raw)
+        if 1 <= port <= 65535:
+            return port
+    return DEFAULT_GATEWAY_PORT
+
+
+def is_loopback_or_wildcard_host(hostname: str | None) -> bool:
+    """判断主机名是否为回环地址或全零监听地址（如 ``127.0.0.1``、``localhost``、``0.0.0.0``、``::1``）。"""
+    if not isinstance(hostname, str) or not hostname.strip():
+        return True
+    cleaned = hostname.strip().strip("[]").lower()
+    if cleaned in _LOOPBACK_HOSTNAMES:
+        return True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+        return bool(addr.is_loopback or addr.is_unspecified)
+    except ValueError:
+        return False
+
+
+def is_usable_deployment_ipv4(ip_str: str) -> bool:
+    """校验 IPv4 字符串是否可作为部署服务器对外访问地址（拒绝回环、链路本地及 198.18.0.0/15 虚拟代理地址）。"""
+    if not isinstance(ip_str, str) or not ip_str.strip():
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str.strip())
+    except ValueError:
+        return False
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return False
+    if (
+        addr.is_loopback
+        or addr.is_unspecified
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+    ):
+        return False
+    if addr in _BENCHMARK_FAKE_IP_NET:
+        return False
+    # 过滤常见 /24 虚拟网桥网关占位地址（末段为 .0 或 .255）
+    octets = ip_str.strip().split(".")
+    if len(octets) == 4 and octets[3] in {"0", "255"}:
+        return False
+    return True
+
+
+def _is_ignored_interface(iface_name: str) -> bool:
+    lowered = iface_name.strip().lower()
+    if not lowered:
+        return True
+    return any(lowered.startswith(prefix) for prefix in _IGNORED_INTERFACE_PREFIXES)
+
+
+def _interface_priority_rank(iface_name: str, *, default_route_iface: str | None) -> int:
+    """计算物理/服务器网卡优先级（越小越优先）。"""
+    cleaned = iface_name.strip()
+    lowered = cleaned.lower()
+    if default_route_iface and cleaned == default_route_iface and not _is_ignored_interface(cleaned):
+        return 0
+    if lowered in {"eth0", "en0", "en1", "bond0"}:
+        return 1
+    if lowered.startswith(("eth", "ens", "eno", "enp", "em", "bond")):
+        return 2
+    if lowered.startswith("en"):
+        return 3
+    if lowered.startswith(("wlan", "wlp")):
+        return 4
+    return 5
+
+
+def _parse_linux_ip_addr_output(output: str) -> list[tuple[str, str, bool]]:
+    """解析 Linux ``ip -4 -o addr show up`` 输出为 ``[(网卡名, IPv4, 是否激活), ...]``。"""
+    results: list[tuple[str, str, bool]] = []
+    # 示例行：2: eth0    inet 10.138.20.55/24 brd 10.138.20.255 scope global eth0\ ...
+    pattern = re.compile(r"^\s*\d+:\s+([^\s:@]+)(?:@[^\s]+)?\s+inet\s+(\d+\.\d+\.\d+\.\d+)(?:/\d+)?\b")
+    for line in output.splitlines():
+        match = pattern.match(line)
+        if match:
+            iface, ip_val = match.group(1), match.group(2)
+            results.append((iface, ip_val, True))
+    return results
+
+
+def _parse_ifconfig_output(output: str) -> list[tuple[str, str, bool]]:
+    """解析 macOS / BSD / Linux ``ifconfig`` 输出为 ``[(网卡名, IPv4, 是否激活), ...]``。"""
+    results: list[tuple[str, str, bool]] = []
+    header_re = re.compile(r"^([A-Za-z0-9_.-]+):\s+flags=\d+<([^>]*)>")
+    linux_header_re = re.compile(r"^([A-Za-z0-9_.-]+)\s+Link encap:")
+    inet_re = re.compile(r"\binet\s+(?:addr:)?(\d+\.\d+\.\d+\.\d+)\b")
+    status_re = re.compile(r"^\s*status:\s*(\S+)", re.IGNORECASE)
+
+    current_iface: str | None = None
+    has_up_flag = True
+    explicit_status: str | None = None
+    current_ips: list[str] = []
+
+    def _flush() -> None:
+        if not current_iface or not current_ips:
+            return
+        is_active = has_up_flag and (explicit_status is None or explicit_status == "active")
+        for ip_item in current_ips:
+            results.append((current_iface, ip_item, is_active))
+
+    for raw_line in output.splitlines():
+        hdr = header_re.match(raw_line)
+        if hdr:
+            _flush()
+            current_iface = hdr.group(1)
+            flags_tokens = {tok.strip().upper() for tok in hdr.group(2).split(",") if tok.strip()}
+            has_up_flag = "UP" in flags_tokens
+            explicit_status = None
+            current_ips = []
+            continue
+
+        lhdr = linux_header_re.match(raw_line)
+        if lhdr:
+            _flush()
+            current_iface = lhdr.group(1)
+            has_up_flag = True
+            explicit_status = None
+            current_ips = []
+            continue
+
+        if not raw_line.strip():
+            _flush()
+            current_iface = None
+            current_ips = []
+            continue
+
+        if current_iface is None:
+            continue
+
+        st_match = status_re.match(raw_line)
+        if st_match:
+            explicit_status = st_match.group(1).strip().lower()
+            continue
+
+        if "UP" in raw_line and "RUNNING" in raw_line and "MTU" in raw_line.upper():
+            has_up_flag = True
+
+        for ip_match in inet_re.finditer(raw_line):
+            current_ips.append(ip_match.group(1))
+
+    _flush()
+    return results
+
+
+def _detect_default_route_interface() -> str | None:
+    """探测操作系统默认路由绑定的物理出口网卡名称（自动跳过 ``utun*``/``tun*`` 隧道网卡）。"""
+    # 1. Linux: ip -4 route show default
+    for cmd in (
+        ["ip", "-4", "route", "show", "default"],
+        ["/sbin/ip", "-4", "route", "show", "default"],
+        ["/usr/sbin/ip", "-4", "route", "show", "default"],
+    ):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0 and proc.stdout:
+            for dev_match in re.finditer(r"\bdev\s+([^\s]+)", proc.stdout):
+                candidate = dev_match.group(1).strip()
+                if not _is_ignored_interface(candidate):
+                    return candidate
+
+    # 2. macOS / BSD: route -n get default（以及内网网段路由兜底，防止全局 VPN 抢占 default 到 utun）
+    for route_target in ("default", "10.0.0.1", "192.168.1.1"):
+        for route_bin in ("route", "/sbin/route"):
+            try:
+                proc = subprocess.run(
+                    [route_bin, "-n", "get", route_target],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode == 0 and proc.stdout:
+                m = re.search(r"^\s*interface:\s*(\S+)", proc.stdout, re.MULTILINE)
+                if m:
+                    candidate = m.group(1).strip()
+                    if not _is_ignored_interface(candidate):
+                        return candidate
+            break
+    return None
+
+
+def _collect_os_interface_ipv4s() -> list[tuple[str, str, bool]]:
+    """枚举本机所有网卡的 IPv4 地址列表 ``[(网卡名, IPv4, 是否激活), ...]``。"""
+    collected: list[tuple[str, str, bool]] = []
+
+    for ip_cmd in (
+        ["ip", "-4", "-o", "addr", "show", "up"],
+        ["/sbin/ip", "-4", "-o", "addr", "show", "up"],
+        ["/usr/sbin/ip", "-4", "-o", "addr", "show", "up"],
+    ):
+        try:
+            proc = subprocess.run(ip_cmd, capture_output=True, text=True, timeout=2.0, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0 and proc.stdout.strip():
+            collected.extend(_parse_linux_ip_addr_output(proc.stdout))
+            break
+
+    if not collected:
+        for ifc_cmd in (["ifconfig"], ["/sbin/ifconfig"], ["/usr/sbin/ifconfig"]):
+            try:
+                proc = subprocess.run(ifc_cmd, capture_output=True, text=True, timeout=2.0, check=False)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode == 0 and proc.stdout.strip():
+                collected.extend(_parse_ifconfig_output(proc.stdout))
+                break
+
+    return collected
+
+
+def _select_best_deployment_ip(
+    candidates: list[tuple[str, str, bool]],
+    *,
+    default_route_iface: str | None = None,
+) -> str | None:
+    """从网卡候选集中筛选最佳部署服务 IPv4（严格排除回环、虚拟网卡与 198.18.0.0/15 代理网段）。"""
+    scored: list[tuple[int, int, str]] = []
+    for idx, (iface, ip_val, is_active) in enumerate(candidates):
+        if not is_active:
+            continue
+        if _is_ignored_interface(iface):
+            continue
+        if not is_usable_deployment_ipv4(ip_val):
+            continue
+        rank = _interface_priority_rank(iface, default_route_iface=default_route_iface)
+        scored.append((rank, idx, ip_val.strip()))
+
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (item[0], item[1]))
+    return scored[0][2]
+
+
+def detect_deployment_host_ip() -> str:
+    """自动检测当前部署服务器的真实可达 IP（或 ``HAIER_SERVER_IP`` 显式指定的主机地址）。
+
+    检测顺序：
+    1. 优先读取环境变量 ``HAIER_SERVER_IP``（非空、非占位符且非回环地址时直接采用）。
+    2. 枚举操作系统真实物理/服务器网卡（``ip -4 -o addr`` / ``ifconfig``）并结合默认路由出口网卡，
+       严格剔除 ``lo*``/``utun*``/``tun*``/``docker*``/``bridge*`` 等虚拟接口及 ``198.18.0.0/15`` 代理假 IP。
+    3. 若命令不可用，尝试通过针对内网网段的无发包 UDP 套接字探测本机出口地址（同样严格校验 ``is_usable_deployment_ipv4``）。
+    4. 仅在机器完全不存在任何可用非回环网卡时兜底返回 ``"127.0.0.1"``。
+    """
+    configured_host = _clean_non_placeholder(os.getenv("HAIER_SERVER_IP"))
+    if configured_host:
+        if "://" in configured_host:
+            parsed_cfg = urlparse(configured_host)
+            configured_host = parsed_cfg.hostname or ""
+        if configured_host and (not is_loopback_or_wildcard_host(configured_host) or _allow_loopback_public_url()):
+            return configured_host
+
+    default_iface = _detect_default_route_interface()
+    candidates = _collect_os_interface_ipv4s()
+    selected = _select_best_deployment_ip(candidates, default_route_iface=default_iface)
+    if selected:
+        return selected
+
+    for probe_target in ("10.255.255.255", "192.168.255.255", "172.16.255.255"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect((probe_target, 80))
+                local_ip = sock.getsockname()[0]
+                if is_usable_deployment_ipv4(local_ip):
+                    return local_ip
+        except OSError:
+            continue
+
+    return "127.0.0.1"
+
+
+def rewrite_loopback_url_for_deployment(raw_url: str, *, host_ip: str | None = None) -> str:
+    """当环境变量中的 URL 主机为 ``127.0.0.1`` / ``localhost`` / ``0.0.0.0`` 时自动替换为部署服务真实 IP。"""
+    cleaned = _clean_non_placeholder(raw_url)
+    if not cleaned:
+        return ""
+    if _allow_loopback_public_url():
+        return cleaned.rstrip("/") if cleaned.count("/") <= 2 else cleaned
+
+    parsed = urlparse(cleaned)
+    if not parsed.scheme or not is_loopback_or_wildcard_host(parsed.hostname):
+        return cleaned.rstrip("/") if not parsed.path or parsed.path == "/" else cleaned
+
+    resolved_ip = host_ip or detect_deployment_host_ip()
+    port = parsed.port or _default_gateway_port()
+    formatted_host = f"[{resolved_ip}]" if ":" in resolved_ip and not resolved_ip.startswith("[") else resolved_ip
+    if (parsed.scheme == "http" and port == 80) or (parsed.scheme == "https" and port == 443):
+        netloc = formatted_host
+    else:
+        netloc = f"{formatted_host}:{port}"
+
+    rebuilt = urlunparse(parsed._replace(netloc=netloc))
+    return rebuilt.rstrip("/") if not parsed.path or parsed.path == "/" else rebuilt
+
+
+def resolve_public_base_url(
+    explicit_public_base_url: str | None = None,
+    *,
+    default_auto: bool = False,
+) -> str:
+    """解析网关对外公共基地址（如 ``http://192.168.110.190:8001``）。
+
+    - 若调用方通过 Python 参数显式传入非空 *explicit_public_base_url*：除 ``"auto"`` 外原样尊重该显式值，
+      以保证单元测试夹具的确定性。
+    - 若从环境变量 ``HAIER_AUTH_PUBLIC_BASE_URL`` / ``HAIER_SERVER_IP`` 解析：
+      * 配置为 ``"auto"``，或配置了旧版回环地址（如 ``http://127.0.0.1:8001``）且未开启
+        ``HAIER_ALLOW_LOOPBACK_PUBLIC_URL=1`` 时，自动升级为 ``http://<部署服务IP>:<GATEWAY_PORT>``；
+      * 若 ``HAIER_AUTH_PUBLIC_BASE_URL`` 未设置但设置了 ``HAIER_SERVER_IP`` 或 ``default_auto=True``，
+        同样自动构建 ``http://<部署服务IP>:<GATEWAY_PORT>``。
+    """
+    port = _default_gateway_port()
+
+    if explicit_public_base_url is not None:
+        cleaned_explicit = _clean_non_placeholder(explicit_public_base_url)
+        if not cleaned_explicit:
+            return ""
+        if cleaned_explicit.lower() == "auto":
+            host_ip = detect_deployment_host_ip()
+            return f"http://{host_ip}:{port}"
+        return cleaned_explicit.rstrip("/")
+
+    raw_env = _clean_non_placeholder(os.getenv("HAIER_AUTH_PUBLIC_BASE_URL"))
+    if raw_env:
+        if raw_env.lower() == "auto":
+            host_ip = detect_deployment_host_ip()
+            return f"http://{host_ip}:{port}"
+        return rewrite_loopback_url_for_deployment(raw_env).rstrip("/")
+
+    server_ip_env = _clean_non_placeholder(os.getenv("HAIER_SERVER_IP"))
+    if server_ip_env:
+        if server_ip_env.startswith(("http://", "https://")):
+            return rewrite_loopback_url_for_deployment(server_ip_env).rstrip("/")
+        host_ip = detect_deployment_host_ip()
+        return f"http://{host_ip}:{port}"
+
+    if default_auto:
+        if _allow_loopback_public_url():
+            return f"http://127.0.0.1:{port}"
+        host_ip = detect_deployment_host_ip()
+        return f"http://{host_ip}:{port}"
+
+    return ""
 
 
 def _join_host_and_path(host: str, path: str) -> str:
@@ -80,7 +489,7 @@ def _extract_access_token_from_body(body: Any) -> str | None:
 
 
 class HaierTokenProvider:
-    """基于 :class:`InMemoryTokenVault` 的双模海尔政企 CRM 凭证提供器（原生适配海尔 IAMA）。"""
+    """基于 :class:`InMemoryTokenVault` 的双模海尔政企 CRM 凭证提供器（原生适配海尔 IAMA 与多机部署 IP 识别）。"""
 
     def __init__(
         self,
@@ -148,11 +557,7 @@ class HaierTokenProvider:
 
     @property
     def auth_mode(self) -> str:
-        """返回当前生效的认证模式（``card`` 或 ``sso``）。
-
-        当配置了 ``HAIER_IAM_HOST`` 与 ``HAIER_IAM_CLIENT_ID`` 且未显式将 ``HAIER_AUTH_MODE``
-        强制设为 ``card`` 时，自动启用 ``sso`` 模式。
-        """
+        """返回当前生效的认证模式（``card`` 或 ``sso``）。"""
         if self._explicit_auth_mode:
             return "sso" if self._explicit_auth_mode == "sso" else "card"
         env_mode = os.getenv("HAIER_AUTH_MODE", "").strip().lower()
@@ -162,8 +567,18 @@ class HaierTokenProvider:
             return "sso"
         return "card"
 
+    def has_explicit_non_loopback_redirect_uri(self) -> bool:
+        """判断是否已显式配置了非回环的固定 ``redirect_uri``。"""
+        if self._redirect_uri is not None and _clean_non_placeholder(self._redirect_uri):
+            return True
+        for env_key in ("HAIER_IAM_REDIRECT_URI", "HAIER_SSO_REDIRECT_URI"):
+            raw = _clean_non_placeholder(os.getenv(env_key))
+            if raw and not is_loopback_or_wildcard_host(urlparse(raw).hostname):
+                return True
+        return False
+
     def resolve_authorize_url(self) -> str:
-        """解析企业统一身份认证授权跳转端点（显式 ``HAIER_SSO_AUTHORIZE_URL`` 优先，否则由 ``HAIER_IAM_HOST`` 派生）。"""
+        """解析企业统一身份认证授权跳转端点。"""
         explicit = _clean_non_placeholder(self._authorize_url) or _clean_non_placeholder(os.getenv("HAIER_SSO_AUTHORIZE_URL"))
         if explicit:
             return explicit
@@ -178,7 +593,7 @@ class HaierTokenProvider:
         return _join_host_and_path(host, path)
 
     def resolve_token_url(self) -> str:
-        """解析授权码换票端点（显式 ``HAIER_SSO_TOKEN_URL`` 优先，否则由 ``HAIER_IAM_HOST`` 派生 ``/api/oauth/token/code``）。"""
+        """解析授权码换票端点。"""
         explicit = (
             _clean_non_placeholder(self._token_url)
             or _clean_non_placeholder(os.getenv("HAIER_SSO_TOKEN_URL"))
@@ -198,25 +613,35 @@ class HaierTokenProvider:
         return _join_host_and_path(host, path)
 
     def resolve_redirect_uri(self) -> str:
-        """解析 OAuth2 授权回调地址 ``redirect_uri``。"""
-        explicit = (
-            _clean_non_placeholder(self._redirect_uri)
-            or _clean_non_placeholder(os.getenv("HAIER_IAM_REDIRECT_URI"))
-            or _clean_non_placeholder(os.getenv("HAIER_SSO_REDIRECT_URI"))
+        """解析 OAuth2 授权回调地址 ``redirect_uri``（自动将环境变量中的回环地址升级为部署服务器真实 IP）。"""
+        if self._redirect_uri is not None and _clean_non_placeholder(self._redirect_uri):
+            explicit_kw = _clean_non_placeholder(self._redirect_uri)
+            if explicit_kw.lower() == "auto":
+                base = resolve_public_base_url("auto")
+                return f"{base}/api/haier-auth/callback"
+            return explicit_kw
+
+        env_redirect = _clean_non_placeholder(os.getenv("HAIER_IAM_REDIRECT_URI")) or _clean_non_placeholder(
+            os.getenv("HAIER_SSO_REDIRECT_URI")
         )
-        if explicit:
-            return explicit
-        public_base = _clean_non_placeholder(
-            self._public_base_url if self._public_base_url is not None else os.getenv("HAIER_AUTH_PUBLIC_BASE_URL", "")
-        )
+        if env_redirect:
+            if env_redirect.lower() == "auto":
+                base = resolve_public_base_url("auto")
+                return f"{base}/api/haier-auth/callback"
+            return rewrite_loopback_url_for_deployment(env_redirect)
+
+        public_base = resolve_public_base_url(self._public_base_url, default_auto=bool(self.iam_host))
         if public_base:
             return f"{public_base.rstrip('/')}/api/haier-auth/callback"
-        if self.iam_host:
-            return f"{DEFAULT_LOCAL_GATEWAY_BASE_URL}/api/haier-auth/callback"
         return ""
 
-    def build_iam_authorize_redirect_url(self, *, ticket: str) -> str | None:
-        """使用已签发的短期内存签名票据 ``ticket`` 构建跳转海尔 IAMA / OAuth2 的完整授权 URL。"""
+    def build_iam_authorize_redirect_url(
+        self,
+        *,
+        ticket: str,
+        redirect_uri: str | None = None,
+    ) -> str | None:
+        """使用短期内存签名票据 ``ticket`` 构建跳转海尔 IAMA / OAuth2 的完整授权 URL。"""
         authorize_url = self.resolve_authorize_url()
         if not authorize_url:
             return None
@@ -226,11 +651,11 @@ class HaierTokenProvider:
             "state": ticket,
         }
         cid = self.client_id
-        redirect_uri = self.resolve_redirect_uri()
+        effective_redirect = _clean_non_placeholder(redirect_uri) or self.resolve_redirect_uri()
         if cid:
             params["client_id"] = cid
-        if redirect_uri:
-            params["redirect_uri"] = redirect_uri
+        if effective_redirect:
+            params["redirect_uri"] = effective_redirect
 
         parsed = urlparse(authorize_url)
         existing_query = f"{parsed.query}&" if parsed.query else ""
@@ -238,10 +663,7 @@ class HaierTokenProvider:
         return urlunparse(updated)
 
     def try_silent_exchange(self, open_id: str) -> SecretToken | None:
-        """优先读取内存已有凭证；若未命中且处于 ``sso`` 模式且配置了静默换票端点，则尝试静默换票。
-
-        在默认 ``card`` 模式下，仅返回内存保险箱中已有的有效凭证，否则返回 ``None``。
-        """
+        """优先读取内存已有凭证；若未命中且处于 ``sso`` 模式且配置了静默换票端点，则尝试静默换票。"""
         if not isinstance(open_id, str) or not open_id.strip():
             return None
         normalized_open_id = open_id.strip()
@@ -295,7 +717,6 @@ class HaierTokenProvider:
                 response.raise_for_status()
                 body = response.json()
         except Exception as exc:
-            # 严禁记录任何响应体、请求体或客户端密钥。
             logger.warning("海尔企业 SSO 静默换票失败 open_id=%s (%s)", normalized_open_id, type(exc).__name__)
             return None
 
@@ -315,24 +736,12 @@ class HaierTokenProvider:
         open_id: str,
         pending_request_id: str | None = None,
     ) -> str | None:
-        """构建飞书「🔐 点击进行海尔认证」按钮跳转链接（短期内存签名票据保护）。
-
-        - 若配置了 ``HAIER_AUTH_PUBLIC_BASE_URL``：返回网关 ``/api/haier-auth/login?ticket=...``
-          私有认证入口（在 ``sso`` 模式下自动 302 跳转至海尔 IAMA 单点登录页，或展示私有密码认证页）。
-        - 否则在 ``sso`` 模式（含配置 ``HAIER_IAM_HOST`` + ``HAIER_IAM_CLIENT_ID`` 自动激活）下：
-          直接返回携带 ``client_id``、``response_type=code``、``state=<ticket>`` 与 ``redirect_uri``
-          的海尔 IAMA / 企业 OAuth2 授权链接。
-        - 均未配置时返回 ``None``。
-        """
+        """构建飞书「🔐 点击进行海尔认证」按钮跳转链接（自动解析部署服务器 IP，拒绝回环 ``127.0.0.1``）。"""
         if not isinstance(open_id, str) or not open_id.strip():
             return None
         normalized_open_id = open_id.strip()
 
-        public_base = _clean_non_placeholder(
-            self._public_base_url
-            if self._public_base_url is not None
-            else os.getenv("HAIER_AUTH_PUBLIC_BASE_URL", "")
-        )
+        public_base = resolve_public_base_url(self._public_base_url, default_auto=False)
         if public_base:
             return build_haier_auth_login_url(
                 normalized_open_id,
@@ -346,22 +755,26 @@ class HaierTokenProvider:
         if not self.resolve_authorize_url():
             return None
 
+        effective_redirect = self.resolve_redirect_uri()
         signed_ticket = issue_haier_auth_ticket(normalized_open_id, pending_request_id)
-        return self.build_iam_authorize_redirect_url(ticket=signed_ticket)
+        if effective_redirect:
+            get_auth_ticket_store().pin_redirect_uri(signed_ticket, effective_redirect)
+        return self.build_iam_authorize_redirect_url(
+            ticket=signed_ticket,
+            redirect_uri=effective_redirect or None,
+        )
 
     def exchange_authorization_code(
         self,
         code: str,
         *,
         open_id: str,
+        redirect_uri: str | None = None,
     ) -> SecretToken | None:
         """使用海尔 IAMA / OAuth2 授权码（``code``）换取个人访问凭证并写入内存保险箱。
 
-        同时兼容：
-        1. 海尔集团统一身份认证 ``/api/oauth/token/code``（JSON 请求体 + ``Application-Key`` 头，
-           返回 ``{"resultCode": "0", "data": {"access_token": ...}}`` 或 ``{"access_token": ...}``）。
-        2. 标准 OAuth2 ``/oauth/token``（表单请求体 ``grant_type=authorization_code``，以及在返回
-           HTTP 401 时自动切换至 HTTP Basic Auth ``(client_id, client_secret)`` 重试）。
+        若传入票据绑定的 *redirect_uri*（由用户浏览器实际访问的网关 Host 派生并固定），
+        优先使用该精确 *redirect_uri* 发起换票，保证与授权请求阶段 100% 一致。
         """
         if not isinstance(code, str) or not code.strip():
             return None
@@ -386,14 +799,14 @@ class HaierTokenProvider:
 
         cid = self.client_id
         csecret = self.client_secret
-        redirect_uri = self.resolve_redirect_uri()
+        effective_redirect = _clean_non_placeholder(redirect_uri) or self.resolve_redirect_uri()
 
         payload: dict[str, str] = {
             "grant_type": "authorization_code",
             "code": normalized_code,
         }
-        if redirect_uri:
-            payload["redirect_uri"] = redirect_uri
+        if effective_redirect:
+            payload["redirect_uri"] = effective_redirect
         if cid:
             payload["client_id"] = cid
         if csecret:

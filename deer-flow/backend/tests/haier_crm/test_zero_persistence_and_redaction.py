@@ -505,7 +505,11 @@ class TestZeroDiskPersistenceAudit:
         assert len(configured_cid) >= 16 and not configured_cid.startswith("<")
         assert len(configured_csecret) >= 16 and not configured_csecret.startswith("<")
         assert env_entries.get("HAIER_AUTH_MODE") == "sso"
-        assert env_entries.get("HAIER_AUTH_PUBLIC_BASE_URL", "").startswith(("http://", "https://"))
+        pub_base = env_entries.get("HAIER_AUTH_PUBLIC_BASE_URL", "")
+        assert pub_base == "auto" or (
+            pub_base.startswith(("http://", "https://")) and "127.0.0.1" not in pub_base and "localhost" not in pub_base
+        ), f"HAIER_AUTH_PUBLIC_BASE_URL 不应硬编码 127.0.0.1 回环地址，实际为: {pub_base}"
+        assert env_entries.get("GATEWAY_HOST") == "0.0.0.0", "GATEWAY_HOST 必须监听 0.0.0.0 以接受部署服务 IP 回调访问"
 
         assert env_entries.get("AI_BASE_URL") == "https://modelapi.haier.net/model/v1"
         assert env_entries.get("AI_BUSINESS_MODEL") == "DeepSeek-V4-Flash"
