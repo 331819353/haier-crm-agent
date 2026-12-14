@@ -1683,7 +1683,7 @@ class FeishuChannel(Channel):
         )
         card_json = json.dumps(p2p_card, ensure_ascii=False)
         if source_message_id and not from_auth_button:
-            await self._reply_card(source_message_id, card_json, raw_card_content=True, reply_in_thread=False)
+            await self._reply_card(source_message_id, card_json, raw_card_content=True, reply_in_thread=True)
         else:
             await self._send_direct_open_id_card(open_id=sender_open_id, card_json=card_json)
 
@@ -2396,6 +2396,8 @@ class FeishuChannel(Channel):
             action_name = self._non_empty_str(value.get("action"))
             if not action_name and getattr(action_obj, "name", None) == "submit_auth_btn":
                 action_name = "submit_haier_token"
+            elif not action_name and getattr(action_obj, "name", None) == "logout_haier_btn":
+                action_name = "logout_haier_token"
             if not action_name and form_value and extract_submitted_token_from_form(form_value, value):
                 action_name = "submit_haier_token"
             if action_name in {"submit_haier_token", "logout_haier_token", "new_opportunity_session", "open_haier_auth"}:

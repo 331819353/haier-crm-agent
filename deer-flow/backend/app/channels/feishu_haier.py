@@ -604,6 +604,14 @@ def build_haier_auth_card_v2(
             }
         )
 
+    submit_payload = {
+        "action": "submit_haier_token",
+        "pending_request_id": pending_request_id or "",
+        "is_ephemeral": bool(is_ephemeral),
+        "chat_id": chat_id,
+        "chat_type": chat_type or "p2p",
+    }
+
     body_elements.append(
         {
             "tag": "form",
@@ -615,7 +623,6 @@ def build_haier_auth_card_v2(
                     "input_type": "password",
                     "show_icon": True,
                     "required": True,
-                    "max_length": 4096,
                     "placeholder": {
                         "tag": "plain_text",
                         "content": "请粘贴海尔政企CRM单点登录 Bearer Token（输入自动掩码）",
@@ -630,13 +637,13 @@ def build_haier_auth_card_v2(
                         "tag": "plain_text",
                         "content": "安全注入并继续分析" if pending_request_id else "安全注入凭证",
                     },
-                    "value": {
-                        "action": "submit_haier_token",
-                        "pending_request_id": pending_request_id or "",
-                        "is_ephemeral": bool(is_ephemeral),
-                        "chat_id": chat_id,
-                        "chat_type": chat_type or "p2p",
-                    },
+                    "value": submit_payload,
+                    "behaviors": [
+                        {
+                            "type": "callback",
+                            "value": submit_payload,
+                        }
+                    ],
                 },
             ],
         }
@@ -646,7 +653,7 @@ def build_haier_auth_card_v2(
         "schema": "2.0",
         "config": {
             "wide_screen_mode": True,
-            "update_multi": False,
+            "update_multi": True,
         },
         "header": {
             "template": "wathet",
@@ -664,11 +671,15 @@ def build_haier_auth_card_v2(
 def build_haier_auth_success_card_v2(*, ttl_minutes: int, chat_id: str, resumed_query: bool) -> dict[str, Any]:
     """认证提交成功后原地替换私聊表单的脱敏状态卡片（彻底移除输入框）。"""
     resume_line = "\n- 🚀 已自动恢复您刚才挂起的战略商机分析请求，请稍候查看研判报告。" if resumed_query else "\n- 现在可直接输入 **商机ID** 或 **客户名称** 发起战略商机分析。"
+    logout_payload = {
+        "action": "logout_haier_token",
+        "chat_id": chat_id,
+    }
     return {
         "schema": "2.0",
         "config": {
             "wide_screen_mode": True,
-            "update_multi": False,
+            "update_multi": True,
         },
         "header": {
             "template": "green",
@@ -691,10 +702,13 @@ def build_haier_auth_success_card_v2(*, ttl_minutes: int, chat_id: str, resumed_
                     "name": "logout_haier_btn",
                     "type": "default",
                     "text": {"tag": "plain_text", "content": "🔒 注销凭证"},
-                    "value": {
-                        "action": "logout_haier_token",
-                        "chat_id": chat_id,
-                    },
+                    "value": logout_payload,
+                    "behaviors": [
+                        {
+                            "type": "callback",
+                            "value": logout_payload,
+                        }
+                    ],
                 },
             ],
         },

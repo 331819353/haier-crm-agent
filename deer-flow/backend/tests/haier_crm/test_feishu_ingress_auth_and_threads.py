@@ -52,9 +52,24 @@ def _walk_card_elements(node: Any) -> list[dict[str, Any]]:
     return found
 
 
+def _extract_button_callback_value(btn: dict[str, Any]) -> dict[str, Any]:
+    """兼容提取飞书卡片 2.0 按钮顶层 value 或 behaviors[type=callback].value 字典。"""
+    direct = btn.get("value")
+    if isinstance(direct, dict) and direct:
+        return direct
+    for beh in btn.get("behaviors") or []:
+        if isinstance(beh, dict) and isinstance(beh.get("value"), dict):
+            return beh["value"]
+    return {}
+
+
 def _extract_auth_card_details(card: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """校验卡片 2.0 密码表单结构并返回 (输入框字段名, 提交按钮回传字典)。"""
+    """校验卡片 2.0 密码表单结构（含 update_multi=True 规则）并返回 (输入框字段名, 提交按钮回传字典)。"""
     assert card.get("schema") == "2.0", f"认证卡片必须采用 Card Schema 2.0: {card}"
+    card_cfg = card.get("config") or {}
+    assert card_cfg.get("update_multi") is True, (
+        f"飞书 Card Schema 2.0 强制要求 update_multi=True（禁止为 False 否则触发 230099/300302）: {card}"
+    )
     all_nodes = _walk_card_elements(card)
 
     forms = [n for n in all_nodes if n.get("tag") == "form"]
@@ -72,11 +87,11 @@ def _extract_auth_card_details(card: dict[str, Any]) -> tuple[str, dict[str, Any
         and (
             n.get("form_action_type") == "submit"
             or n.get("action_type") == "form_submit"
-            or (isinstance(n.get("value"), dict) and n["value"].get("action") == "submit_haier_token")
+            or _extract_button_callback_value(n).get("action") == "submit_haier_token"
         )
     ]
     assert submit_buttons, f"认证卡片必须包含 submit_haier_token 提交按钮: {card}"
-    btn_val = submit_buttons[0].get("value") or {}
+    btn_val = _extract_button_callback_value(submit_buttons[0])
     assert btn_val.get("action") == "submit_haier_token"
     return input_name, btn_val
 
@@ -682,6 +697,93 @@ class TestCard20AuthOpenButtonPrivacyWipeAndAutoResume:
             resumed = harness.drain_inbound_messages()
             assert len(resumed) == 1
             assert "SJ20267700" in resumed[0].text
+
+    def test_all_card_builders_set_update_multi_true_preventing_feishu_230099_300302(self):
+        """回归验证全量飞书卡片构建器（含 Card 2.0 与交互卡片）均显式设置 update_multi=True，杜绝飞书服务端 230099/300302 编译拒绝。"""
+        from app.channels.feishu_haier import (
+            build_dm_fallback_notice_card,
+            build_file_shield_card,
+            build_haier_auth_card_v2,
+            build_haier_auth_success_card_v2,
+            build_haier_final_card_content,
+            build_help_card,
+            build_logout_card,
+            build_plaintext_token_warning_card,
+            build_status_card,
+            build_topic_per_session_guidance_card,
+        )
+
+        card_samples: list[tuple[str, dict[str, Any]]] = [
+            (
+                "build_haier_auth_card_v2_p2p",
+                build_haier_auth_card_v2(
+                    pending_request_id="req_reg_01",
+                    chat_id="oc_p2p_reg",
+                    chat_type="p2p",
+                    is_ephemeral=False,
+                    sso_authorize_url="http://127.0.0.1:8001/api/haier-auth/login?ticket=sample.sig",
+                ),
+            ),
+            (
+                "build_haier_auth_card_v2_ephemeral",
+                build_haier_auth_card_v2(
+                    pending_request_id="req_reg_02",
+                    chat_id="oc_grp_reg",
+                    chat_type="group",
+                    is_ephemeral=True,
+                ),
+            ),
+            (
+                "build_haier_auth_success_card_v2",
+                build_haier_auth_success_card_v2(
+                    ttl_minutes=120,
+                    chat_id="oc_p2p_reg",
+                    resumed_query=True,
+                ),
+            ),
+            ("build_dm_fallback_notice_card", json.loads(build_dm_fallback_notice_card(chat_id="oc_grp_reg"))),
+            ("build_plaintext_token_warning_card", json.loads(build_plaintext_token_warning_card())),
+            ("build_file_shield_card", json.loads(build_file_shield_card())),
+            ("build_logout_card", json.loads(build_logout_card(revoked=True))),
+            ("build_topic_per_session_guidance_card", json.loads(build_topic_per_session_guidance_card())),
+            (
+                "build_status_card",
+                json.loads(
+                    build_status_card(
+                        vault_status={"authenticated": True, "remaining_seconds": 3600},
+                        thread_id="df_reg_01",
+                        chat_id="oc_p2p_reg",
+                        chat_type="p2p",
+                        topic_id="om_reg_01",
+                    )
+                ),
+            ),
+            (
+                "build_help_card",
+                json.loads(build_help_card(chat_id="oc_p2p_reg", chat_type="p2p", topic_id="om_reg_01")),
+            ),
+            (
+                "build_haier_final_card_content",
+                json.loads(
+                    build_haier_final_card_content(
+                        "### 1. 战略客户基本面画像\n> **口径说明：** 来自政企CRM-MCP。",
+                        is_high_risk=False,
+                        include_actions=True,
+                        chat_id="oc_p2p_reg",
+                        chat_type="p2p",
+                        topic_id="om_reg_01",
+                    )
+                ),
+            ),
+        ]
+
+        for builder_name, card_dict in card_samples:
+            assert isinstance(card_dict, dict), f"{builder_name} 必须返回有效字典"
+            cfg = card_dict.get("config")
+            assert isinstance(cfg, dict), f"{builder_name} 缺少 config 配置块: {card_dict}"
+            assert cfg.get("update_multi") is True, (
+                f"{builder_name} 必须设置 config.update_multi=True，严禁为 False（否则飞书报错 230099/300302）: {cfg}"
+            )
 
 
 class TestWebTicketAuthRouterIntegration:
