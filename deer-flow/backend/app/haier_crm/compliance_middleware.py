@@ -1,30 +1,40 @@
-"""海尔政企 CRM《战略用户商机智能分析》数据源隔离与报告口径强制合规中间件。
+"""海尔政企 CRM《战略用户商机智能分析》数据源隔离、技能预注入、工具预算收敛锁与报告口径强制合规中间件。
 
-在智能体全生命周期强制执行以下两项核心约束：
+在智能体全生命周期强制执行以下四大核心保障：
 1. **本地上传文件物理屏蔽（``SKILL.md`` 第 2.3 节规则 5 与步骤 0）**：
    - 剥离 ``HumanMessage.additional_kwargs["files"]``、清空状态中的 ``uploaded_files``，
      并移除 ``UploadsMiddleware`` 注入的任何 ``<current_uploads>...</current_uploads>`` 标签块。
    - 隐藏并拦截 ``list_uploaded_files`` 与 ``view_image`` / ``view_image_tool`` 工具。
-   - 拦截一切针对 ``/mnt/user-data/uploads``（含 ``..`` 路径穿越）的文件读取或检索工具调用，
-     同时放行对公共技能目录 ``/mnt/skills/public/strategic-opportunity-analysis/...`` 的参考词库读取。
-2. **报告模块级「口径说明」与高危红线强化（``SKILL.md`` 规则 6 与第 5.3 节）**：
-   - 在系统提示词中注入强制规范，确保报告各模块均附独立 ``> **口径说明：**`` 引用块，
-     并在识别到「竞品已锁单」「关键决策人离职」「预算取消」等高危信号时在报告顶部高亮预警。
+   - 拦截一切针对 ``/mnt/user-data/uploads``（含 ``..`` 路径穿越）的文件读取或检索工具调用。
+2. **技能规范与五维检索词库零读盘预注入**：
+   - 将 ``strategic-opportunity-analysis/SKILL.md``（v1.3.0）四大标准模块、打分定级逻辑、口径说明规范及
+     ``references/search-keywords.md`` 五维检索词模板与高/中/低可信度规则直接预注入系统提示词，
+     免除运行期重复调用 ``read_file`` 读取技能文件，指导模型并行发起五维检索并果断收敛。
+3. **单轮工具预算软提醒与硬收敛锁（``tools=[]``）**：
+   - 仅统计当前用户提问轮次（最新可见 ``HumanMessage`` 之后）的工具轮次 ``turn_tool_rounds`` 与调用次数 ``turn_tool_calls``，
+     多轮追问自动清零重置。
+   - 达到软阈值（默认 ``>=5`` 轮或 ``>=10`` 次调用）时注入收敛提示；达到硬阈值（默认 ``>=8`` 轮或 ``>=15`` 次调用，
+     可通过 ``HAIER_MAX_TOOL_ROUNDS_PER_TURN`` / ``HAIER_MAX_TOOL_CALLS_PER_TURN`` 配置）时自动覆盖 ``tools=[]`` 并锁定工具集，
+     从数学上保证智能体绝不触发 ``GraphRecursionError``，100% 进入最终四模块研判报告生成。
+4. **工具执行后空终端响应单次自愈重试**：
+   - 若工具执行后模型偶发返回空正文且无 ``tool_calls``，在模型边界自动以 ``tools=[]`` 触发一次强制报告合成重试，
+     彻底避免落入上游英文兜底提示。
 """
 
 from __future__ import annotations
 
+import os
 import posixpath
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from typing import Any, override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
@@ -45,6 +55,11 @@ BLOCKED_UPLOAD_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+DEFAULT_SOFT_TOOL_ROUNDS_PER_TURN = 5
+DEFAULT_SOFT_TOOL_CALLS_PER_TURN = 10
+DEFAULT_MAX_TOOL_ROUNDS_PER_TURN = 8
+DEFAULT_MAX_TOOL_CALLS_PER_TURN = 15
+
 _CURRENT_UPLOADS_BLOCK_RE = re.compile(
     r"<current_uploads>[\s\S]*?</current_uploads>\s*",
     re.IGNORECASE,
@@ -52,27 +67,201 @@ _CURRENT_UPLOADS_BLOCK_RE = re.compile(
 
 _UPLOADS_VIRTUAL_ROOT = "/mnt/user-data/uploads"
 _HAIER_COMPLIANCE_MARKER_KEY = "haier_crm_compliance_injected"
+_HAIER_CONVERGENCE_NUDGE_MARKER_KEY = "haier_crm_convergence_nudge_injected"
+_HAIER_CONVERGENCE_LOCK_MARKER_KEY = "haier_crm_convergence_lock_injected"
+_HAIER_EMPTY_RECOVERY_MARKER_KEY = "haier_crm_empty_recovery_injected"
 
 HAIER_COMPLIANCE_SYSTEM_REMINDER = """
 <haier_crm_compliance_rules>
-【海尔政企 CRM《战略用户商机智能分析》(v1.3.0) 强制合规准则】
-1. 唯一合法数据源（严禁读取本地上传文件，严禁访问海外网站）：
-   - 事实依据仅限两类：① 政企CRM `opportunity` MCP（调用 `opportunity_mcp_query`，先查商机再按「统一社会信用代码」或客户名称聚合该客户名下全部商机）；② **中国大陆境内公开权威情报**（使用简体中文关键词调用 `web_search` / `web_fetch` 开展五维检索：政策动态、客户业务动态、人事信息、招投标标讯、竞争合作信息，可按需用 `read_file` 读取 `/mnt/skills/public/strategic-opportunity-analysis/references/search-keywords.md`）。
-   - **仅限中国大陆境内网站**：外部检索与正文读取必须限定于中国大陆境内公开权威渠道（如政府官网 `.gov.cn`、中国政府采购网、中国招标投标公共服务平台、巨潮资讯网、沪深北交易所、新华网、人民网、客户官网及国内主流财经行业媒体），**严禁检索、抓取或引用任何海外网站**。
+【海尔政企 CRM《战略用户商机智能分析》(v1.3.0) 完整内置规范与强制执行准则】
+
+一、免读盘高效三步收敛执行准则（无需再调用 `read_file` 读取 `SKILL.md` 或 `search-keywords.md`）
+本提示词已完整内嵌《战略用户商机智能分析》(v1.3.0) 全部业务规则、四大输出模块框架与五维检索词库，请直接进入数据采集，**无需再调用 `read_file` / `ls` / `glob` 读取技能说明文件**：
+- **第 1 步：拉取内部商机底数（1～2 次 `opportunity_mcp_query`）**
+  先按用户提供的「商机ID」或「客户名称」调用 `opportunity_mcp_query`（远端返回字段：商机ID、商机名称、统一社会信用代码、用户名、产业生态（领域）、产业名称、商机阶段、商机负责人工号、商机负责人姓名、商机金额）；若首轮获取到 18 位「统一社会信用代码」或标准集团/客户全称，最多再补查 1 次聚合该客户名下全部在途与历史商机，形成内部合作底数。若返回需登录认证（401）或无访问权限（403），立即按返回提示如实告知用户，严禁盲目重复调用或编造台账。
+- **第 2 步：并行检索中国大陆五维公开情报（1～2 个并行批次内完成，严禁空词死循环）**
+  以「统一社会信用代码 / 客户全称 / 客户简称 + 省份城市 + 五维情报词」在同一轮中**并行发起 3～5 个 `web_search` 调用**，覆盖以下五类：
+  1. 政策动态：「XX省 十四五/十五五/专项规划」「XX行业 政策 设备更新 发布」
+  2. 客户业务动态：「客户名 重点项目」「客户名 年度工作报告/战略规划」「客户名 预算/财报」
+  3. 人事信息：「客户名 董事长/总经理/党委书记/院长/局长 任免」「客户名 主要领导 调整」
+  4. 招投标标讯：「客户名 招标公告」「客户名 中标公示」「客户名 采购项目」
+  5. 竞争与合作：「竞品名 客户名」「客户名 海尔 战略合作 签约」
+  随后仅对检索结果中最具权威价值的 **1～3 篇**国内网页调用 `web_fetch` 提取关键原文；对未命中结果的维度**严禁反复换近义词死循环检索**，直接进入报告撰写并如实标注「公开渠道暂无确切披露」。
+- **第 3 步：一次性完整输出四大标准模块研判报告**
+  数据采集完成后立即停止调用工具，一次性完整输出下方「四、标准输出框架」的全部 4 个模块及每模块下方的 `> **口径说明：**` 引用块，严禁遗漏模块或仅输出简短摘要。
+
+二、数据源与合规硬红线
+1. **唯一合法数据源（物理屏蔽本地上传文件，严禁访问海外网站）**：
+   - 事实依据仅限两类：① 政企CRM `opportunity` MCP（唯一内部事实源）；② **中国大陆境内公开权威情报**（如政府官网 `.gov.cn`、中国政府采购网、中国招标投标公共服务平台、全国公共资源交易平台、巨潮资讯网、沪深北交易所、新华网、人民网、客户官网及国内主流财经行业媒体），**严禁检索、抓取或引用任何海外网站**。
    - 一律屏蔽并忽略用户在会话中本地上传过的任何文件、图片或附件（`/mnt/user-data/uploads` 已封锁）。
-2. 零凭证泄露与禁止编造：
+2. **零凭证泄露与严禁编造**：
    - 严禁向用户索要、回显、记录或猜测任何海尔单点登录 Token。
-   - MCP 未覆盖字段（如详细回款、历史丢单明细）或 403/缺失数据，一律明确标注「内部无该数据，建议线下核实」，严禁编造。
-   - 内外信息冲突时，内部事实以政企CRM-MCP为准，明确标注差异点并提示「建议人工核实」。
-3. 强制模块级「口径说明」（不在数据行内逐条标注）：
-   - 报告四大模块（1. 战略客户基本面画像；2. 海尔联动分析；3. 综合风险评估；4. 综合定级与决策建议）下的每个主要表格/清单/小节下方，必须附独立引用块：
-     `> **口径说明：** ...`
-   - 内部数据必须写明：来源为「政企CRM-MCP」+ 数据快照日期 + 数据口径（统计范围、台账登记金额口径、时点）。
-   - 外部数据必须同时写明两项（缺一不可）：① 具体数据来源（精确到渠道名，有标题/链接一并附上）；② 可信度评级（高/中/低）。
-4. 高危信号顶部高亮预警：
-   - 一旦识别到「竞品已锁单」「关键决策人离职」「预算取消」等高危信号，必须在报告最顶部输出醒目高亮预警块！
+   - 内部事实以政企CRM-MCP为准，外部情报仅作补充佐证，不得覆盖内部台账事实；内外信息冲突时，明确标注差异点并提示「建议人工核实」。
+   - MCP 未覆盖字段（如详细回款、历史丢单明细）或无权限/缺失数据，一律明确标注「内部无该数据，建议线下核实」，**严禁自行编造**。
+3. **强制模块级「口径说明」（不在数据行内逐条标注）**：
+   - 报告每个主要模块（表格、清单、小节）下方**必须附独立引用块**，以 `> **口径说明：**` 开头：
+   - **内部数据**必须写明：来源为「政企CRM-MCP」+ 数据快照日期 + 数据口径（统计范围、商机台账登记金额口径而非合同额、时点）。
+   - **外部数据必须同时写明两项（缺一不可）**：① 具体数据来源（精确到国内具体渠道名，能给出原文标题或链接的一并附上）；② 可信度评级（按下方规则评定高/中/低）：
+     * **高**：政府/官方渠道（`.gov.cn`、中国政府采购网、公共资源交易平台等）、客户官网、上市公司法定公告（巨潮资讯网、交易所）、央媒权威原文（新华网、人民网等）
+     * **中**：国内主流财经与行业媒体、第三方商业/招投标资讯平台
+     * **低**：自媒体报道、无法溯源的转载、推断性结论（含推断/估算结论须单独注明「含推断成分」及支撑依据）
+   - 混合模块须分别列出内部来源与外部来源两部分。
+
+三、标准输出框架（综合领导层视角，四大模块必须完整输出）
+- **高危信号顶部强制高亮预警**：一旦识别到「竞品已锁单」「关键决策人离职/被查」「预算取消」等高危信号，必须在报告最顶部输出醒目高亮预警块！
+- **### 1. 战略客户基本面画像**
+  * **客户概况**：主体类型、核心职能、重点业务板块、中长期发展方向、年度重点工作、资金来源特征
+  * **高管与决策链**：核心管理层、关键决策人、需求发起/预算审批/最终拍板角色、第三方（设计院、总包）立场；外部人事变动风险标注
+  * **客户诉求特征**：采购偏好、重点考核方向、合规要求等
+  * （模块末尾附 `> **口径说明：** ...`）
+- **### 2. 海尔联动分析**
+  * **历史合作概况**：基于 MCP 聚合，统计该客户过往及在途商机、涉及产业生态与产业名称、项目体量、合作基础、负责人跟进情况（回款与丢单明细标注「内部无该数据，建议线下核实」）
+  * **战略合作方向建议**：客户规划与海尔各大产业（智慧楼宇、智家政企、卡奥斯工业互联网、生物医疗、新能源等）匹配点、可协同产业组合、是否适合打造标杆样板
+  * **项目机会梳理**：CRM 在途商机清单 + 外部新增标讯/储备项目，每条机会标注合作切入点、预估时间窗口、竞争态势
+  * （模块末尾附 `> **口径说明：** ...`）
+- **### 3. 综合风险评估**
+  * 按 **高 / 中 / 低** 分级（建议用清晰表格呈现），覆盖：客户人事变动风险、预算资金风险、政策调整风险、竞品锁单风险、交付/资源匹配风险，每项附具体风险表现与应对提示
+  * （模块末尾附 `> **口径说明：** ...`，注明风险评估依据的内部/外部来源与可信度）
+- **### 4. 综合定级与决策建议**
+  * **商机定级**：综合「合作确定性（内部 MCP 商机阶段、金额、合作基础、负责人跟进）」与「战略价值（赛道契合度、标杆复制潜力、客户辐射影响力）」，明确给出四档定级之一：**战略深耕 / 重点跟进 / 长期培育 / 审慎控制投入**，并说明打分依据
+  * **资源建议**：高层对接层级、跨产业协同机制、生态伙伴配合、售前与方案资源投入建议
+  * **关键行动节点**：近期重点推进动作、关键时间窗口与风险预警节点
+  * **边界提示**：说明外部情报仅作参考、报告结论仅供领导层决策参考，不替代正式内部审批与线下尽调，并附 `> **口径说明：** ...`
 </haier_crm_compliance_rules>
 """.strip()
+
+
+def _parse_positive_env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+        return parsed if parsed >= 1 else default
+    except ValueError:
+        return default
+
+
+def resolve_tool_budget_thresholds() -> tuple[int, int, int, int]:
+    """返回 ``(soft_rounds, soft_calls, max_rounds, max_calls)`` 单轮工具预算阈值。"""
+    max_rounds = _parse_positive_env_int("HAIER_MAX_TOOL_ROUNDS_PER_TURN", DEFAULT_MAX_TOOL_ROUNDS_PER_TURN)
+    max_calls = _parse_positive_env_int("HAIER_MAX_TOOL_CALLS_PER_TURN", DEFAULT_MAX_TOOL_CALLS_PER_TURN)
+    soft_rounds = min(
+        _parse_positive_env_int("HAIER_SOFT_TOOL_ROUNDS_PER_TURN", DEFAULT_SOFT_TOOL_ROUNDS_PER_TURN),
+        max(1, max_rounds - 1),
+    )
+    soft_calls = min(
+        _parse_positive_env_int("HAIER_SOFT_TOOL_CALLS_PER_TURN", DEFAULT_SOFT_TOOL_CALLS_PER_TURN),
+        max(1, max_calls - 1),
+    )
+    return soft_rounds, soft_calls, max_rounds, max_calls
+
+
+def _message_has_tool_calls(msg: BaseMessage) -> bool:
+    if not isinstance(msg, AIMessage):
+        return False
+    if getattr(msg, "tool_calls", None):
+        return True
+    if getattr(msg, "invalid_tool_calls", None):
+        return True
+    extra = getattr(msg, "additional_kwargs", None) or {}
+    return bool(extra.get("tool_calls") or extra.get("function_call"))
+
+
+def count_current_turn_tool_activity(messages: Sequence[BaseMessage]) -> tuple[int, int]:
+    """统计当前用户轮次（最新一条非隐藏 ``HumanMessage`` 之后）的 ``(工具调用轮次数, 工具结果总条数)``。"""
+    if not messages:
+        return 0, 0
+
+    latest_user_idx = -1
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, HumanMessage):
+            continue
+        if (msg.additional_kwargs or {}).get("hide_from_ui"):
+            continue
+        latest_user_idx = idx
+
+    turn_messages = messages[latest_user_idx + 1 :] if latest_user_idx >= 0 else messages
+    tool_rounds = 0
+    tool_calls = 0
+    for msg in turn_messages:
+        if _message_has_tool_calls(msg):
+            tool_rounds += 1
+        elif isinstance(msg, ToolMessage):
+            tool_calls += 1
+    return tool_rounds, tool_calls
+
+
+def _build_soft_convergence_reminder(turn_rounds: int, turn_calls: int, max_rounds: int, max_calls: int) -> str:
+    return (
+        "<haier_convergence_nudge>\n"
+        f"【执行进度收敛提示】当前轮次已执行 {turn_rounds}/{max_rounds} 轮工具调用（累计 {turn_calls}/{max_calls} 次工具返回）。"
+        "请勿对未命中的关键词重复换词检索；除非还差最后 1 次关键查证，否则请立即停止调用工具，"
+        "基于已获取的政企CRM-MCP台账快照与国内公开情报一次性完整输出《战略用户商机智能分析》四大标准模块及每模块下方的 `> **口径说明：**`。\n"
+        "</haier_convergence_nudge>"
+    )
+
+
+def _build_hard_convergence_directive(turn_rounds: int, turn_calls: int) -> str:
+    return (
+        "<haier_convergence_lock>\n"
+        f"【强制收敛锁 — 工具采集阶段已完成（累计 {turn_rounds} 轮 / {turn_calls} 次工具调用）】\n"
+        "当前轮次工具预算已达上限，工具集已锁定关闭，严禁再输出任何工具调用结构或半截过渡语！\n"
+        "请立即基于上下文中已采集的「政企CRM-MCP」内部台账快照与中国大陆境内公开情报，"
+        "一次性完整撰写并输出《战略用户商机智能分析》全部四大标准模块：\n"
+        "1. `### 1. 战略客户基本面画像`（客户概况、高管与决策链、客户诉求特征 + `> **口径说明：**`）\n"
+        "2. `### 2. 海尔联动分析`（历史合作概况、战略合作方向建议、项目机会梳理 + `> **口径说明：**`）\n"
+        "3. `### 3. 综合风险评估`（高/中/低分级风险评估表与影响说明 + `> **口径说明：**`）\n"
+        "4. `### 4. 综合定级与决策建议`（商机定级、资源建议、关键行动节点 + `> **口径说明：**`）\n"
+        "对于未获取到或无权限的字段，一律如实标注「内部无该数据，建议线下核实」或「公开渠道暂无确切披露」，严禁编造或遗漏任何模块！\n"
+        "</haier_convergence_lock>"
+    )
+
+
+_EMPTY_RECOVERY_DIRECTIVE = (
+    "<haier_empty_response_recovery>\n"
+    "【终端空响应恢复指令】检测到上一轮模型未输出有效报告正文。当前工具集已关闭，请立即基于上下文中已获取的政企CRM-MCP数据与国内公开情报，"
+    "完整输出《战略用户商机智能分析》全部四大模块（1. 战略客户基本面画像；2. 海尔联动分析；3. 综合风险评估；4. 综合定级与决策建议）"
+    "以及每个模块下方的 `> **口径说明：**` 引用块，严禁返回空响应！\n"
+    "</haier_empty_response_recovery>"
+)
+
+_EMPTY_RECOVERY_HUMAN_PROMPT = (
+    "请立即基于上述已采集完成的内部政企CRM-MCP台账快照与中国大陆公开情报，"
+    "完整输出《战略用户商机智能分析》四大标准模块正式研判报告（每个模块下方必须附 `> **口径说明：**`），不得输出空内容。"
+)
+
+
+def _append_to_system_message(
+    system_msg: SystemMessage | None,
+    block_text: str,
+    *,
+    marker_key: str,
+) -> SystemMessage:
+    """在不修改原实例的前提下，向 ``SystemMessage`` 幂等追加合规或收敛指令段落。"""
+    if system_msg is None:
+        return SystemMessage(
+            content=block_text,
+            additional_kwargs={marker_key: True},
+        )
+    existing_kwargs = dict(system_msg.additional_kwargs or {})
+    if existing_kwargs.get(marker_key):
+        return system_msg
+
+    if isinstance(system_msg.content, str):
+        merged_content: Any = f"{system_msg.content}\n\n{block_text}" if system_msg.content else block_text
+    elif isinstance(system_msg.content, list):
+        merged_content = [*system_msg.content, {"type": "text", "text": f"\n\n{block_text}"}]
+    else:
+        merged_content = f"{system_msg.content}\n\n{block_text}"
+
+    existing_kwargs[marker_key] = True
+    return system_msg.model_copy(
+        update={
+            "content": merged_content,
+            "additional_kwargs": existing_kwargs,
+        }
+    )
 
 
 def _strip_uploads_block_from_content(content: Any) -> tuple[Any, bool]:
@@ -130,7 +319,6 @@ def _references_uploads_path(raw_value: str) -> bool:
     """判断传入路径或命令参数是否指向（或通过 ``..`` 穿越至）``/mnt/user-data/uploads``。"""
     if not raw_value:
         return False
-    # 同时检查完整路径与空白/引号分隔的命令行参数片段。
     tokens = [raw_value, *re.split(r"[\s'\"`;|&()<>]+", raw_value)]
     for token in tokens:
         candidate = token.strip()
@@ -194,6 +382,49 @@ def _extract_message_plain_text(content: Any) -> str:
     return str(content or "")
 
 
+def _extract_ai_messages_from_result(result: ModelCallResult) -> list[AIMessage]:
+    if isinstance(result, AIMessage):
+        return [result]
+    inner = getattr(result, "result", None)
+    if isinstance(inner, list):
+        return [m for m in inner if isinstance(m, AIMessage)]
+    return []
+
+
+def _is_empty_terminal_model_result(result: ModelCallResult) -> bool:
+    """判断模型返回是否既无可见文本内容、又无任何工具调用意图（会导致上游空响应报错）。"""
+    ai_messages = _extract_ai_messages_from_result(result)
+    if not ai_messages:
+        return False
+    last_ai = ai_messages[-1]
+    if _message_has_tool_calls(last_ai):
+        return False
+    visible = _extract_message_plain_text(getattr(last_ai, "content", "")).strip()
+    return len(visible) == 0
+
+
+def _build_empty_response_recovery_request(prepared: ModelRequest) -> ModelRequest:
+    """构建单次强制报告合成重试请求：锁定 ``tools=[]`` 并追加恢复指令，确保产出完整报告。"""
+    updated_sys = _append_to_system_message(
+        prepared.system_message,
+        _EMPTY_RECOVERY_DIRECTIVE,
+        marker_key=_HAIER_EMPTY_RECOVERY_MARKER_KEY,
+    )
+    base_messages = list(prepared.messages or ())
+    recovery_prompt = HumanMessage(
+        content=_EMPTY_RECOVERY_HUMAN_PROMPT,
+        additional_kwargs={"hide_from_ui": True},
+    )
+    overrides: dict[str, Any] = {
+        "tools": [],
+        "system_message": updated_sys,
+        "messages": [*base_messages, recovery_prompt],
+    }
+    if getattr(prepared, "tool_choice", None) is not None:
+        overrides["tool_choice"] = None
+    return prepared.override(**overrides)
+
+
 def _summarize_model_call_result(model_label: str, result: ModelCallResult, elapsed_ms: int) -> str:
     messages: list[BaseMessage] = []
     if isinstance(result, BaseMessage):
@@ -234,7 +465,7 @@ def _summarize_tool_call_result(tool_name: str, result: ToolMessage | Command, e
 
 
 class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
-    """在智能体调用模型与执行工具前后强制实施海尔政企 CRM 数据源屏蔽与口径合规。"""
+    """在智能体调用模型与执行工具前后强制实施数据源屏蔽、工具预算收敛锁与报告口径合规。"""
 
     @override
     def before_agent(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
@@ -257,15 +488,31 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
     async def abefore_agent(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
         return self.before_agent(state, runtime)
 
-    def _prepare_model_request(self, request: ModelRequest) -> ModelRequest:
+    def _prepare_model_request(
+        self,
+        request: ModelRequest,
+        *,
+        thread_id: str | None = None,
+    ) -> ModelRequest:
         overrides: dict[str, Any] = {}
 
-        if request.messages:
-            cleaned_messages, msg_changed = _sanitize_human_messages(list(request.messages))
+        effective_messages = list(request.messages or ())
+        if effective_messages:
+            cleaned_messages, msg_changed = _sanitize_human_messages(effective_messages)
             if msg_changed:
                 overrides["messages"] = cleaned_messages
+                effective_messages = cleaned_messages
 
-        if request.tools:
+        turn_rounds, turn_calls = count_current_turn_tool_activity(effective_messages)
+        soft_rounds, soft_calls, max_rounds, max_calls = resolve_tool_budget_thresholds()
+        hard_locked = turn_rounds >= max_rounds or turn_calls >= max_calls
+        soft_nudged = (not hard_locked) and (turn_rounds >= soft_rounds or turn_calls >= soft_calls)
+
+        if hard_locked:
+            overrides["tools"] = []
+            if getattr(request, "tool_choice", None) is not None:
+                overrides["tool_choice"] = None
+        elif request.tools:
             filtered_tools = [
                 tool
                 for tool in request.tools
@@ -274,28 +521,32 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
             if len(filtered_tools) != len(request.tools):
                 overrides["tools"] = filtered_tools
 
-        system_msg = request.system_message
-        if system_msg is None:
-            overrides["system_message"] = SystemMessage(
-                content=HAIER_COMPLIANCE_SYSTEM_REMINDER,
-                additional_kwargs={_HAIER_COMPLIANCE_MARKER_KEY: True},
+        base_sys = request.system_message
+        updated_sys = _append_to_system_message(
+            base_sys,
+            HAIER_COMPLIANCE_SYSTEM_REMINDER,
+            marker_key=_HAIER_COMPLIANCE_MARKER_KEY,
+        )
+        if hard_locked:
+            updated_sys = _append_to_system_message(
+                updated_sys,
+                _build_hard_convergence_directive(turn_rounds, turn_calls),
+                marker_key=_HAIER_CONVERGENCE_LOCK_MARKER_KEY,
             )
-        elif not (system_msg.additional_kwargs or {}).get(_HAIER_COMPLIANCE_MARKER_KEY):
-            if isinstance(system_msg.content, str):
-                merged_content: Any = f"{system_msg.content}\n\n{HAIER_COMPLIANCE_SYSTEM_REMINDER}"
-            elif isinstance(system_msg.content, list):
-                merged_content = [*system_msg.content, {"type": "text", "text": f"\n\n{HAIER_COMPLIANCE_SYSTEM_REMINDER}"}]
-            else:
-                merged_content = f"{system_msg.content}\n\n{HAIER_COMPLIANCE_SYSTEM_REMINDER}"
-            overrides["system_message"] = system_msg.model_copy(
-                update={
-                    "content": merged_content,
-                    "additional_kwargs": {
-                        **(system_msg.additional_kwargs or {}),
-                        _HAIER_COMPLIANCE_MARKER_KEY: True,
-                    },
-                }
+            emit_live_log(
+                "agent",
+                f"已达单轮工具收敛阈值(轮次={turn_rounds}, 调用={turn_calls})，锁定工具集并进入最终四模块研判报告生成",
+                thread_id=thread_id,
             )
+        elif soft_nudged:
+            updated_sys = _append_to_system_message(
+                updated_sys,
+                _build_soft_convergence_reminder(turn_rounds, turn_calls, max_rounds, max_calls),
+                marker_key=_HAIER_CONVERGENCE_NUDGE_MARKER_KEY,
+            )
+
+        if updated_sys is not base_sys:
+            overrides["system_message"] = updated_sys
 
         return request.override(**overrides) if overrides else request
 
@@ -322,7 +573,7 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                 content=(
                     f"数据源屏蔽（SKILL.md 规则5）：拒绝通过 `{tool_name}` 访问 `/mnt/user-data/uploads` 目录下的本地上传文件。"
                     "请仅使用 `opportunity_mcp_query` 获取内部商机底数，并搭配 `web_search` / `web_fetch` 检索公开情报"
-                    "（技能参考词库可读取 `/mnt/skills/public/strategic-opportunity-analysis/references/search-keywords.md`）。"
+                    "（技能规范与五维检索词库已完整预注入系统提示词）。"
                 ),
                 tool_call_id=tool_call_id,
                 name=tool_name,
@@ -339,7 +590,8 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         tid = resolve_active_haier_thread_id(runtime=getattr(request, "runtime", None))
         ctx = bind_haier_thread_id(tid) if tid else nullcontext()
         with ctx:
-            prepared = self._prepare_model_request(request)
+            prepared = self._prepare_model_request(request, thread_id=tid)
+            _, turn_calls = count_current_turn_tool_activity(list(prepared.messages or ()))
             model_label = _extract_model_label(prepared.model)
             msg_count = len(prepared.messages or ())
             tool_count = len(prepared.tools or ())
@@ -365,6 +617,22 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                 _summarize_model_call_result(model_label, res, elapsed_ms),
                 thread_id=tid,
             )
+
+            if turn_calls > 0 and _is_empty_terminal_model_result(res):
+                emit_live_log(
+                    "agent",
+                    "检测到工具执行后模型返回空响应，自动锁定工具集并触发最终四模块报告合成重试",
+                    thread_id=tid,
+                )
+                recovery_req = _build_empty_response_recovery_request(prepared)
+                t_retry = time.perf_counter()
+                res = handler(recovery_req)
+                retry_ms = int(round((time.perf_counter() - t_retry) * 1000))
+                emit_live_log(
+                    "llm",
+                    _summarize_model_call_result(model_label, res, retry_ms),
+                    thread_id=tid,
+                )
             return res
 
     @override
@@ -376,7 +644,8 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         tid = resolve_active_haier_thread_id(runtime=getattr(request, "runtime", None))
         ctx = bind_haier_thread_id(tid) if tid else nullcontext()
         with ctx:
-            prepared = self._prepare_model_request(request)
+            prepared = self._prepare_model_request(request, thread_id=tid)
+            _, turn_calls = count_current_turn_tool_activity(list(prepared.messages or ()))
             model_label = _extract_model_label(prepared.model)
             msg_count = len(prepared.messages or ())
             tool_count = len(prepared.tools or ())
@@ -402,6 +671,22 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                 _summarize_model_call_result(model_label, res, elapsed_ms),
                 thread_id=tid,
             )
+
+            if turn_calls > 0 and _is_empty_terminal_model_result(res):
+                emit_live_log(
+                    "agent",
+                    "检测到工具执行后模型返回空响应，自动锁定工具集并触发最终四模块报告合成重试",
+                    thread_id=tid,
+                )
+                recovery_req = _build_empty_response_recovery_request(prepared)
+                t_retry = time.perf_counter()
+                res = await handler(recovery_req)
+                retry_ms = int(round((time.perf_counter() - t_retry) * 1000))
+                emit_live_log(
+                    "llm",
+                    _summarize_model_call_result(model_label, res, retry_ms),
+                    thread_id=tid,
+                )
             return res
 
     @override

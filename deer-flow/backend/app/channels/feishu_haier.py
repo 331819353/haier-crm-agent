@@ -1672,3 +1672,95 @@ class HaierRollingWorkLog:
             "elapsed_seconds": elapsed_f,
             "summary_line": summary_line,
         }
+
+
+# ---------------------------------------------------------------------------
+# 上游英文系统兜底与步数上限提示中文化（保留已生成的半程报告前缀）
+# ---------------------------------------------------------------------------
+
+_STEP_LIMIT_FALLBACK_RE = re.compile(
+    r"The run stopped at its step limit(?:\s*\(recursion_limit=(?P<limit>\d+)\))?\s*before finishing\."
+    r"(?:\s*Created but not presented:\s*(?P<created>.+?)\.)?"
+    r"(?:\s*Send a message to continue\.)?\s*$",
+    re.DOTALL,
+)
+
+_EMPTY_TERMINAL_FALLBACK_RE = re.compile(
+    r"The model completed the tool run but returned no final response\."
+    r"(?:\s*Please try again or use a different model\.)?\s*$",
+    re.DOTALL,
+)
+
+_EXACT_SYSTEM_FALLBACK_MAP: dict[str, str] = {
+    "New conversation started.": (
+        "✅ **已开启全新战略商机分析会话**（历史上下文已隔离重置）。\n\n"
+        "请直接发送 **商机ID** 或 **客户名称**（群聊中请 `@机器人`）开始研判。"
+    ),
+    "An error occurred while processing your request. Please try again.": (
+        "⚠️ **提示：处理您的商机研判请求时发生临时异常**（可能由模型网关或网络波动引起），"
+        "请稍后在当前话题内重试。"
+    ),
+    "This conversation is already processing another request. Please wait for it to finish and try again.": (
+        "⏳ **当前话题正在处理上一条商机研判请求**，请等待上一条分析完成后再继续追问"
+        "（如需分析其他商机，可直接创建新话题发起）。"
+    ),
+    "This message is already being processed. Its answer will appear in this conversation in DeerFlow.": (
+        "⏳ **该商机研判请求已在处理中**，分析完成后报告将直接回复在当前飞书话题内，请稍候。"
+    ),
+    "(No response from agent)": (
+        "⚠️ **智能体本轮未返回有效文本内容**，请在当前话题内重试或补充具体 **商机ID** / **客户名称**。"
+    ),
+}
+
+
+def localize_feishu_system_fallback_text(text: str) -> str:
+    """将上游运行时极端边界产生的英文系统兜底提示转换为可操作的简体中文（完整保留前序已产出的部分报告正文）。"""
+    if not isinstance(text, str) or not text:
+        return text
+
+    stripped = text.strip()
+    if not stripped:
+        return text
+
+    exact_hit = _EXACT_SYSTEM_FALLBACK_MAP.get(stripped)
+    if exact_hit is not None:
+        return exact_hit
+
+    if stripped.startswith("Queued behind another request in this conversation."):
+        return "⏳ **当前话题已有研判任务执行中，您的追问已进入队列**，上一条任务完成后将自动开始处理。"
+
+    if (
+        "Your message was not processed — please send it again." in stripped
+        or "Your message was not processed - please send it again." in stripped
+    ):
+        return (
+            "⚠️ **提示：当前会话绑定的模型配置已自动校准重置，刚才的消息尚未执行**"
+            "——请在当前话题内重新发送一次您的商机分析请求。"
+        )
+
+    step_match = _STEP_LIMIT_FALLBACK_RE.search(text)
+    if step_match is not None:
+        prefix = text[: step_match.start()].rstrip()
+        limit_val = step_match.group("limit")
+        created_val = (step_match.group("created") or "").strip()
+        limit_clause = f"（步数上限={limit_val}）" if limit_val else ""
+        zh_notice = (
+            f"⚠️ **提示：本轮研判执行步数已达系统安全上限{limit_clause}，在完成全部内容前提前中止。**\n"
+            "请在当前话题内直接回复 **「继续输出剩余研判报告」**（群聊请 `@机器人`），"
+            "系统将基于当前话题已采集的数据无缝续写。"
+        )
+        if created_val:
+            safe_created = _sanitize_terminal_line(created_val, max_chars=160)
+            zh_notice += f"\n（已生成待展示文件：`{safe_created}`）"
+        return f"{prefix}\n\n{zh_notice}" if prefix else zh_notice
+
+    empty_term_match = _EMPTY_TERMINAL_FALLBACK_RE.search(text)
+    if empty_term_match is not None:
+        prefix = text[: empty_term_match.start()].rstrip()
+        zh_empty = (
+            "⚠️ **提示：已完成内部商机台账与公开情报采集，但大模型本轮未返回最终研判正文。**\n"
+            "请在当前话题内回复 **「请基于已采集数据生成完整四模块研判报告」**（群聊请 `@机器人`）或稍后重试。"
+        )
+        return f"{prefix}\n\n{zh_empty}" if prefix else zh_empty
+
+    return text

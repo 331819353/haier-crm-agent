@@ -60,6 +60,7 @@ from app.channels.feishu_haier import (
     has_high_risk_signal,
     inspect_and_sanitize_feishu_content,
     is_bot_mentioned_in_group,
+    localize_feishu_system_fallback_text,
     parse_callback_mapping,
     strip_bot_mentions,
 )
@@ -1868,11 +1869,8 @@ class FeishuChannel(Channel):
             card_request = None
 
         effective_text = msg.text
-        if self._haier_crm_enabled and msg.is_final and effective_text.strip() == "New conversation started.":
-            effective_text = (
-                "✅ **已开启全新战略商机分析会话**（历史上下文已隔离重置）。\n\n"
-                "请直接发送 **商机ID** 或 **客户名称**（群聊中请 `@机器人`）开始研判。"
-            )
+        if self._haier_crm_enabled and msg.is_final:
+            effective_text = localize_feishu_system_fallback_text(effective_text)
 
         is_pending_clarification = bool(
             isinstance(msg.metadata, dict) and msg.metadata.get(PENDING_CLARIFICATION_METADATA_KEY)

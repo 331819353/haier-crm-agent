@@ -17,6 +17,7 @@ from app.haier_crm.auth_router import (
 from app.haier_crm.cn_web_tools import (
     OVERSEAS_BLOCKED_DOMAINS,
     OVERSEAS_BLOCKED_TLD_SUFFIXES,
+    ZERO_HIT_ANTI_LOOP_GUIDANCE,
     classify_cn_source,
     cn_web_fetch_tool,
     cn_web_search_tool,
@@ -32,8 +33,14 @@ from app.haier_crm.cn_web_tools import (
 )
 from app.haier_crm.compliance_middleware import (
     BLOCKED_UPLOAD_TOOLS,
+    DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+    DEFAULT_MAX_TOOL_ROUNDS_PER_TURN,
+    DEFAULT_SOFT_TOOL_CALLS_PER_TURN,
+    DEFAULT_SOFT_TOOL_ROUNDS_PER_TURN,
     HAIER_COMPLIANCE_SYSTEM_REMINDER,
     HaierComplianceMiddleware,
+    count_current_turn_tool_activity,
+    resolve_tool_budget_thresholds,
 )
 from app.haier_crm.live_log import (
     DEFAULT_LIVE_LOG_QUEUE_MAXSIZE,
@@ -105,6 +112,10 @@ __all__ = [
     "DEFAULT_HAIER_IAM_AUTHORIZE_PATH",
     "DEFAULT_HAIER_IAM_TOKEN_PATH",
     "DEFAULT_LIVE_LOG_QUEUE_MAXSIZE",
+    "DEFAULT_MAX_TOOL_CALLS_PER_TURN",
+    "DEFAULT_MAX_TOOL_ROUNDS_PER_TURN",
+    "DEFAULT_SOFT_TOOL_CALLS_PER_TURN",
+    "DEFAULT_SOFT_TOOL_ROUNDS_PER_TURN",
     "EnvAwareChatOpenAI",
     "HAIER_COMPLIANCE_SYSTEM_REMINDER",
     "HAIER_CRM_EXPECTED_FIELDS",
@@ -123,6 +134,7 @@ __all__ = [
     "SensitiveTokenRedactionFilter",
     "ThreadExecutionLogBus",
     "TokenMetadata",
+    "ZERO_HIT_ANTI_LOOP_GUIDANCE",
     "bind_feishu_open_id",
     "bind_haier_Log_thread_id",
     "bind_haier_thread_id",
@@ -133,6 +145,7 @@ __all__ = [
     "cn_web_fetch_tool",
     "cn_web_search_tool",
     "contains_plaintext_token",
+    "count_current_turn_tool_activity",
     "current_feishu_open_id",
     "current_haier_thread_id",
     "decode_cn_html_bytes",
@@ -167,6 +180,7 @@ __all__ = [
     "resolve_active_feishu_open_id",
     "resolve_active_haier_thread_id",
     "resolve_public_base_url",
+    "resolve_tool_budget_thresholds",
     "rewrite_loopback_url_for_deployment",
     "sanitize_live_log_message",
     "search_cn_web",

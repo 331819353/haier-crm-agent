@@ -23,8 +23,10 @@ token_budget:
   warn_threshold: 0.8
   hard_stop_threshold: 1.0
 
-recursion_limit: 100
-max_recursion_limit: 1000
+# DeerFlow v2.3 单轮工具调用经过约 14 个图节点（before_model + model + after_model + tools），
+# 将默认 recursion_limit 提升至 600（硬上限 1200），结合 HaierComplianceMiddleware 工具预算收敛锁，彻底杜绝复杂商机研判中途触顶中断
+recursion_limit: 600
+max_recursion_limit: 1200
 
 # ============================================================================
 # 大语言模型配置（优先读取 .env 中的海尔 AI 模型网关变量 AI_BASE_URL / AI_API_KEY / AI_BUSINESS_MODEL，
@@ -37,7 +39,7 @@ models:
     model: DeepSeek-V4-Flash
     request_timeout: 600.0
     max_retries: 2
-    max_tokens: 8192
+    max_tokens: 12288
     context_window: 128000
     temperature: 0.2
     supports_thinking: false
@@ -72,7 +74,7 @@ tools:
   - name: web_fetch
     group: web
     use: app.haier_crm.cn_web_tools:cn_web_fetch_tool
-    timeout: 10
+    timeout: 8
     max_chars: 12000
 
   - name: read_file

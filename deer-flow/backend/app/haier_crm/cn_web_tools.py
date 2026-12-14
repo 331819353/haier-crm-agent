@@ -42,11 +42,14 @@ from app.haier_crm.live_log import emit_live_log, sanitize_live_log_message
 logger = logging.getLogger(__name__)
 
 DEFAULT_CN_SEARCH_MAX_RESULTS = 8
-DEFAULT_CN_SEARCH_TIMEOUT_SECONDS = 7.0
-DEFAULT_CN_FETCH_TIMEOUT_SECONDS = 10.0
+DEFAULT_CN_SEARCH_TIMEOUT_SECONDS = 5.0
+DEFAULT_CN_FETCH_TIMEOUT_SECONDS = 8.0
 DEFAULT_CN_FETCH_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB 响应体上限
 DEFAULT_CN_FETCH_MAX_CHARS = 12000
 MAX_REDIRECT_HOPS = 4
+ZERO_HIT_ANTI_LOOP_GUIDANCE = (
+    "当前关键词未命中境内公开结果，请勿对相近空词反复循环检索，直接基于其他维度或如实标注公开渠道暂无确切披露"
+)
 
 _IDNA_DOT_MAP = str.maketrans("\u3002\uff0e\uff61", "...")
 
@@ -805,12 +808,15 @@ def search_cn_web(
             "cn_search",
             f"过滤完成 -> 保留境内={len(ranked)}条 拦截海外={stats['overseas_blocked']}条 域名=[{top_domains}]",
         )
-        return {
+        override_payload: dict[str, Any] = {
             "query": cleaned_query,
             "region": "CN-Mainland",
             "total_results": len(ranked),
             "results": ranked,
         }
+        if not ranked:
+            override_payload["guidance"] = ZERO_HIT_ANTI_LOOP_GUIDANCE
+        return override_payload
 
     tasks: list[tuple[str, Callable[[], list[dict[str, Any]]]]] = []
     bocha_key = os.getenv("BOCHA_API_KEY", "").strip()
@@ -819,9 +825,9 @@ def search_cn_web(
 
     tasks.extend(
         [
-            ("360搜索", lambda: _search_360_so(cleaned_query, per_engine_cap, timeout=timeout)),
-            ("必应中国", lambda: _search_bing_cn(cleaned_query, per_engine_cap, timeout=timeout)),
-            ("百度搜索", lambda: _search_baidu_cn(cleaned_query, per_engine_cap, timeout=min(timeout, 5.0))),
+            ("360搜索", lambda: _search_360_so(cleaned_query, per_engine_cap, timeout=min(timeout, 5.0))),
+            ("必应中国", lambda: _search_bing_cn(cleaned_query, per_engine_cap, timeout=min(timeout, 5.0))),
+            ("百度搜索", lambda: _search_baidu_cn(cleaned_query, per_engine_cap, timeout=min(timeout, 4.5))),
         ]
     )
 
@@ -856,6 +862,8 @@ def search_cn_web(
         "total_results": len(ranked),
         "results": ranked,
     }
+    if not ranked:
+        payload["guidance"] = ZERO_HIT_ANTI_LOOP_GUIDANCE
     if not ranked and errors and len(errors) == len(tasks):
         payload["error"] = f"国内搜索引擎连接异常（{', '.join(errors)}），请稍后重试。"
     return payload
