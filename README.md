@@ -2,8 +2,8 @@
 
 基于 **ByteDance DeerFlow (v2.3)** 与 **飞书官方 `lark-oapi` 长连接** 构建的政企战略客户商机研判智能体平台，原生集成海尔 AI 大模型网关（**`https://modelapi.haier.net/model/v1` · `DeepSeek-V4-Flash`**）、海尔集团统一身份认证（**IAMA: `https://iama.haier.net`**）、海尔政企 CRM **`strategic-opportunity-analysis` (v1.3.0)** 技能包与唯一内部事实源 **Opportunity MCP**（`https://pregecrm.haier.net/crm-mcp-server/mcp`）。
 
-- 📘 **飞书机器人零基础创建与权限申请全流程说明书**：[docs/feishu-bot-setup-guide.md](file:///Users/susan/Documents/FeiShuRobot/docs/feishu-bot-setup-guide.md)（含完整操作顺序、一键批量导入权限 JSON 与常见报错排障）
-- 🏗️ **详细系统架构与安全合规设计文档**：[docs/architecture.md](file:///Users/susan/Documents/FeiShuRobot/docs/architecture.md)
+- 📘 **飞书机器人零基础创建与权限申请全流程说明书**：[docs/feishu-bot-setup-guide.md](docs/feishu-bot-setup-guide.md)（含完整操作顺序、一键批量导入权限 JSON 与常见报错排障）
+- 🏗️ **详细系统架构与安全合规设计文档**：[docs/architecture.md](docs/architecture.md)
 
 ---
 
@@ -11,7 +11,7 @@
 
 1. **海尔 IAMA 统一身份认证 + 群聊「仅本人可见」专属认证与零持久化个人凭证**
    - **原生对接海尔集团统一身份认证（`https://iama.haier.net`）**：支持通过 `HAIER_IAM_HOST`、`HAIER_IAM_CLIENT_ID`、`HAIER_IAM_CLIENT_SECRET` 一键启用企业单点登录（`HAIER_AUTH_MODE=sso`）。用户点击飞书卡片中的 **`[🔐 点击进行海尔认证]`** 按钮后，通过 5 分钟有效、单次销毁的内存 HMAC 签名票据（`/api/haier-auth/login?ticket=...`）跳转至海尔 IAMA 登录页（`/#/login`），授权回调 `/api/haier-auth/callback` 自动调用 `/api/oauth/token/code` 换取该员工个人 `access_token` 存入进程内存，并自动唤醒续跑其刚才挂起的商机查询。
-   - **零落盘内存保险箱与全量密钥脱敏**：每位飞书用户的海尔单点登录 `Bearer <token>` 仅封装在不可序列化的 [`SecretToken`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/secret.py) 中，存放于进程运行内存 [`InMemoryTokenVault`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/vault.py)（自动绑定 JWT `exp` 与最大存活上限，支持 `/logout` 瞬时物理擦除及 HTTP `401` 自动吊销重认证），**严禁且绝不写入**任何配置文件、磁盘、数据库、LangGraph Checkpoint、日志堆栈或大模型上下文；全局日志过滤器同时自动脱敏个人 Bearer/JWT 凭证、运行期 `HAIER_IAM_CLIENT_SECRET` 以及模型网关密钥 `AI_API_KEY`。
+   - **零落盘内存保险箱与全量密钥脱敏**：每位飞书用户的海尔单点登录 `Bearer <token>` 仅封装在不可序列化的 [`SecretToken`](deer-flow/backend/app/haier_crm/secret.py) 中，存放于进程运行内存 [`InMemoryTokenVault`](deer-flow/backend/app/haier_crm/vault.py)（自动绑定 JWT `exp` 与最大存活上限，支持 `/logout` 瞬时物理擦除及 HTTP `401` 自动吊销重认证），**严禁且绝不写入**任何配置文件、磁盘、数据库、LangGraph Checkpoint、日志堆栈或大模型上下文；全局日志过滤器同时自动脱敏个人 Bearer/JWT 凭证、运行期 `HAIER_IAM_CLIENT_SECRET` 以及模型网关密钥 `AI_API_KEY`。
    - **群聊 100% 个人隐私保护（仅本人可见）**：
      - **群内临时专属卡片（首选）**：通过飞书 `/open-apis/ephemeral/v1/send` 在群聊内直接向触发者 `open_id` 推送**「仅对你可见」**认证卡片（内含 **`[🔐 点击进行海尔认证]`** 单点登录跳转按钮与加密掩码密码输入框双通道），群内其他成员完全不可见；提交或完成单点登录后立即调用 `/open-apis/ephemeral/v1/delete` 销毁群内临时卡片。
      - **群聊按钮私密唤起（`open_haier_auth`）**：支持 **`[🔐 点击进行海尔认证（仅本人可见）]`** 交互按钮（在话题群不支持临时卡片时自动启用，亦可随时点击）：群内任意成员点击后，系统读取点击者本人的 `operator.open_id`，返回仅点击者可见的提示（`已为您开启专属认证卡片，仅您本人可见`），并仅向该点击者推送专属认证卡（优先群内临时卡，不支持时自动私信发至该成员 1 对 1 单聊），凭证严格写入该点击者自己的内存槽位并自动恢复其待办分析。
@@ -24,11 +24,11 @@
    - **共享话题上下文、隔离个人凭证（仅本人可见）**：同一话题下多用户共享商机研讨上下文，但每次调用 `opportunity` MCP 均严格按**当前发言人** `sender_open_id` 取用其本人内存凭证，认证过程与 Token 100% 仅本人可见、绝不跨用户共用。
 
 3. **中国大陆境内权威公开情报直连检索 + 四重本地上传文件物理屏蔽**
-   - **100% 中国大陆境内公开信源（零海外网站依赖）**：[`cn_web_tools.py`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/cn_web_tools.py) 默认直连中国大陆网络（`trust_env=False`），并发聚合国内搜索引擎（360搜索、必应中国国内版、百度搜索及可选博查国内搜索），硬性拦截海外网站及非大陆顶级域名，对政府官网 `.gov.cn`、中国政府采购网、中国招标投标公共服务平台、巨潮资讯网、新华网、人民网等权威渠道优先排序并自动标注中文渠道名与高/中可信度；正文提取器原生支持 `UTF-8` 与 `GB18030`/`GBK`/`GB2312` 智能解码与每一跳防 SSRF 校验。
-   - **四重本地上传文件屏蔽（`SKILL.md` 数据规则第 5 条）**：飞书接入层直接拦截 `file` / `image` / `media` / `audio` / `sticker` / `folder` 消息（绝不下载落盘）并剥离富文本内嵌附件；DeerFlow 运行时通过 [`HaierComplianceMiddleware`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/compliance_middleware.py) 与安全护栏禁用 `list_uploaded_files` / `view_image` 并封锁 `/mnt/user-data/uploads`，确保研判依据仅来自 **政企CRM-MCP 内部台账** 与 **中国大陆五维公开权威情报**。
+   - **100% 中国大陆境内公开信源（零海外网站依赖）**：[`cn_web_tools.py`](deer-flow/backend/app/haier_crm/cn_web_tools.py) 默认直连中国大陆网络（`trust_env=False`），并发聚合国内搜索引擎（360搜索、必应中国国内版、百度搜索及可选博查国内搜索），硬性拦截海外网站及非大陆顶级域名，对政府官网 `.gov.cn`、中国政府采购网、中国招标投标公共服务平台、巨潮资讯网、新华网、人民网等权威渠道优先排序并自动标注中文渠道名与高/中可信度；正文提取器原生支持 `UTF-8` 与 `GB18030`/`GBK`/`GB2312` 智能解码与每一跳防 SSRF 校验。
+   - **四重本地上传文件屏蔽（`SKILL.md` 数据规则第 5 条）**：飞书接入层直接拦截 `file` / `image` / `media` / `audio` / `sticker` / `folder` 消息（绝不下载落盘）并剥离富文本内嵌附件；DeerFlow 运行时通过 [`HaierComplianceMiddleware`](deer-flow/backend/app/haier_crm/compliance_middleware.py) 与安全护栏禁用 `list_uploaded_files` / `view_image` 并封锁 `/mnt/user-data/uploads`，确保研判依据仅来自 **政企CRM-MCP 内部台账** 与 **中国大陆五维公开权威情报**。
 
 4. **飞书终端级真实运行日志实时滚动（`ThreadExecutionLogBus`）+ 标准领导层四模块报告 + 高危红头预警**
-   - **100% 真实运行期执行日志流（零预置假阶段）**：通过进程内按 `thread_id` 严格隔离的 [`ThreadExecutionLogBus`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/live_log.py)，在飞书卡片 ` ```text ` 代码块中实时滚动输出智能体真实技术日志（`[HH:MM:SS] [llm]` 模型调用与推理耗时、`[tool]` 真实工具名与脱敏 JSON 入参/返回字符数、`[mcp]` 政企 CRM-MCP Streamable-HTTP 握手与返回字节/记录条数、`[cn_search]` 各国内搜索引擎并发 HTTP 状态码/原始命中数与海外拦截统计、`[cn_fetch]` 网页抓取响应编码/原始字节与提取正文长度），所有日志入队前强制经 `redact_sensitive_text` 全量脱敏，有界队列非阻塞淘汰旧项，绝不阻塞工具执行。
+   - **100% 真实运行期执行日志流（零预置假阶段）**：通过进程内按 `thread_id` 严格隔离的 [`ThreadExecutionLogBus`](deer-flow/backend/app/haier_crm/live_log.py)，在飞书卡片 ` ```text ` 代码块中实时滚动输出智能体真实技术日志（`[HH:MM:SS] [llm]` 模型调用与推理耗时、`[tool]` 真实工具名与脱敏 JSON 入参/返回字符数、`[mcp]` 政企 CRM-MCP Streamable-HTTP 握手与返回字节/记录条数、`[cn_search]` 各国内搜索引擎并发 HTTP 状态码/原始命中数与海外拦截统计、`[cn_fetch]` 网页抓取响应编码/原始字节与提取正文长度），所有日志入队前强制经 `redact_sensitive_text` 全量脱敏，有界队列非阻塞淘汰旧项，绝不阻塞工具执行。
    - **标准四模块与强制「口径说明」**：严格按「1. 战略客户基本面画像 -> 2. 海尔联动分析 -> 3. 综合风险评估 -> 4. 综合定级与决策建议」输出，每个模块下方附独立 `> **口径说明：**` 引用块（内部标明政企CRM-MCP快照日期与台账统计口径；外部同时标明国内具体渠道来源与高/中/低可信度；缺失或无权限字段明确标注「内部无该数据，建议线下核实」）。
    - **高危红头预警**：识别到「竞品已锁单」「关键决策人离职」「预算取消」等高危信号时自动切换飞书红色警示卡片头并置顶高亮提醒；超长报告按章节安全分片，完整保留全部口径说明。
 
@@ -37,7 +37,7 @@
 ## 二、目录结构
 
 ```text
-/Users/susan/Documents/FeiShuRobot/
+haier-crm-agent/
 ├── .gitignore                                    # 忽略 .env 本地密钥文件与运行期缓存目录
 ├── .env.example                                  # 环境变量脱敏配置模板（仅含占位符，零真实密钥）
 ├── start.sh                                      # 一键启动脚本（配置 PYTHONPATH 并以单进程启动网关）
@@ -73,7 +73,7 @@
 ## 三、飞书开放平台、海尔 AI 模型网关与海尔 IAMA 配置说明
 
 1. **飞书自建应用与最小权限集配置（免公网固定地址接收飞书消息）**：
-   - 👉 **完整手把手申请指南（含飞书后台一键批量导入权限 JSON）请直接查阅**：[docs/feishu-bot-setup-guide.md](file:///Users/susan/Documents/FeiShuRobot/docs/feishu-bot-setup-guide.md)。
+   - 👉 **完整手把手申请指南（含飞书后台一键批量导入权限 JSON）请直接查阅**：[docs/feishu-bot-setup-guide.md](docs/feishu-bot-setup-guide.md)。
    - 登录 [飞书开放平台](https://open.feishu.cn/app) 创建企业自建应用，添加 **机器人** 应用能力，并将「凭证与基础信息」中的 `App ID` 与 `App Secret` 填入本地 `.env`。
    - 在 **权限管理** 中开通以下经源码审计的 **6 项最小应用身份权限（Tenant Scopes）**（无任何文件下载权限以落实本地文件屏蔽红线，亦不申请全群非 `@` 闲聊读取权限）：
      - `im:message`（获取与发送单聊、群组消息）
@@ -96,7 +96,7 @@
 ### 1. 配置环境变量
 
 ```bash
-cd /Users/susan/Documents/FeiShuRobot
+# 进入项目根目录
 cp .env.example .env
 chmod 600 .env
 # 编辑 .env 填入 FEISHU_APP_ID、FEISHU_APP_SECRET、AI_API_KEY 以及 HAIER_IAM_CLIENT_ID / HAIER_IAM_CLIENT_SECRET
@@ -129,6 +129,6 @@ chmod 600 .env
 ## 五、运行自动化安全与集成测试
 
 ```bash
-cd /Users/susan/Documents/FeiShuRobot/deer-flow/backend
-/opt/homebrew/bin/uv run pytest tests/haier_crm -v
+cd deer-flow/backend
+uv run pytest tests/haier_crm -v
 ```
