@@ -757,8 +757,16 @@ class TestFeishuRealTimeRollingWorkLog:
             assert len(alpha_patches) >= 3
             assert len(beta_patches) >= 2
 
-            alpha_mid_md = "\n".join(json.loads(raw)["elements"][0]["content"] for raw in alpha_patches[:-1])
-            beta_mid_md = "\n".join(json.loads(raw)["elements"][0]["content"] for raw in beta_patches[:-1])
+            from app.channels.feishu_haier import extract_card_v2_text
+
+            for raw_patch in alpha_patches + beta_patches:
+                parsed_patch = json.loads(raw_patch)
+                assert parsed_patch.get("schema") == "2.0", f"流式与终版卡片必须统一为 Card Schema 2.0: {parsed_patch}"
+                assert parsed_patch.get("config", {}).get("update_multi") is True
+
+            alpha_mid_md = "\n".join(extract_card_v2_text(raw) for raw in alpha_patches[:-1])
+            beta_mid_md = "\n".join(extract_card_v2_text(raw) for raw in beta_patches[:-1])
+            alpha_final_text = extract_card_v2_text(alpha_patches[-1])
             all_wire_raw = "\n".join(alpha_patches + beta_patches)
 
             # 2. 校验 Alpha 中间帧为 ```text 终端代码块且包含真实 [mcp]/[cn_search]/[cn_fetch]/[tool] 参数、状态码与耗时
@@ -777,9 +785,10 @@ class TestFeishuRealTimeRollingWorkLog:
             # 4. 校验全程零敏感凭证泄露，且终版卡片干净定格并清理完所有队列订阅
             assert leaked_substep_jwt not in all_wire_raw
             assert user_jwt not in all_wire_raw
-            assert "运行统计：共输出" in alpha_patches[-1]
-            assert "### 1. 战略客户基本面画像" in alpha_patches[-1]
-            assert "▉" not in alpha_patches[-1]
+            assert "运行统计：共输出" in alpha_final_text
+            assert "1. 战略客户基本面画像" in alpha_final_text
+            assert "### 1." not in alpha_final_text
+            assert "▉" not in alpha_final_text
             assert get_live_log_bus().subscriber_count() == 0
 
 

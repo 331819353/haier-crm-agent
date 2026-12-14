@@ -342,25 +342,30 @@ sequenceDiagram
 
 ---
 
-## 7. 飞书真实运行日志实时流式终端（`ThreadExecutionLogBus`）与超长卡片无损分片
+## 7. 飞书真实运行日志实时流式终端（`ThreadExecutionLogBus`）、Card Schema 2.0 可视化 AST 渲染引擎与无损分片
 
-战略商机综合研判需要串联「模型推理 -> 技能规范读取 -> 海尔政企 CRM-MCP 内部台账请求 -> 多引擎中国大陆公开情报并发检索 -> 国内权威网页正文抓取 -> 四模块报告输出」。由于系统采用 `--workers 1` 单进程异步并发运行，我们在 `app.haier_crm.live_log`（`ThreadExecutionLogBus`）与 `ChannelManager._handle_streaming_chat` / `HaierRollingWorkLog` 之间构建了**按 `thread_id` 严格隔离的 100% 真实运行日志实时流式通道**（零预设模板话术）：
+战略商机综合研判需要串联「模型推理 -> 技能规范预注入 -> 海尔政企 CRM-MCP 内部台账请求 -> 多引擎中国大陆公开情报并发检索 -> 国内权威网页正文抓取 -> 四模块报告输出」。为彻底解决传统飞书 Card Schema 1.0 下标题井号（`###`/`####`）、GFM 管道表格（`|---|---|`）、水平线（`---`）与引用块（`> **口径说明：**`）直接暴露 Markdown 源码的痛点，系统在 `feishu_haier.py` 与 `feishu.py` 中实现了**全链路统一 Card Schema 2.0（`"schema": "2.0"`）实时终端日志流与可视化 AST 编译引擎**：
 
-1. **进程内按会话隔离的真实运行日志流（`ThreadExecutionLogBus` + `text` 终端滚动块）**：
-   - **真实技术日志采集源（全链路 `redact_sensitive_text` 强制脱敏）**：
+1. **进程内按会话隔离的真实运行日志流（`ThreadExecutionLogBus` + Card 2.0 `text` 终端滚动块）**：
+   - **真实技术日志采集源（全链路 `redact_sensitive_text` 强制脱敏，零预设模板话术）**：
      - `[llm]`（`compliance_middleware.py`）：输出真实调用模型名称、上下文消息条数、真实推理耗时（`ms`）以及实际产出的 `tool_calls` 列表或正文字符数。
      - `[tool]`（`compliance_middleware.py` & SSE 帧幂等融合）：输出真实工具名与紧凑脱敏 JSON 入参 `调用 <tool_name>(<json_args>)`，以及真实返回字符数与耗时 `返回 <tool_name> -> <N>字符 (<ms>ms)`（或真实异常信息）。
      - `[mcp]`（`mcp_bridge.py`）：在工具执行过程中实时输出 `POST https://pregecrm.haier.net/crm-mcp-server/mcp` 连接握手、发现的远端工具与映射后 JSON 参数、以及真实响应状态、字节数、命中记录数与毫秒级延迟。
      - `[cn_search]` / `[cn_fetch]`（`cn_web_tools.py`）：在单次检索工具内部各国内搜索引擎并发返回时，逐条实时输出 `请求 <引擎名> GET <url> -> HTTP <status> 原始命中=<N>条 (<ms>ms)`、境内外过滤统计与保留域名列表，以及网页抓取的真实 HTTP 状态码、识别出的字符编码（`UTF-8`/`GB18030`/`GBK`）、原始字节数、提取正文字符数与耗时。
-   - **飞书卡片 `text` 代码块动态滚动窗口与 `<= 1 QPS` 节流防抖**：
-     - **首帧即时响应**：通过鉴权门禁后立即在话题内创建 `🖥️ **Agent 实时运行日志**` 卡片，内嵌 `text` 代码块输出首行 `[HH:MM:SS] [agent] 已接收请求，正在启动会话并连接执行引擎...`。
-     - **工具执行期实时滚动（最新 12 行窗口）**：`ChannelManager._handle_streaming_chat` 在启动 `runs.stream(thread_id, ...)` 前订阅 `get_live_log_bus().subscribe(thread_id)`（并在 `finally` 中可靠解绑）；后台异步消费协程在工具尚未返回前即可毫秒级排空 `LiveLogEvent` 队列，按 `>= 1.0s` 最小间隔（`<= 1 QPS`，远低于飞书单消息 `PATCH` 5 QPS 限流红线）原地刷新 `text` 代码块中的最新 **12** 条真实日志（卡片标题同步展示 `已输出 N 条日志`）。
-     - **报告流式生成过渡（顶部紧凑 5 行窗口）**：当模型开始流式输出报告正文（`is_final=False`）时，卡片顶部自动保留最新 **5** 条真实运行日志代码块（`🖥️ **Agent 实时运行日志**（已输出 N 条日志 · 耗时 X.Xs）`），下方经 `---` 分隔线实时流式展示 `报告正文 ▉`。
-     - **终版报告定格（`is_final=True`）**：切换为纯净的四模块领导层研判报告卡片，并在底部操作按钮上方附真实运行统计 `> ⏱️ 运行统计：共输出 N 条真实执行日志，总耗时 X.Xs`，同时点亮原消息 `DONE` 表情。
-2. **高危信号顶部强制高亮提醒（`SKILL.md` 第五章第 3 条）**：
-   - 卡片渲染器检测输出报告是否触发非否定语义的高危信号（如：**竞品已锁单**、**关键决策人离职/被查**、**预算取消**）。一旦命中，自动将报告卡片 `header.template` 切换为醒目的 `"red"`（未命中高危则为 `"blue"`）。
-3. **24KB/30KB 卡片体积安全分片与 `口径说明` 完整性保护（防 `230025` 报错）**：
-   - 飞书单张卡片请求体上限为 **30KB**。系统按 **24KB** 安全预算精确计算双重 JSON 转义后的字节开销：当超长四模块报告超出单卡预算时，优先在一/二/三级章节标题边界无损切分，并强制回退避开连续的 `> **口径说明：**` 引用块，确保所有模块的 `> **口径说明：**` 完整不断裂。
+   - **全程统一 Card Schema 2.0 流式刷新（防 `200830` 跨版本冲突）与 `<= 1 QPS` 节流防抖**：
+     - 飞书 `im.v1.message.patch` 严格要求首次创建的进度卡片与后续更新卡片保持相同 Schema 版本。系统在运行期（`is_final=False`）统一通过 `build_haier_streaming_card_v2` 构建 `"schema": "2.0"` 卡片（头部 `⏳ 海尔政企战略商机智能研判 · 实时执行中` + `实时流式` 胶囊标签，`config.update_multi=True`）。
+     - **工具执行期实时滚动（最新 12 行窗口）**：`ChannelManager._handle_streaming_chat` 订阅 `get_live_log_bus().subscribe(thread_id)`，按 `>= 1.0s` 最小间隔（`<= 1 QPS`）原地刷新 `text` 代码块中的最新 **12** 条真实日志（流式未闭合代码围栏自动补齐闭合）。
+     - **报告流式生成过渡（顶部紧凑 5 行窗口）**：当模型开始流式输出报告正文时，顶部保留最新 **5** 条真实日志代码块，下方实时编译已完成的标题、表格与标注面板，并对流式末尾尚未敲完的 `| ---` 半截表头平滑过渡展示表头预览，绝不闪烁裸 `|---|---|` 源码。
+     - **终版报告定格（`is_final=True`）**：原地平滑切换为完整的四模块 Card Schema 2.0 可视化研判报告卡片，底部附脱敏运行统计面板与快捷认证/注销按钮，同时点亮原消息 `DONE` 表情。
+2. **GFM Markdown -> 飞书 Card Schema 2.0 可视化 AST 编译器（`compile_markdown_to_feishu_v2_elements`）**：
+   - **顶部冗余总标题剥离、主体副标题与彩色定级胶囊（`header.subtitle` & `header.text_tag_list`）**：自动识别并剥离与卡片头部重复的首行 `# <客户名> 战略商机智能研判报告` 标题，提取客户主体填入 `header.subtitle`；自动识别四档官方商机定级（`战略深耕` 蓝、`重点跟进` 青、`长期培育` 浅蓝、`审慎控制投入` 橙）及风险状态（`高危风险预警` 红 / `风险可控` 绿），渲染为直观的卡片头部彩色胶囊标签；命中非否定高危信号（`竞品已锁单`、`关键决策人离职/被查`、`预算取消`）时自动将 `header.template` 切换为醒目的 `"red"`。
+   - **多级标题与分隔线视觉归一化**：一至三级章节标题前自动插入原生 `{"tag": "hr"}` 分隔线（首元素除外），统一编译为飞书 Card 2.0 原生 `## 📌 ...` / `## 🔹 ...` 视觉标题；飞书卡片不支持的四至六级深层子标题（`####`～`######`）自动编译为 `**▍ 子标题**` 视觉重点行，独立 `---` / `***` / `___` 编译为原生 `{"tag": "hr"}`，彻底杜绝裸井号与裸横线。
+   - **GFM 管道表格转原生 `table` 组件与 5 表上限安全降级**：解析任意 GFM 表格（保护转义竖线 `\|` 与行内代码竖线，清洗表头外层 `**`，转换单元格 `<br>` 为换行），编译为飞书 Card 2.0 原生 `{"tag": "table"}`（灰底加粗表头、`data_type="lark_md"`、`page_size<=10`）；严格遵守飞书单卡最多 5 个表格组件的硬限制，单卡上限设为 **4** 个原生 `table`，第 5 个及以上超额表格自动渲染为无裸管道符的结构化键值列表面板。
+   - **`> **口径说明：**`、高危告警与引用块转语义配色标注面板（`interactive_container`）**：飞书卡片 JSON 2.0 编译器不支持云文档 `callout` 标签（会报错 `230099 / 200621`），编译器在彻底剥离全部前导 `>` 符号后，采用带圆角边框与语义浅色底纹的 Card 2.0 原生 `interactive_container` 承载标注块——「口径说明」采用灰底灰框面板（`📏 **口径说明：** ...`），高危预警采用红底红框面板（`background_style="red-50"`, `border_color="red"`），常规引用采用浅蓝面板（`background_style="blue-50"`）。
+   - **底部横向操作按钮栏（`column_set` + `button.behaviors`）**：彻底弃用 Schema 1.0 已废除的 `"tag": "action"`，采用 Card 2.0 原生 `column_set` 并排承载 `[🔐 点击进行海尔认证（仅本人可见）]` 与 `[🔒 注销凭证]` 回调按钮（配置 `behaviors: [{"type": "callback", "value": ...}]`）。
+3. **组件级原子无损分片（`split_haier_final_cards_v2`）与 `230099` 自动安全降级自愈（防 `230025` / `230099`）**：
+   - **组件级原子分片**：按 **24KB** 双重 JSON 转义安全预算（低于飞书 30KB `230025` 上限）及单卡 **4** 个原生 `table` 上限，在章节与 AST 组件边界拆分超长报告；强制将章节标题与其首段内容、以及每个 `table` 与紧随其后的「口径说明」标注面板绑定为同一原子单元不拆散，多卡头部自动展示 `第 k/N 页` 标签。
+   - **`230099` 自动降级重试**：在 `FeishuChannel._reply_card` / `_create_card` / `_update_card` 中内置单次自愈机制——若飞书服务端因极端嵌套或客户端兼容问题返回 `code=230099`，通道自动记录告警并调用 `downgrade_card_v2_to_safe_markdown_card` 将表格与容器展平为基础 Card 2.0 键值列表卡片立即重试一次，确保研判报告 100% 稳定投递。
 
 ---
 
@@ -417,5 +422,5 @@ sequenceDiagram
 | 模块分组 | 代码路径边界 | 核心职责与安全合规验收项 |
 | :--- | :--- | :--- |
 | **海尔认证、真实日志总线、MCP 与国内情报层** | `deer-flow/backend/app/haier_crm/**`<br>`deer-flow/config.yaml`<br>`deer-flow/extensions_config.json`<br>`deer-flow/skills/public/**` | 1. 维护纯内存态 `InMemoryTokenVault`、`SecretToken` 反序列化锁死与全量密钥日志脱敏。<br>2. 维护按 `thread_id` 隔离的 `ThreadExecutionLogBus`（`live_log.py`），在 `[llm]`、`[tool]`、`[mcp]`、`[cn_search]`、`[cn_fetch]` 各子步骤实时发射带真实参数、状态码、字节数与毫秒耗时的脱敏执行日志。<br>3. 按 `runtime.context["channel_user_id"]` 动态取票调用海尔政企 CRM MCP；通过 `cn_web_tools.py` 直连检索与抓取中国大陆境内公开权威网站（硬过滤海外站点、防 SSRF、兼容 `UTF-8`/`GB18030` 解码）。 |
-| **飞书原生接入、真实终端日志与卡片交互层** | `deer-flow/backend/app/channels/manager.py`<br>`deer-flow/backend/app/channels/feishu_haier.py`<br>`deer-flow/backend/app/channels/feishu.py`<br>`deer-flow/backend/app/channels/commands.py`<br>`docs/architecture.md`<br>`docs/feishu-bot-setup-guide.md` | 1. 启动期安装日志脱敏并自发现 `bot_open_id`，强制群聊 `@机器人` 过滤与全渠道纯「一话题一会话」路由隔离。<br>2. 执行 `PlaintextTokenGuard` 与 `LocalFileShield`（拒绝下载附件、剥离富文本内嵌图片）。<br>3. 推送群内“仅对你可见”Card 2.0 专属认证卡并在提交后销毁与自动续跑；订阅 `ThreadExecutionLogBus` 在工具执行期以 `<= 1 QPS` 实时刷新 `text` 代码块真实运行日志（最新 12 行，正文流式期顶部最新 5 行），支持高危红头预警与 `> **口径说明：**` 无损分片。 |
+| **飞书原生接入、真实终端日志与 Card 2.0 可视化渲染层** | `deer-flow/backend/app/channels/manager.py`<br>`deer-flow/backend/app/channels/feishu_haier.py`<br>`deer-flow/backend/app/channels/feishu.py`<br>`deer-flow/backend/app/channels/commands.py`<br>`docs/architecture.md`<br>`docs/feishu-bot-setup-guide.md` | 1. 启动期安装日志脱敏并自发现 `bot_open_id`，强制群聊 `@机器人` 过滤与全渠道纯「一话题一会话」路由隔离。<br>2. 执行 `PlaintextTokenGuard` 与 `LocalFileShield`（拒绝下载附件、剥离富文本内嵌图片）。<br>3. 全链路统一输出飞书 Card Schema 2.0：包括群内“仅对你可见”认证卡、`<= 1 QPS` 实时运行日志滚动终端（12 行/5 行窗口）、GFM Markdown -> 原生 `table` / `interactive_container`（「口径说明」与高危预警面板）/ `header.text_tag_list` / `column_set` 回调按钮可视化 AST 编译、组件级 24KB/4 表无损分片及 `230099` 自动安全降级重试。 |
 | **安全与端到端质量验证层** | `deer-flow/backend/tests/haier_crm/**` | 通过自动化测试严格验证：全盘零明文凭证残留、同话题多用户并发调用 MCP 零串票、四层本地文件屏蔽、中国大陆公开情报检索与海外站点硬拦截、真实运行日志流零预设话术及按会话隔离、以及 100% 简体中文规范。 |

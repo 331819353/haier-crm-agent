@@ -746,13 +746,96 @@ def build_haier_auth_success_card_v2(*, ttl_minutes: int, chat_id: str, resumed_
     }
 
 
+def _build_v2_callback_button(
+    *,
+    text: str,
+    payload: dict[str, Any],
+    button_type: str = "default",
+    name: str | None = None,
+) -> dict[str, Any]:
+    """构建兼容飞书 Card Schema 2.0 `behaviors` 回调规范与离线测试属性读取的按钮元素。"""
+    btn: dict[str, Any] = {
+        "tag": "button",
+        "type": button_type,
+        "text": {"tag": "plain_text", "content": text},
+        "value": payload,
+        "behaviors": [
+            {
+                "type": "callback",
+                "value": payload,
+            }
+        ],
+    }
+    if name:
+        btn["name"] = name
+    return btn
+
+
+def build_v2_action_buttons_row(buttons: list[dict[str, Any]]) -> dict[str, Any]:
+    """使用 Card Schema 2.0 原生 `column_set` 横向排布操作按钮（严禁使用旧版 Schema 1.0 的 `action` 标签）。"""
+    return {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "horizontal_align": "left",
+        "columns": [
+            {
+                "tag": "column",
+                "width": "auto",
+                "elements": [btn],
+            }
+            for btn in buttons
+        ],
+    }
+
+
+def build_v2_callout_panel(
+    markdown_content: str,
+    *,
+    tone: str = "grey",
+) -> dict[str, Any]:
+    """构建飞书 Card Schema 2.0 原生高亮标注容器面板（`interactive_container`）。
+
+    飞书卡片 JSON 2.0 编译器不支持云文档的 `callout` 标签（会报错 `230099 / 200621: not support tag: callout`），
+    标准做法为使用带圆角边框与语义浅色底纹的 `interactive_container` 承载「口径说明」、高危预警及引用块。
+    """
+    palette: dict[str, tuple[str, str]] = {
+        "grey": ("grey", "grey"),
+        "red": ("red-50", "red"),
+        "orange": ("orange-50", "orange"),
+        "blue": ("blue-50", "blue"),
+        "green": ("green-50", "green"),
+    }
+    bg_style, border_color = palette.get(tone, ("grey", "grey"))
+    return {
+        "tag": "interactive_container",
+        "background_style": bg_style,
+        "has_border": True,
+        "border_color": border_color,
+        "corner_radius": "8px",
+        "padding": "8px 12px 8px 12px",
+        "elements": [
+            {
+                "tag": "markdown",
+                "content": markdown_content,
+            }
+        ],
+    }
+
+
 def build_dm_fallback_notice_card(
     *,
     chat_id: str = "",
     chat_type: str | None = "group",
     pending_request_id: str | None = None,
 ) -> str:
-    """话题群不支持群内临时卡片时发送的话题提示卡，附带点击仅本人可见的专属认证触发按钮。"""
+    """话题群不支持群内临时卡片时发送的话题提示卡（Card Schema 2.0），附带点击仅本人可见的专属认证触发按钮。"""
+    auth_payload = {
+        "action": "open_haier_auth",
+        "chat_id": chat_id,
+        "chat_type": chat_type or "group",
+        "pending_request_id": pending_request_id or "",
+    }
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
@@ -762,96 +845,103 @@ def build_dm_fallback_notice_card(
             ),
         },
         {"tag": "hr"},
-        {
-            "tag": "action",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "🔐 点击进行海尔认证（仅本人可见）"},
-                    "type": "primary",
-                    "value": {
-                        "action": "open_haier_auth",
-                        "chat_id": chat_id,
-                        "chat_type": chat_type or "group",
-                        "pending_request_id": pending_request_id or "",
-                    },
-                }
-            ],
-        },
+        build_v2_action_buttons_row(
+            [
+                _build_v2_callback_button(
+                    text="🔐 点击进行海尔认证（仅本人可见）",
+                    payload=auth_payload,
+                    button_type="primary",
+                    name="dm_fallback_open_auth_btn",
+                )
+            ]
+        ),
     ]
     card = {
+        "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
             "template": "wathet",
             "title": {"tag": "plain_text", "content": "🔐 海尔政企 CRM 专属安全认证提示（仅本人可见）"},
         },
-        "elements": elements,
+        "body": {"elements": elements},
     }
     return json.dumps(card, ensure_ascii=False)
 
 
 def build_plaintext_token_warning_card() -> str:
-    """当 `PlaintextTokenGuard` 拦截到聊天消息含明文凭证时返回的红色高优撤回告警卡。"""
+    """当 `PlaintextTokenGuard` 拦截到聊天消息含明文凭证时返回的红色高优撤回告警卡（Card Schema 2.0）。"""
     card = {
+        "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
             "template": "red",
             "title": {"tag": "plain_text", "content": "🚨 敏感凭证安全拦截告警（请立即撤回消息）"},
         },
-        "elements": [
-            {
-                "tag": "markdown",
-                "content": (
-                    "检测到您在聊天消息中直接发送了疑似 **Bearer / JWT 单点登录明文凭证**！\n\n"
-                    "1. **已即时阻断**：该消息已在网关内存层直接丢弃，**未写入任何日志、数据库或大模型上下文**，也不会被采纳为有效登录态。\n"
-                    "2. **请立即长按撤回**：为防止凭证保留在飞书聊天记录中泄露，**请立即撤回您刚才发送的消息**。\n"
-                    "3. **安全授权方式**：系统已同步向您推送**仅您本人可见的专属加密认证卡片**，请仅在认证卡片内完成授权。"
+        "body": {
+            "elements": [
+                build_v2_callout_panel(
+                    "检测到您在聊天消息中直接发送了疑似 **Bearer / JWT 单点登录明文凭证**！",
+                    tone="red",
                 ),
-            }
-        ],
+                {
+                    "tag": "markdown",
+                    "content": (
+                        "1. **已即时阻断**：该消息已在网关内存层直接丢弃，**未写入任何日志、数据库或大模型上下文**，也不会被采纳为有效登录态。\n"
+                        "2. **请立即长按撤回**：为防止凭证保留在飞书聊天记录中泄露，**请立即撤回您刚才发送的消息**。\n"
+                        "3. **安全授权方式**：系统已同步向您推送**仅您本人可见的专属加密认证卡片**，请仅在认证卡片内完成授权。"
+                    ),
+                },
+            ]
+        },
     }
     return json.dumps(card, ensure_ascii=False)
 
 
 def build_file_shield_card() -> str:
-    """《战略用户商机智能分析》数据规则第 5 条（数据源屏蔽）合规拦截提示卡。"""
+    """《战略用户商机智能分析》数据规则第 5 条（数据源屏蔽）合规拦截提示卡（Card Schema 2.0）。"""
     card = {
+        "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
             "template": "orange",
             "title": {"tag": "plain_text", "content": "🛡️ 数据源合规屏蔽提示（本地上传文件已忽略）"},
         },
-        "elements": [
-            {
-                "tag": "markdown",
-                "content": (
-                    "根据《战略用户商机智能分析》数据合规规则（**数据源屏蔽**）：\n\n"
-                    "- 分析过程中**一律屏蔽并忽略用户在会话中本地上传的文件、图片或音视频附件**（系统绝不下载或读取任何本地附件）。\n"
-                    "- 研判事实依据严格限定为两类：**海尔政企CRM-MCP 内部商机台账** + **网络公开情报**。\n\n"
-                    "👉 请直接发送文字输入 **商机ID** 或 **客户名称**（群聊中请 `@机器人`）发起分析。"
-                ),
-            }
-        ],
+        "body": {
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": (
+                        "根据《战略用户商机智能分析》数据合规规则（**数据源屏蔽**）：\n\n"
+                        "- 分析过程中**一律屏蔽并忽略用户在会话中本地上传的文件、图片或音视频附件**（系统绝不下载或读取任何本地附件）。\n"
+                        "- 研判事实依据严格限定为两类：**海尔政企CRM-MCP 内部商机台账** + **网络公开情报**。\n\n"
+                        "👉 请直接发送文字输入 **商机ID** 或 **客户名称**（群聊中请 `@机器人`）发起分析。"
+                    ),
+                }
+            ]
+        },
     }
     return json.dumps(card, ensure_ascii=False)
 
 
 def build_logout_card(*, revoked: bool) -> str:
-    """`/logout`（`退出登录` / `注销凭证`）执行结果确认卡。"""
+    """`/logout`（`退出登录` / `注销凭证`）执行结果确认卡（Card Schema 2.0）。"""
     status_md = (
         "✅ **您的海尔政企 CRM 内存态单点登录凭证已立即物理擦除**。\n\n后续如需查询内部商机台账，可发送 `/auth` 或点击专属认证按钮重新授权。"
         if revoked
         else "ℹ️ **当前内存中没有您的活跃海尔政企 CRM 凭证**（无需重复注销）。\n\n如需绑定凭证，请发送 `/auth`。"
     )
     card = {
+        "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
             "template": "grey" if not revoked else "green",
             "title": {"tag": "plain_text", "content": "🔒 海尔政企 CRM 凭证注销结果"},
         },
-        "elements": [
-            {"tag": "markdown", "content": status_md},
-        ],
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": status_md},
+            ]
+        },
     }
     return json.dumps(card, ensure_ascii=False)
 
@@ -864,19 +954,22 @@ TOPIC_PER_SESSION_GUIDANCE_TEXT = (
 
 
 def build_topic_per_session_guidance_card() -> str:
-    """当用户输入 `/new`、`/reset` 或 `新建会话` 时返回的纯「一话题一会话」创建话题引导卡。"""
+    """当用户输入 `/new`、`/reset` 或 `新建会话` 时返回的纯「一话题一会话」创建话题引导卡（Card Schema 2.0）。"""
     card = {
+        "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
             "template": "wathet",
             "title": {"tag": "plain_text", "content": "💡 当前采用「一话题一会话」模式"},
         },
-        "elements": [
-            {
-                "tag": "markdown",
-                "content": TOPIC_PER_SESSION_GUIDANCE_TEXT,
-            }
-        ],
+        "body": {
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": TOPIC_PER_SESSION_GUIDANCE_TEXT,
+                }
+            ]
+        },
     }
     return json.dumps(card, ensure_ascii=False)
 
@@ -889,7 +982,7 @@ def build_status_card(
     chat_type: str | None,
     topic_id: str | None,
 ) -> str:
-    """完全脱敏的当前话题会话与个人海尔 CRM 凭证状态卡片（绝不回显任何凭证字符）。"""
+    """完全脱敏的当前话题会话与个人海尔 CRM 凭证状态卡片（Card Schema 2.0，绝不回显任何凭证字符）。"""
     authenticated = bool(vault_status and vault_status.get("authenticated"))
     remaining_sec = int(vault_status.get("remaining_seconds", 0)) if isinstance(vault_status, dict) else 0
     remaining_min = max(1, remaining_sec // 60) if authenticated and remaining_sec > 0 else 0
@@ -903,51 +996,54 @@ def build_status_card(
     topic_line = f"`{topic_id}`" if topic_id else "当前顶层新话题"
     thread_line = f"`{thread_id}`" if thread_id else "待首条商机提问时自动绑定当前话题"
 
-    actions: list[dict[str, Any]] = [
-        {
-            "tag": "button",
-            "text": {"tag": "plain_text", "content": "🔐 点击进行海尔认证（仅本人可见）"},
-            "type": "primary" if not authenticated else "default",
-            "value": {
+    buttons: list[dict[str, Any]] = [
+        _build_v2_callback_button(
+            text="🔐 点击进行海尔认证（仅本人可见）",
+            payload={
                 "action": "open_haier_auth",
                 "chat_id": chat_id,
                 "chat_type": chat_type or "p2p",
             },
-        },
+            button_type="primary" if not authenticated else "default",
+            name="status_open_auth_btn",
+        ),
     ]
     if authenticated:
-        actions.append(
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "🔒 注销凭证"},
-                "type": "default",
-                "value": {
+        buttons.append(
+            _build_v2_callback_button(
+                text="🔒 注销凭证",
+                payload={
                     "action": "logout_haier_token",
                     "chat_id": chat_id,
                     "chat_type": chat_type or "p2p",
                 },
-            }
+                button_type="default",
+                name="status_logout_btn",
+            )
         )
 
     card = {
+        "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
             "template": "blue",
             "title": {"tag": "plain_text", "content": "📌 战略商机助手话题会话与凭证状态"},
         },
-        "elements": [
-            {
-                "tag": "markdown",
-                "content": (
-                    f"- **个人 CRM 凭证状态**：{auth_line}\n"
-                    f"- **当前飞书话题标识**：{topic_line}\n"
-                    f"- **当前话题会话 ID**：{thread_line}\n"
-                    f"- **会话隔离模式**：{mode_line}"
-                ),
-            },
-            {"tag": "hr"},
-            {"tag": "action", "actions": actions},
-        ],
+        "body": {
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": (
+                        f"- **个人 CRM 凭证状态**：{auth_line}\n"
+                        f"- **当前飞书话题标识**：{topic_line}\n"
+                        f"- **当前话题会话 ID**：{thread_line}\n"
+                        f"- **会话隔离模式**：{mode_line}"
+                    ),
+                },
+                {"tag": "hr"},
+                build_v2_action_buttons_row(buttons),
+            ]
+        },
     }
     return json.dumps(card, ensure_ascii=False)
 
@@ -958,49 +1054,53 @@ def build_help_card(
     chat_type: str | None,
     topic_id: str | None,
 ) -> str:
-    """海尔政企战略商机智能分析助手使用指南卡片（纯「一话题一会话」模式）。"""
+    """海尔政企战略商机智能分析助手使用指南卡片（Card Schema 2.0，纯「一话题一会话」模式）。"""
+    del topic_id
+    auth_payload = {
+        "action": "open_haier_auth",
+        "chat_id": chat_id,
+        "chat_type": chat_type or "p2p",
+    }
     card = {
+        "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
             "template": "blue",
             "title": {"tag": "plain_text", "content": "📖 海尔政企战略商机智能分析助手使用指南"},
         },
-        "elements": [
-            {
-                "tag": "markdown",
-                "content": (
-                    "**1. 纯「一话题一会话」协作机制**\n"
-                    "- **创建话题即新会话**：每一个飞书话题对应一个独立商机分析会话，**每个用户均可随时创建新话题**（话题群直接创建话题并 `@机器人`；普通群或单聊发送新的顶层消息即自动开启新话题）。\n"
-                    "  - 示例：`分析商机 SJ2026001`\n"
-                    "  - 示例：`分析客户 山东重工集团`\n"
-                    "- **话题内多用户交互**：同一个话题下支持多位成员（领导、客户经理）共同交互追问并共享该商机分析上下文；系统已**不再支持通过指令新建或重置会话**，分析新商机请直接创建新话题。\n\n"
-                    "**2. 常用指令**\n"
-                    "- `/auth`（或 `绑定凭证`、`更新Token`）：弹出仅本人可见的专属加密认证卡片\n"
-                    "- `/logout`（或 `注销凭证`、`退出登录`）：立即从运行内存中擦除个人凭证\n"
-                    "- `/status`（或 `状态`）：查看个人凭证有效状态（脱敏）与当前话题会话信息\n"
-                    "- `/help`（或 `帮助`）：查看本帮助指南\n\n"
-                    "**3. 安全与数据口径红线**\n"
-                    "- **零落盘凭证与仅本人可见**：个人单点登录凭证仅驻留内存，群聊认证卡片严格仅点击者本人可见，绝不写入磁盘、日志或大模型提示词；严禁在聊天框直接粘贴明文凭证。\n"
-                    "- **本地附件屏蔽**：自动忽略会话中本地上传的文件与图片，研判事实仅源自 **政企CRM-MCP** 与 **五维公开网络情报**，各模块均附 `> **口径说明：**`。"
+        "body": {
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": (
+                        "**1. 纯「一话题一会话」协作机制**\n"
+                        "- **创建话题即新会话**：每一个飞书话题对应一个独立商机分析会话，**每个用户均可随时创建新话题**（话题群直接创建话题并 `@机器人`；普通群或单聊发送新的顶层消息即自动开启新话题）。\n"
+                        "  - 示例：`分析商机 SJ2026001`\n"
+                        "  - 示例：`分析客户 山东重工集团`\n"
+                        "- **话题内多用户交互**：同一个话题下支持多位成员（领导、客户经理）共同交互追问并共享该商机分析上下文；系统已**不再支持通过指令新建或重置会话**，分析新商机请直接创建新话题。\n\n"
+                        "**2. 常用指令**\n"
+                        "- `/auth`（或 `绑定凭证`、`更新Token`）：弹出仅本人可见的专属加密认证卡片\n"
+                        "- `/logout`（或 `注销凭证`、`退出登录`）：立即从运行内存中擦除个人凭证\n"
+                        "- `/status`（或 `状态`）：查看个人凭证有效状态（脱敏）与当前话题会话信息\n"
+                        "- `/help`（或 `帮助`）：查看本帮助指南\n\n"
+                        "**3. 安全与数据口径红线**\n"
+                        "- **零落盘凭证与仅本人可见**：个人单点登录凭证仅驻留内存，群聊认证卡片严格仅点击者本人可见，绝不写入磁盘、日志或大模型提示词；严禁在聊天框直接粘贴明文凭证。\n"
+                        "- **本地附件屏蔽**：自动忽略会话中本地上传的文件与图片，研判事实仅源自 **政企CRM-MCP** 与 **五维公开网络情报**，各模块均附独立「口径说明」标注面板。"
+                    ),
+                },
+                {"tag": "hr"},
+                build_v2_action_buttons_row(
+                    [
+                        _build_v2_callback_button(
+                            text="🔐 点击进行海尔认证（仅本人可见）",
+                            payload=auth_payload,
+                            button_type="primary",
+                            name="help_open_auth_btn",
+                        )
+                    ]
                 ),
-            },
-            {"tag": "hr"},
-            {
-                "tag": "action",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "🔐 点击进行海尔认证（仅本人可见）"},
-                        "type": "primary",
-                        "value": {
-                            "action": "open_haier_auth",
-                            "chat_id": chat_id,
-                            "chat_type": chat_type or "p2p",
-                        },
-                    },
-                ],
-            },
-        ],
+            ]
+        },
     }
     return json.dumps(card, ensure_ascii=False)
 
@@ -1073,6 +1173,778 @@ def choose_koujing_safe_split_end(text: str, start: int, fit_end: int, last_newl
     return default_cut
 
 
+# ---------------------------------------------------------------------------
+# GFM Markdown -> 飞书 Card Schema 2.0 可视化 AST 编译器、元素级分片器与 230099 降级构建器
+# ---------------------------------------------------------------------------
+
+# 飞书单卡最多允许 5 个原生 table 组件；保留 1 个安全裕度上限设为 4，第 5 个及以上表格自动降级为结构化键值面板
+FEISHU_V2_MAX_TABLES_PER_CARD = 4
+FEISHU_V2_CARD_SAFE_MAX_BYTES = 24 * 1024
+FEISHU_V2_MAX_CARDS_PER_REPLY = 10
+
+_V2_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+_V2_MD_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<target>[^)\s]*)[^)]*\)")
+_V2_INLINE_CODE_RE = re.compile(r"(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`)")
+_V2_FENCE_OPEN_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})(?P<info>[^\n]*)$")
+_V2_HR_LINE_RE = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$")
+_V2_ATX_HEADING_RE = re.compile(r"^[ \t]*(?P<hashes>#{1,6})[ \t]+(?P<title>.+?)[ \t]*#*[ \t]*$")
+_V2_BLOCKQUOTE_LINE_RE = re.compile(r"^[ \t]*>(?:[ \t]*>)*[ \t]?(?P<body>.*)$")
+_V2_HTML_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_V2_TASK_UNCHECKED_RE = re.compile(r"^([ \t]*(?:[-*+]|\d+\.)[ \t]+)\[ \](?=[ \t])")
+_V2_TASK_CHECKED_RE = re.compile(r"^([ \t]*(?:[-*+]|\d+\.)[ \t]+)\[[xX]\](?=[ \t])")
+_V2_TABLE_ALIGN_CELL_RE = re.compile(r"^:?-{1,}:?$")
+_V2_PARTIAL_STREAM_SEP_RE = re.compile(r"^[ \t]*\|[ \t:\-|]*$")
+_V2_NUMBERED_MODULE_TITLE_RE = re.compile(r"^(?:[1-9]\d*[\.、．]|[一二三四五六七八九十]+[、．\.]|模块[一二三四五六七八九十\d]+)")
+_V2_REDUNDANT_REPORT_H1_RE = re.compile(
+    r"^(?:【[^】]*报告】\s*)?(?P<subject>.*?)(?:战略(?:用户)?商机|商机智能|客户商机)?(?:智能)?(?:研判|分析|评估)报告[】\s]*$"
+)
+_V2_LEADING_EMOJI_RE = re.compile(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF📌📊🚨⚠️🛡️💡🔍📋🏢🔗⚖️🎯🔹▍▪⏱️🖥️📏]")
+_V2_STANDALONE_HIGH_RISK_ALERT_RE = re.compile(r"^[ \t]*(?:🚨|⚠️|\*{0,2}【?高危(?:预警|风险|信号|提示|提醒))")
+
+_OPPORTUNITY_RATING_SPECS: tuple[tuple[str, str], ...] = (
+    ("战略深耕", "blue"),
+    ("重点跟进", "turquoise"),
+    ("长期培育", "wathet"),
+    ("审慎控制投入", "orange"),
+)
+
+_EXPLICIT_RATING_RE = re.compile(
+    r"(?:商机定级|综合定级|建议定级|定级结论|评级结论)[：:\s]*\*{0,2}【?(战略深耕|重点跟进|长期培育|审慎控制投入)】?\*{0,2}"
+)
+
+_INLINE_BADGE_COLOR_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<!'>)(可信度(?:评级)?[：:]\s*高)(?!</font>)"), "<font color='green'>\\1</font>"),
+    (re.compile(r"(?<!'>)(可信度(?:评级)?[：:]\s*中)(?!</font>)"), "<font color='orange'>\\1</font>"),
+    (re.compile(r"(?<!'>)(可信度(?:评级)?[：:]\s*低)(?!</font>)"), "<font color='grey'>\\1</font>"),
+    (re.compile(r"(?<!'>)(高风险)(?!</font>)"), "<font color='red'>\\1</font>"),
+    (re.compile(r"(?<!'>)(中风险)(?!</font>)"), "<font color='orange'>\\1</font>"),
+    (re.compile(r"(?<!'>)(低风险)(?!</font>)"), "<font color='green'>\\1</font>"),
+)
+
+_DOUBLE_ESCAPED_CHAR_COSTS: dict[str, int] = {'"': 4, "\\": 4, "\b": 3, "\f": 3, "\n": 3, "\r": 3, "\t": 3}
+
+
+def _double_escaped_json_bytes(serialized_card_json: str) -> int:
+    """精确估算序列化卡片 JSON 字符串再嵌入飞书请求体 `content` 字段后的 UTF-8 字节开销。"""
+    total = 0
+    for ch in serialized_card_json:
+        esc = _DOUBLE_ESCAPED_CHAR_COSTS.get(ch)
+        if esc is not None:
+            total += esc
+            continue
+        code = ord(ch)
+        if code < 0x20:
+            total += 7
+        elif code < 0x80:
+            total += 1
+        elif code < 0x800:
+            total += 2
+        elif code < 0x10000:
+            total += 3
+        else:
+            total += 4
+    return total
+
+
+def _apply_outside_inline_code(text: str, transform: Callable[[str], str]) -> str:
+    """仅对非行内代码片段执行转换，确保反引号内的字面量原样保留。"""
+    if "`" not in text:
+        return transform(text)
+    parts: list[str] = []
+    cursor = 0
+    for match in _V2_INLINE_CODE_RE.finditer(text):
+        parts.append(transform(text[cursor : match.start()]))
+        parts.append(match.group(0))
+        cursor = match.end()
+    parts.append(transform(text[cursor:]))
+    return "".join(parts)
+
+
+def _sanitize_inline_markdown(text: str, *, highlight_badges: bool = True) -> str:
+    """规范化单段或单元格内的飞书 Card 2.0 Markdown：修复外链图片、`<br>`、复选框与可信度/风险色彩标记。"""
+    if not text:
+        return ""
+    cleaned = _V2_LONE_SURROGATE_RE.sub("\ufffd", text)
+
+    def _transform_segment(seg: str) -> str:
+        out = _V2_HTML_BR_RE.sub("\n", seg)
+        if "![" in out:
+            out = _V2_MD_IMAGE_RE.sub(lambda m: f"[{m.group('alt')}]({m.group('target')})", out)
+        if highlight_badges:
+            for pattern, replacement in _INLINE_BADGE_COLOR_RULES:
+                out = pattern.sub(replacement, out)
+        return out
+
+    normalized = _apply_outside_inline_code(cleaned, _transform_segment)
+    out_lines: list[str] = []
+    for raw_line in normalized.split("\n"):
+        line = _V2_TASK_UNCHECKED_RE.sub(r"\1☐", raw_line)
+        line = _V2_TASK_CHECKED_RE.sub(r"\1☑️", line)
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def _strip_wrapping_bold(text: str) -> str:
+    """剥离整段外层成对包裹的 `**...**`，避免标题或表头重复嵌套加粗符号。"""
+    s = text.strip()
+    while len(s) >= 4 and s.startswith("**") and s.endswith("**") and "**" not in s[2:-2]:
+        s = s[2:-2].strip()
+    return s
+
+
+def _split_gfm_table_row(line: str) -> list[str]:
+    """按 GFM 规范切分表格行：保护转义竖线 `\\|` 与行内代码中的 `|`，自动剥离首尾边界竖线。"""
+    placeholder_pipe = "\x00FEISHU_ESCAPED_PIPE\x00"
+    protected = line.replace(r"\|", placeholder_pipe)
+
+    if "`" in protected:
+        buf: list[str] = []
+        cursor = 0
+        for span in _V2_INLINE_CODE_RE.finditer(protected):
+            buf.append(protected[cursor : span.start()])
+            buf.append(span.group(0).replace("|", placeholder_pipe))
+            cursor = span.end()
+        buf.append(protected[cursor:])
+        protected = "".join(buf)
+
+    stripped = protected.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+
+    return [cell.replace(placeholder_pipe, "|").strip() for cell in stripped.split("|")]
+
+
+def _parse_gfm_alignment_row(line: str, expected_cols: int) -> list[str] | None:
+    """若 `line` 是合法的 GFM 表格对齐分隔行（如 `| :--- | :---: | ---: |`），返回每列对齐枚举列表，否则返回 `None`。"""
+    if "|" not in line:
+        return None
+    cells = _split_gfm_table_row(line)
+    if len(cells) < 2 or len(cells) != expected_cols:
+        return None
+    alignments: list[str] = []
+    for cell in cells:
+        c = cell.strip()
+        if not c or not _V2_TABLE_ALIGN_CELL_RE.match(c):
+            return None
+        if c.startswith(":") and c.endswith(":"):
+            alignments.append("center")
+        elif c.endswith(":"):
+            alignments.append("right")
+        else:
+            alignments.append("left")
+    return alignments
+
+
+def _clean_table_header_name(raw_header: str, col_index: int) -> str:
+    """清理表头列显示名称：转换 `<br>` 为空格并移除外层 `**` 与反引号，防止表头出现裸 Markdown 源码。"""
+    text = _V2_HTML_BR_RE.sub(" ", raw_header)
+    text = _strip_wrapping_bold(text)
+    text = text.replace("**", "").replace("`", "").strip()
+    text = re.sub(r"\s+", " ", text)
+    return text or f"列{col_index + 1}"
+
+
+def _build_native_v2_table_element(
+    headers: list[str],
+    alignments: list[str],
+    rows: list[list[str]],
+) -> dict[str, Any]:
+    """构建飞书 Card Schema 2.0 原生 `table` 组件。"""
+    col_count = len(headers)
+    columns: list[dict[str, Any]] = []
+    for idx, raw_hdr in enumerate(headers):
+        col_key = f"col_{idx}"
+        align = alignments[idx] if idx < len(alignments) else "left"
+        columns.append(
+            {
+                "name": col_key,
+                "display_name": _clean_table_header_name(raw_hdr, idx),
+                "width": "auto",
+                "data_type": "lark_md",
+                "horizontal_align": align,
+            }
+        )
+
+    formatted_rows: list[dict[str, str]] = []
+    for raw_cells in rows:
+        normalized_cells = list(raw_cells[:col_count])
+        if len(raw_cells) > col_count and col_count >= 1:
+            overflow_tail = " / ".join(c for c in raw_cells[col_count - 1 :] if c)
+            normalized_cells[col_count - 1] = overflow_tail
+        while len(normalized_cells) < col_count:
+            normalized_cells.append("—")
+
+        row_obj: dict[str, str] = {}
+        for idx, cell_val in enumerate(normalized_cells):
+            cleaned_cell = _sanitize_inline_markdown(cell_val.strip()).replace("|", "｜")
+            row_obj[f"col_{idx}"] = cleaned_cell if cleaned_cell else "—"
+        formatted_rows.append(row_obj)
+
+    page_size = min(10, max(5, len(formatted_rows)))
+    return {
+        "tag": "table",
+        "page_size": page_size,
+        "row_height": "middle",
+        "header_style": {
+            "text_align": "left",
+            "text_size": "normal",
+            "background_style": "grey",
+            "text_color": "default",
+            "bold": True,
+            "lines": 1,
+        },
+        "columns": columns,
+        "rows": formatted_rows,
+    }
+
+
+def _render_table_as_structured_panel(
+    headers: list[str],
+    rows: list[list[str]],
+    *,
+    allow_containers: bool = True,
+) -> dict[str, Any]:
+    """当单卡超过 4 个原生表格上限或处于 `230099` 安全降级模式时，将表格渲染为无裸管道符的结构化键值列表面板。"""
+    col_names = [_clean_table_header_name(h, idx) for idx, h in enumerate(headers)]
+    col_count = max(1, len(col_names))
+    bullet_lines: list[str] = []
+    for raw_cells in rows:
+        padded = list(raw_cells[:col_count])
+        if len(raw_cells) > col_count:
+            padded[col_count - 1] = " / ".join(c for c in raw_cells[col_count - 1 :] if c)
+        while len(padded) < col_count:
+            padded.append("—")
+        kv_segments: list[str] = []
+        for c_idx, cell_val in enumerate(padded):
+            clean_val = _sanitize_inline_markdown(cell_val.strip()).replace("\n", " ").replace("|", "｜").strip() or "—"
+            kv_segments.append(f"**{col_names[c_idx]}**：{clean_val}")
+        bullet_lines.append("• " + "　｜　".join(kv_segments))
+
+    content_md = "\n".join(bullet_lines) if bullet_lines else "• **表头字段**：" + "　｜　".join(col_names)
+    if allow_containers:
+        return build_v2_callout_panel(content_md, tone="grey")
+    return {"tag": "markdown", "content": content_md}
+
+
+def extract_report_header_metadata(
+    markdown_text: str,
+    *,
+    is_high_risk: bool = False,
+) -> tuple[str, str | None, list[dict[str, Any]]]:
+    """提取研判报告顶部主体副标题与定级/风险彩色标签（`text_tag_list`），并剥离与卡片头重复的首行 `# ...报告` 标题。"""
+    if not isinstance(markdown_text, str) or not markdown_text.strip():
+        return markdown_text or "", None, []
+
+    lines = markdown_text.splitlines()
+    subtitle: str | None = None
+
+    # 跳过前导空白与前导元数据引用块（如源消息预览或附件屏蔽提示），检查首个正文章节标题是否为冗余总标题
+    idx = 0
+    while idx < len(lines):
+        s = lines[idx].strip()
+        if not s or s.startswith(">"):
+            idx += 1
+            continue
+        heading_match = _V2_ATX_HEADING_RE.match(lines[idx])
+        if heading_match and len(heading_match.group("hashes")) <= 2:
+            clean_title = _strip_wrapping_bold(heading_match.group("title")).strip()
+            if not _V2_NUMBERED_MODULE_TITLE_RE.match(clean_title):
+                h1_match = _V2_REDUNDANT_REPORT_H1_RE.match(clean_title)
+                if h1_match is not None:
+                    raw_subject = (h1_match.group("subject") or "").strip(" ：:-—|｜【】[]《》")
+                    if raw_subject and len(raw_subject) <= 48:
+                        subtitle = raw_subject
+                    del lines[idx]
+                    while idx < len(lines) and not lines[idx].strip():
+                        del lines[idx]
+        break
+
+    cleaned_markdown = "\n".join(lines)
+
+    # 提取四档标准商机定级胶囊标签（优先匹配「商机定级：XXX」显式声明）
+    detected_rating: tuple[str, str] | None = None
+    explicit_hit = _EXPLICIT_RATING_RE.search(cleaned_markdown)
+    if explicit_hit:
+        rating_name = explicit_hit.group(1)
+        for label, color in _OPPORTUNITY_RATING_SPECS:
+            if label == rating_name:
+                detected_rating = (label, color)
+                break
+    if detected_rating is None:
+        for label, color in _OPPORTUNITY_RATING_SPECS:
+            if label in cleaned_markdown:
+                detected_rating = (label, color)
+                break
+
+    tags: list[dict[str, Any]] = []
+    if detected_rating is not None:
+        tags.append(
+            {
+                "tag": "text_tag",
+                "text": {"tag": "plain_text", "content": detected_rating[0]},
+                "color": detected_rating[1],
+            }
+        )
+
+    if is_high_risk:
+        tags.append(
+            {
+                "tag": "text_tag",
+                "text": {"tag": "plain_text", "content": "高危风险预警"},
+                "color": "red",
+            }
+        )
+    elif _KOUJING_MARKER in cleaned_markdown or "综合风险评估" in cleaned_markdown:
+        tags.append(
+            {
+                "tag": "text_tag",
+                "text": {"tag": "plain_text", "content": "风险可控"},
+                "color": "green",
+            }
+        )
+
+    return cleaned_markdown, subtitle, tags[:3]
+
+
+def _format_v2_heading_markdown(level: int, raw_title: str) -> str:
+    """将 1～6 级 Markdown 标题编译为飞书 Card 2.0 原生视觉标题（彻底消除裸露的 `###` / `####` 井号源码）。"""
+    clean_title = _sanitize_inline_markdown(_strip_wrapping_bold(raw_title), highlight_badges=False).strip()
+    if not clean_title:
+        return ""
+    if level <= 3:
+        has_icon = bool(_V2_LEADING_EMOJI_RE.match(clean_title))
+        if has_icon:
+            return f"## {clean_title}"
+        if level <= 2 or _V2_NUMBERED_MODULE_TITLE_RE.match(clean_title):
+            return f"## 📌 {clean_title}"
+        return f"## 🔹 {clean_title}"
+    if level == 4:
+        return f"**▍ {clean_title}**"
+    return f"**▪ {clean_title}**"
+
+
+def _compile_blockquote_element(quote_lines: list[str], *, allow_containers: bool = True) -> dict[str, Any] | None:
+    """将剥离了全部前导 `>` 符号的引用块分类编译为「口径说明」灰底面板、高危红底警示面板或蓝底引用面板。"""
+    normalized_lines = [line.rstrip() for line in quote_lines]
+    while normalized_lines and not normalized_lines[0].strip():
+        normalized_lines.pop(0)
+    while normalized_lines and not normalized_lines[-1].strip():
+        normalized_lines.pop()
+    if not normalized_lines:
+        return None
+
+    joined = "\n".join(normalized_lines).strip()
+    formatted = _sanitize_inline_markdown(joined)
+
+    if _KOUJING_MARKER in joined:
+        if not _V2_LEADING_EMOJI_RE.match(formatted):
+            formatted = f"📏 {formatted}"
+        return build_v2_callout_panel(formatted, tone="grey") if allow_containers else {"tag": "markdown", "content": formatted}
+
+    if has_high_risk_signal(joined):
+        if not _V2_LEADING_EMOJI_RE.match(formatted):
+            formatted = f"🚨 {formatted}"
+        return build_v2_callout_panel(formatted, tone="red") if allow_containers else {"tag": "markdown", "content": formatted}
+
+    if "运行统计：" in joined or "运行统计:" in joined:
+        return build_v2_callout_panel(formatted, tone="grey") if allow_containers else {"tag": "markdown", "content": formatted}
+
+    return build_v2_callout_panel(formatted, tone="blue") if allow_containers else {"tag": "markdown", "content": formatted}
+
+
+def compile_markdown_to_feishu_v2_elements(
+    markdown_text: str,
+    *,
+    is_streaming: bool = False,
+    max_tables: int | None = FEISHU_V2_MAX_TABLES_PER_CARD,
+    allow_containers: bool = True,
+) -> list[dict[str, Any]]:
+    """将大模型输出的 GFM Markdown 编译为飞书 Card Schema 2.0 `body.elements` 可视化组件序列。
+
+    核心能力：
+    1. 完整保护 ```` ```text ... ``` ```` 代码围栏（流式输出未闭合时自动补齐闭合围栏）。
+    2. 一至三级章节标题前自动插入原生 `{"tag": "hr"}` 分隔线并编译为 `## 📌 ...` 视觉标题；四至六级深层子标题转为 `**▍ 子标题**`，零裸露 `###`/`####`。
+    3. GFM 管道表格编译为飞书 Card 2.0 原生 `table` 组件（单卡上限默认 4 个，超限表格自动降级为无裸 `|` 的结构化键值面板；流式半截表头平滑过渡不闪烁 `|---|`）。
+    4. `> **口径说明：**`、高危预警与常规 `>` 引用块剥离全部裸 `>` 符号后编译为语义配色的 `interactive_container` 标注面板。
+    5. 独立 `---` / `***` / `___` 编译为原生 `{"tag": "hr"}`。
+    """
+    if not isinstance(markdown_text, str):
+        return [{"tag": "markdown", "content": ""}]
+
+    working_text = _V2_LONE_SURROGATE_RE.sub("\ufffd", markdown_text).replace("\r\n", "\n").replace("\r", "\n")
+    has_stream_cursor = False
+    if is_streaming and working_text.rstrip().endswith("▉"):
+        has_stream_cursor = True
+        working_text = re.sub(r"[ \t]*▉[ \t]*$", "", working_text)
+
+    if not working_text.strip():
+        placeholder = "⏳ 正在处理中… ▉" if has_stream_cursor else ""
+        return [{"tag": "markdown", "content": placeholder}]
+
+    lines = working_text.split("\n")
+    total_lines = len(lines)
+    elements: list[dict[str, Any]] = []
+    paragraph_buf: list[str] = []
+    native_table_count = 0
+
+    def _append_hr() -> None:
+        if elements and elements[-1].get("tag") != "hr":
+            elements.append({"tag": "hr"})
+
+    def _append_markdown_chunk(md_chunk: str) -> None:
+        cleaned_md = md_chunk.strip("\n")
+        if not cleaned_md.strip():
+            return
+        if elements and elements[-1].get("tag") == "markdown":
+            prev = elements[-1]["content"]
+            elements[-1]["content"] = f"{prev}\n\n{cleaned_md}" if prev else cleaned_md
+        else:
+            elements.append({"tag": "markdown", "content": cleaned_md})
+
+    def _flush_paragraph() -> None:
+        if not paragraph_buf:
+            return
+        raw_para = "\n".join(paragraph_buf).strip("\n")
+        paragraph_buf.clear()
+        if not raw_para.strip():
+            return
+        formatted_para = _sanitize_inline_markdown(raw_para)
+        if allow_containers and _V2_STANDALONE_HIGH_RISK_ALERT_RE.match(raw_para) and has_high_risk_signal(raw_para):
+            elements.append(build_v2_callout_panel(formatted_para, tone="red"))
+            return
+        _append_markdown_chunk(formatted_para)
+
+    i = 0
+    while i < total_lines:
+        line = lines[i]
+
+        # 1. 代码围栏块（```text ... ``` 等）：原样无损保留，流式未闭合时自动补齐闭合围栏
+        fence_match = _V2_FENCE_OPEN_RE.match(line)
+        if fence_match is not None:
+            _flush_paragraph()
+            fence_marker = fence_match.group("fence")
+            fence_char = fence_marker[0]
+            fence_len = len(fence_marker)
+            close_re = re.compile(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*$")
+            code_lines = [line]
+            i += 1
+            closed = False
+            while i < total_lines:
+                code_lines.append(lines[i])
+                if close_re.match(lines[i]):
+                    closed = True
+                    i += 1
+                    break
+                i += 1
+            if not closed:
+                code_lines.append(fence_marker)
+            _append_markdown_chunk("\n".join(code_lines))
+            continue
+
+        # 2. 空行：冲刷当前普通文本段落
+        if not line.strip():
+            _flush_paragraph()
+            i += 1
+            continue
+
+        # 3. 独立水平分隔线（--- / *** / ___）
+        if _V2_HR_LINE_RE.match(line):
+            _flush_paragraph()
+            _append_hr()
+            i += 1
+            continue
+
+        # 4. ATX 标题（# ～ ######）
+        heading_match = _V2_ATX_HEADING_RE.match(line)
+        if heading_match is not None:
+            _flush_paragraph()
+            level = len(heading_match.group("hashes"))
+            rendered_heading = _format_v2_heading_markdown(level, heading_match.group("title"))
+            if rendered_heading:
+                if level <= 3:
+                    _append_hr()
+                    # 一至三级章节标题独立开启新的 markdown 元素，便于超长卡片在模块边界精确切分
+                    elements.append({"tag": "markdown", "content": rendered_heading})
+                else:
+                    _append_markdown_chunk(rendered_heading)
+            i += 1
+            continue
+
+        # 5. 引用块（> **口径说明：** / 高危告警引用 / 普通引用）：彻底剥离全部前导 `>`
+        quote_match = _V2_BLOCKQUOTE_LINE_RE.match(line)
+        if quote_match is not None:
+            _flush_paragraph()
+            quote_lines: list[str] = []
+            while i < total_lines:
+                qm = _V2_BLOCKQUOTE_LINE_RE.match(lines[i])
+                if qm is None:
+                    break
+                quote_lines.append(qm.group("body"))
+                i += 1
+            callout_el = _compile_blockquote_element(quote_lines, allow_containers=allow_containers)
+            if callout_el is not None:
+                elements.append(callout_el)
+            continue
+
+        # 6. GFM 管道表格（含流式末尾半截表格平滑防护）
+        if "|" in line:
+            header_cells = _split_gfm_table_row(line)
+            if len(header_cells) >= 2 and any(c.strip() for c in header_cells):
+                if i + 1 < total_lines:
+                    alignments = _parse_gfm_alignment_row(lines[i + 1], len(header_cells))
+                    if alignments is not None:
+                        _flush_paragraph()
+                        i += 2
+                        data_rows: list[list[str]] = []
+                        while i < total_lines:
+                            row_line = lines[i]
+                            if (
+                                not row_line.strip()
+                                or "|" not in row_line
+                                or _V2_FENCE_OPEN_RE.match(row_line) is not None
+                                or _V2_ATX_HEADING_RE.match(row_line) is not None
+                                or _V2_BLOCKQUOTE_LINE_RE.match(row_line) is not None
+                                or _V2_HR_LINE_RE.match(row_line) is not None
+                            ):
+                                break
+                            # 容错：若模型在数据行中间偶发重输出一行 `|---|---|` 分隔行则自动跳过
+                            if _parse_gfm_alignment_row(row_line, len(header_cells)) is not None:
+                                i += 1
+                                continue
+                            data_rows.append(_split_gfm_table_row(row_line))
+                            i += 1
+
+                        if not data_rows:
+                            preview_cols = "　｜　".join(
+                                _clean_table_header_name(h, idx) for idx, h in enumerate(header_cells)
+                            )
+                            _append_markdown_chunk(f"📊 **表格字段**：{preview_cols}")
+                            continue
+
+                        can_use_native_table = (
+                            (max_tables is None or native_table_count < max_tables)
+                            and 2 <= len(header_cells) <= 20
+                        )
+                        if can_use_native_table:
+                            elements.append(_build_native_v2_table_element(header_cells, alignments, data_rows))
+                            native_table_count += 1
+                        else:
+                            elements.append(
+                                _render_table_as_structured_panel(
+                                    header_cells,
+                                    data_rows,
+                                    allow_containers=allow_containers,
+                                )
+                            )
+                        continue
+
+                    # 流式输出末尾刚好停在未敲完的 `| ---` 分隔行上：隐藏裸 `| ---` 并渲染平滑表头预览
+                    if is_streaming and i + 1 == total_lines - 1 and _V2_PARTIAL_STREAM_SEP_RE.match(lines[i + 1]):
+                        _flush_paragraph()
+                        preview_cols = "　｜　".join(
+                            _clean_table_header_name(h, idx) for idx, h in enumerate(header_cells)
+                        )
+                        _append_markdown_chunk(f"📊 **正在生成数据表**：{preview_cols}")
+                        i += 2
+                        continue
+                elif is_streaming and i == total_lines - 1 and line.lstrip().startswith("|"):
+                    _flush_paragraph()
+                    preview_cols = "　｜　".join(
+                        _clean_table_header_name(h, idx) for idx, h in enumerate(header_cells)
+                    )
+                    _append_markdown_chunk(f"📊 **正在生成数据表**：{preview_cols}")
+                    i += 1
+                    continue
+
+        # 7. 普通文本或列表行
+        paragraph_buf.append(line)
+        i += 1
+
+    _flush_paragraph()
+
+    # 清理首尾多余的水平分隔线
+    while elements and elements[0].get("tag") == "hr":
+        elements.pop(0)
+    while elements and elements[-1].get("tag") == "hr":
+        elements.pop()
+
+    if not elements:
+        elements.append({"tag": "markdown", "content": ""})
+
+    if has_stream_cursor:
+        last_el = elements[-1]
+        if last_el.get("tag") == "markdown":
+            content = last_el.get("content", "")
+            if content.rstrip().endswith("```"):
+                last_el["content"] = f"{content}\n\n⏳ *正在生成研判内容…* ▉"
+            else:
+                last_el["content"] = f"{content} ▉" if content else "▉"
+        else:
+            elements.append({"tag": "markdown", "content": "⏳ *正在生成研判内容…* ▉"})
+
+    return elements
+
+
+def _build_haier_footer_elements(
+    *,
+    chat_id: str,
+    chat_type: str | None = None,
+    show_reauth_button: bool = False,
+    execution_trace_summary: str | None = None,
+    allow_containers: bool = True,
+) -> list[dict[str, Any]]:
+    """构建终版研判报告底部的脱敏耗时统计条与 Card 2.0 `column_set` 认证/注销快捷按钮组。"""
+    footer: list[dict[str, Any]] = []
+    if isinstance(execution_trace_summary, str) and execution_trace_summary.strip():
+        clean_trace = haier_redact_sensitive_text(execution_trace_summary.strip())
+        clean_trace = re.sub(r"^[ \t]*>(?:[ \t]*>)*[ \t]*", "", clean_trace).strip()
+        if clean_trace:
+            footer.append({"tag": "hr"})
+            if allow_containers:
+                footer.append(build_v2_callout_panel(clean_trace, tone="grey"))
+            else:
+                footer.append({"tag": "markdown", "content": f"<font color='grey'>{clean_trace}</font>"})
+
+    auth_payload = {
+        "action": "open_haier_auth",
+        "chat_id": chat_id,
+        "chat_type": chat_type or "p2p",
+    }
+    logout_payload = {
+        "action": "logout_haier_token",
+        "chat_id": chat_id,
+        "chat_type": chat_type or "p2p",
+    }
+    buttons = [
+        _build_v2_callback_button(
+            text="🔐 点击进行海尔认证（仅本人可见）",
+            payload=auth_payload,
+            button_type="primary" if show_reauth_button else "default",
+            name="report_open_haier_auth_btn",
+        ),
+        _build_v2_callback_button(
+            text="🔒 注销凭证",
+            payload=logout_payload,
+            button_type="default",
+            name="report_logout_haier_btn",
+        ),
+    ]
+    footer.append({"tag": "hr"})
+    footer.append(build_v2_action_buttons_row(buttons))
+    return footer
+
+
+def _assemble_haier_report_card_v2(
+    body_elements: list[dict[str, Any]],
+    *,
+    is_high_risk: bool,
+    subtitle: str | None = None,
+    header_tags: list[dict[str, Any]] | None = None,
+    part_index: int | None = None,
+    total_parts: int | None = None,
+) -> str:
+    """组装完整的海尔战略商机研判报告飞书 Card Schema 2.0 JSON 字符串。"""
+    header_title = (
+        "🚨 战略商机智能研判报告（触发高危风险预警）"
+        if is_high_risk
+        else "📊 海尔政企战略商机智能研判报告"
+    )
+    header: dict[str, Any] = {
+        "template": "red" if is_high_risk else "blue",
+        "title": {"tag": "plain_text", "content": header_title},
+    }
+    if isinstance(subtitle, str) and subtitle.strip():
+        header["subtitle"] = {"tag": "plain_text", "content": subtitle.strip()}
+
+    effective_tags = list(header_tags or [])
+    if part_index is not None and total_parts is not None and total_parts > 1:
+        effective_tags = effective_tags[:2] + [
+            {
+                "tag": "text_tag",
+                "text": {"tag": "plain_text", "content": f"第 {part_index}/{total_parts} 页"},
+                "color": "neutral",
+            }
+        ]
+    if effective_tags:
+        header["text_tag_list"] = effective_tags[:3]
+
+    cleaned_elements = [el for el in body_elements if isinstance(el, dict)]
+    while cleaned_elements and cleaned_elements[0].get("tag") == "hr":
+        cleaned_elements.pop(0)
+    if not cleaned_elements:
+        cleaned_elements = [{"tag": "markdown", "content": ""}]
+
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": header,
+        "body": {"elements": cleaned_elements},
+    }
+    return json.dumps(card, ensure_ascii=False)
+
+
+def build_haier_streaming_card_v2(markdown_text: str) -> str:
+    """构建实时运行日志与流式报告输出期（`is_final=False`）的飞书 Card Schema 2.0 卡片 JSON。
+
+    与终版报告卡保持完全一致的 `"schema": "2.0"`，确保飞书 `im.v1.message.patch` 全程零版本冲突（防 `200830`）。
+    """
+    is_high_risk = has_high_risk_signal(markdown_text)
+    cleaned_md, subtitle, tags = extract_report_header_metadata(markdown_text, is_high_risk=is_high_risk)
+    body_elements = compile_markdown_to_feishu_v2_elements(
+        cleaned_md,
+        is_streaming=True,
+        max_tables=FEISHU_V2_MAX_TABLES_PER_CARD,
+    )
+    header: dict[str, Any] = {
+        "template": "red" if is_high_risk else "wathet",
+        "title": {
+            "tag": "plain_text",
+            "content": "⏳ 海尔政企战略商机智能研判 · 实时执行中",
+        },
+        "text_tag_list": (
+            tags[:2]
+            + [
+                {
+                    "tag": "text_tag",
+                    "text": {"tag": "plain_text", "content": "实时流式"},
+                    "color": "wathet",
+                }
+            ]
+        )[:3],
+    }
+    if subtitle:
+        header["subtitle"] = {"tag": "plain_text", "content": subtitle}
+
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": header,
+        "body": {"elements": body_elements},
+    }
+    serialized = json.dumps(card, ensure_ascii=False)
+    if _double_escaped_json_bytes(serialized) > FEISHU_V2_CARD_SAFE_MAX_BYTES and len(body_elements) > 1:
+        trimmed: list[dict[str, Any]] = []
+        trunc_note = {"tag": "markdown", "content": "⏳ *篇幅较长，完整内容将在生成完毕后自动分页展示…* ▉"}
+        for el in body_elements:
+            probe_card = {
+                "schema": "2.0",
+                "config": {"wide_screen_mode": True, "update_multi": True},
+                "header": header,
+                "body": {"elements": [*trimmed, el, trunc_note]},
+            }
+            if trimmed and _double_escaped_json_bytes(json.dumps(probe_card, ensure_ascii=False)) > FEISHU_V2_CARD_SAFE_MAX_BYTES:
+                break
+            trimmed.append(el)
+        while trimmed and trimmed[-1].get("tag") == "hr":
+            trimmed.pop()
+        trimmed.append(trunc_note)
+        card["body"]["elements"] = trimmed
+        serialized = json.dumps(card, ensure_ascii=False)
+    return serialized
+
+
 def build_haier_final_card_content(
     formatted_markdown: str,
     *,
@@ -1084,62 +1956,472 @@ def build_haier_final_card_content(
     show_reauth_button: bool = False,
     execution_trace_summary: str | None = None,
 ) -> str:
-    """构建带高危红色警示头部、可选单行核验耗时摘要与底部快捷操作按钮的最终商机研判报告卡片 JSON。"""
-    elements: list[dict[str, Any]] = [
-        {
-            "tag": "markdown",
-            "content": formatted_markdown,
-        }
-    ]
-
-    if include_actions:
-        if isinstance(execution_trace_summary, str) and execution_trace_summary.strip():
-            elements.append({"tag": "hr"})
-            elements.append(
-                {
-                    "tag": "markdown",
-                    "content": haier_redact_sensitive_text(execution_trace_summary.strip()),
-                }
-            )
-        actions: list[dict[str, Any]] = [
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "🔐 点击进行海尔认证（仅本人可见）"},
-                "type": "primary" if show_reauth_button else "default",
-                "value": {
-                    "action": "open_haier_auth",
-                    "chat_id": chat_id,
-                    "chat_type": chat_type or "p2p",
-                },
-            },
-            {
-                "tag": "button",
-                "text": {"tag": "plain_text", "content": "🔒 注销凭证"},
-                "type": "default",
-                "value": {
-                    "action": "logout_haier_token",
-                    "chat_id": chat_id,
-                    "chat_type": chat_type or "p2p",
-                },
-            },
-        ]
-        elements.append({"tag": "hr"})
-        elements.append({"tag": "action", "actions": actions})
-
-    header_title = (
-        "🚨 战略商机智能研判报告（触发高危风险预警）"
-        if is_high_risk
-        else "📊 海尔政企战略商机智能研判报告"
+    """构建带高危红头、定级彩色标签、原生表格/标注面板、核验耗时摘要与底部快捷按钮的终版 Card Schema 2.0 报告卡片 JSON。"""
+    del topic_id
+    cleaned_md, subtitle, header_tags = extract_report_header_metadata(
+        formatted_markdown,
+        is_high_risk=is_high_risk,
     )
-    card: dict[str, Any] = {
+    elements = compile_markdown_to_feishu_v2_elements(
+        cleaned_md,
+        is_streaming=False,
+        max_tables=FEISHU_V2_MAX_TABLES_PER_CARD,
+    )
+    if include_actions:
+        elements.extend(
+            _build_haier_footer_elements(
+                chat_id=chat_id,
+                chat_type=chat_type,
+                show_reauth_button=show_reauth_button,
+                execution_trace_summary=execution_trace_summary,
+            )
+        )
+    return _assemble_haier_report_card_v2(
+        elements,
+        is_high_risk=is_high_risk,
+        subtitle=subtitle,
+        header_tags=header_tags,
+    )
+
+
+def _is_koujing_container_element(el: dict[str, Any]) -> bool:
+    if el.get("tag") != "interactive_container":
+        return False
+    inner = el.get("elements")
+    if not isinstance(inner, list):
+        return False
+    return any(
+        isinstance(child, dict) and _KOUJING_MARKER in str(child.get("content") or "")
+        for child in inner
+    )
+
+
+def _is_heading_markdown_element(el: dict[str, Any]) -> bool:
+    if el.get("tag") != "markdown":
+        return False
+    content = str(el.get("content") or "").strip()
+    return content.startswith("## ") and "\n" not in content
+
+
+def _split_oversized_markdown_element(el: dict[str, Any], max_chunk_bytes: int) -> list[dict[str, Any]]:
+    """当单个超长纯文本 Markdown 元素超过单卡字节预算时，按段落/换行/字符安全切分为多个 Markdown 元素。"""
+    content = str(el.get("content") or "")
+    if not content or _double_escaped_json_bytes(json.dumps(el, ensure_ascii=False)) <= max_chunk_bytes:
+        return [el]
+
+    chunks: list[dict[str, Any]] = []
+    start = 0
+    n = len(content)
+    safe_text_budget = max(2048, max_chunk_bytes - 256)
+    while start < n:
+        used = 0
+        end = start
+        last_nl = -1
+        while end < n:
+            ch = content[end]
+            cost = _DOUBLE_ESCAPED_CHAR_COSTS.get(ch)
+            if cost is None:
+                code = ord(ch)
+                cost = 1 if code < 0x80 else (2 if code < 0x800 else (3 if code < 0x10000 else 4))
+            if used + cost > safe_text_budget:
+                break
+            used += cost
+            if ch == "\n":
+                last_nl = end
+            end += 1
+        if end < n and last_nl > start + (end - start) // 3:
+            end = last_nl + 1
+        end = max(end, start + 1)
+        piece = content[start:end].strip("\n")
+        if piece:
+            chunks.append({"tag": "markdown", "content": piece})
+        start = end
+    return chunks or [el]
+
+
+def _group_v2_elements_into_atomic_units(
+    elements: list[dict[str, Any]],
+    *,
+    single_unit_byte_cap: int,
+) -> list[list[dict[str, Any]]]:
+    """将 Card 2.0 元素序列聚合成不可切断的视觉原子单元：
+    - 章节分隔线 `hr` + 章节标题与紧随其后的首个内容块绑定（杜绝页尾孤立标题）；
+    - `table` 原生表格与紧随其后的「口径说明」标注面板绑定在同一张卡片内。
+    """
+    expanded: list[dict[str, Any]] = []
+    for el in elements:
+        if el.get("tag") == "markdown":
+            expanded.extend(_split_oversized_markdown_element(el, single_unit_byte_cap))
+        else:
+            expanded.append(el)
+
+    units: list[list[dict[str, Any]]] = []
+    pending_prefix: list[dict[str, Any]] = []
+    i = 0
+    total = len(expanded)
+    while i < total:
+        el = expanded[i]
+        if el.get("tag") == "hr":
+            pending_prefix.append(el)
+            i += 1
+            continue
+        if _is_heading_markdown_element(el):
+            pending_prefix.append(el)
+            i += 1
+            continue
+
+        unit = [*pending_prefix, el]
+        pending_prefix = []
+        i += 1
+
+        # 将紧随表格或正文段落之后的「口径说明」标注面板与前序主体绑定在同一原子组
+        if i < total and _is_koujing_container_element(expanded[i]):
+            candidate_with_koujing = [*unit, expanded[i]]
+            candidate_bytes = _double_escaped_json_bytes(json.dumps(candidate_with_koujing, ensure_ascii=False))
+            if candidate_bytes <= single_unit_byte_cap:
+                unit = candidate_with_koujing
+                i += 1
+
+        units.append(unit)
+
+    if pending_prefix:
+        if units:
+            units[-1].extend(pending_prefix)
+        else:
+            units.append(pending_prefix)
+
+    return units
+
+
+def split_haier_final_cards_v2(
+    composed_markdown: str,
+    *,
+    is_high_risk: bool,
+    chat_id: str,
+    chat_type: str | None = None,
+    topic_id: str | None = None,
+    show_reauth_button: bool = False,
+    execution_trace_summary: str | None = None,
+    max_card_bytes: int = FEISHU_V2_CARD_SAFE_MAX_BYTES,
+    max_cards: int = FEISHU_V2_MAX_CARDS_PER_REPLY,
+) -> list[str]:
+    """在模块与组件边界上将超长四模块报告无损拆分为 1～N 张合法的飞书 Card Schema 2.0 卡片。
+
+    严格同时满足两项飞书服务端限制：
+    1. 每张卡片双重 JSON 转义后的请求体体积 `<= max_card_bytes`（默认 24KB，远低于飞书 30KB `230025` 阈值）；
+    2. 每张卡片内原生 `table` 组件数量 `<= 4`（低于飞书单卡 5 个表格上限），若最后一张合并截断卡仍有超额表格则自动转为结构化键值面板。
+    """
+    del topic_id
+    cleaned_md, subtitle, header_tags = extract_report_header_metadata(
+        composed_markdown,
+        is_high_risk=is_high_risk,
+    )
+    # 先不设全局表格上限编译全量 AST，再按每张分片卡 <= 4 个原生表格与 <= 24KB 字节预算进行分装
+    raw_elements = compile_markdown_to_feishu_v2_elements(
+        cleaned_md,
+        is_streaming=False,
+        max_tables=None,
+    )
+    footer_elements = _build_haier_footer_elements(
+        chat_id=chat_id,
+        chat_type=chat_type,
+        show_reauth_button=show_reauth_button,
+        execution_trace_summary=execution_trace_summary,
+    )
+
+    shell_overhead = _double_escaped_json_bytes(
+        _assemble_haier_report_card_v2(
+            [{"tag": "markdown", "content": ""}],
+            is_high_risk=is_high_risk,
+            subtitle=subtitle,
+            header_tags=header_tags,
+            part_index=9,
+            total_parts=9,
+        )
+    )
+    footer_overhead = _double_escaped_json_bytes(json.dumps(footer_elements, ensure_ascii=False))
+    single_unit_cap = max(4096, max_card_bytes - shell_overhead - footer_overhead - 512)
+
+    units = _group_v2_elements_into_atomic_units(raw_elements, single_unit_byte_cap=single_unit_cap)
+    card_element_buckets: list[list[dict[str, Any]]] = []
+    current_bucket: list[dict[str, Any]] = []
+    current_tables = 0
+
+    for unit in units:
+        unit_tables = sum(1 for el in unit if el.get("tag") == "table")
+        trial_bucket = [*current_bucket, *unit]
+        while trial_bucket and trial_bucket[0].get("tag") == "hr":
+            trial_bucket = trial_bucket[1:]
+        trial_card_str = _assemble_haier_report_card_v2(
+            trial_bucket,
+            is_high_risk=is_high_risk,
+            subtitle=subtitle,
+            header_tags=header_tags,
+            part_index=1,
+            total_parts=2,
+        )
+        trial_bytes = _double_escaped_json_bytes(trial_card_str)
+
+        if current_bucket and (
+            trial_bytes > max_card_bytes
+            or (current_tables + unit_tables) > FEISHU_V2_MAX_TABLES_PER_CARD
+        ):
+            card_element_buckets.append(current_bucket)
+            current_bucket = [el for el in unit if not (not current_bucket and el.get("tag") == "hr")]
+            while current_bucket and current_bucket[0].get("tag") == "hr":
+                current_bucket.pop(0)
+            current_tables = sum(1 for el in current_bucket if el.get("tag") == "table")
+        else:
+            current_bucket = trial_bucket
+            current_tables += unit_tables
+
+    if current_bucket or not card_element_buckets:
+        card_element_buckets.append(current_bucket)
+
+    # 限制单次回复最大卡片数，避免极端超长文本触发刷屏
+    if len(card_element_buckets) > max_cards:
+        card_element_buckets = card_element_buckets[:max_cards]
+        card_element_buckets[-1].append(
+            {"tag": "markdown", "content": "<font color='grey'>…（报告篇幅超长，后续内容已省略）</font>"}
+        )
+
+    # 校验最后一张卡片挂载底部运行统计与按钮后是否仍在 24KB 预算内；若超出则将底部操作栏连同最后一个单元平滑顺延至新卡
+    last_with_footer = [*card_element_buckets[-1], *footer_elements]
+    last_card_probe = _assemble_haier_report_card_v2(
+        last_with_footer,
+        is_high_risk=is_high_risk,
+        subtitle=subtitle,
+        header_tags=header_tags,
+        part_index=len(card_element_buckets),
+        total_parts=max(2, len(card_element_buckets)),
+    )
+    if (
+        _double_escaped_json_bytes(last_card_probe) > max_card_bytes
+        and len(card_element_buckets[-1]) > 1
+        and len(card_element_buckets) < max_cards
+    ):
+        tail_el = card_element_buckets[-1].pop()
+        card_element_buckets.append([tail_el, *footer_elements])
+    else:
+        card_element_buckets[-1] = last_with_footer
+
+    total_parts = len(card_element_buckets)
+    serialized_cards: list[str] = []
+    for idx, bucket in enumerate(card_element_buckets, start=1):
+        # 双重保险：确保每张分片卡的原生 table 绝不超过 4 个
+        seen_tables = 0
+        safe_bucket: list[dict[str, Any]] = []
+        for el in bucket:
+            if el.get("tag") == "table":
+                if seen_tables < FEISHU_V2_MAX_TABLES_PER_CARD:
+                    safe_bucket.append(el)
+                    seen_tables += 1
+                else:
+                    safe_bucket.append(_downgrade_table_element_to_panel(el, allow_containers=True))
+            else:
+                safe_bucket.append(el)
+        serialized_cards.append(
+            _assemble_haier_report_card_v2(
+                safe_bucket,
+                is_high_risk=is_high_risk,
+                subtitle=subtitle,
+                header_tags=header_tags,
+                part_index=idx if total_parts > 1 else None,
+                total_parts=total_parts if total_parts > 1 else None,
+            )
+        )
+    return serialized_cards
+
+
+def _downgrade_table_element_to_panel(table_el: dict[str, Any], *, allow_containers: bool = False) -> dict[str, Any]:
+    """将已编译的 Card 2.0 `table` 元素无损还原为无裸管道符的结构化键值列表组件。"""
+    raw_cols = table_el.get("columns")
+    raw_rows = table_el.get("rows")
+    if not isinstance(raw_cols, list) or not isinstance(raw_rows, list):
+        return {"tag": "markdown", "content": ""}
+    col_specs: list[tuple[str, str]] = []
+    for idx, col in enumerate(raw_cols):
+        if isinstance(col, dict):
+            key = str(col.get("name") or f"col_{idx}")
+            disp = str(col.get("display_name") or key)
+            col_specs.append((key, disp))
+    headers = [disp for _, disp in col_specs]
+    matrix_rows: list[list[str]] = []
+    for row in raw_rows:
+        if isinstance(row, dict):
+            matrix_rows.append([str(row.get(key) or "—") for key, _ in col_specs])
+    return _render_table_as_structured_panel(headers, matrix_rows, allow_containers=allow_containers)
+
+
+def downgrade_card_v2_to_safe_markdown_card(
+    card_json_or_markdown: str,
+    *,
+    is_streaming: bool = False,
+) -> str:
+    """当飞书服务端对复杂组件返回 `230099` 卡片编译异常时，自动降级为仅含基础 `markdown`/`hr`/`column_set(button)` 的安全 Card 2.0 JSON。"""
+    parsed_card: dict[str, Any] | None = None
+    if isinstance(card_json_or_markdown, str) and card_json_or_markdown.lstrip().startswith("{"):
+        try:
+            candidate = json.loads(card_json_or_markdown)
+            if isinstance(candidate, dict):
+                parsed_card = candidate
+        except Exception:
+            parsed_card = None
+
+    if parsed_card is None:
+        raw_md = card_json_or_markdown if isinstance(card_json_or_markdown, str) else str(card_json_or_markdown or "")
+        is_high_risk = has_high_risk_signal(raw_md)
+        cleaned_md, _sub, _tags = extract_report_header_metadata(raw_md, is_high_risk=is_high_risk)
+        safe_elements = compile_markdown_to_feishu_v2_elements(
+            cleaned_md,
+            is_streaming=is_streaming,
+            max_tables=0,
+            allow_containers=False,
+        )
+        title = (
+            "⏳ 海尔政企战略商机智能研判 · 实时执行中"
+            if is_streaming
+            else (
+                "🚨 战略商机智能研判报告（触发高危风险预警）"
+                if is_high_risk
+                else "📊 海尔政企战略商机智能研判报告"
+            )
+        )
+        template = "red" if is_high_risk else ("wathet" if is_streaming else "blue")
+        return json.dumps(
+            {
+                "schema": "2.0",
+                "config": {"wide_screen_mode": True, "update_multi": True},
+                "header": {
+                    "template": template,
+                    "title": {"tag": "plain_text", "content": title},
+                },
+                "body": {"elements": safe_elements},
+            },
+            ensure_ascii=False,
+        )
+
+    orig_header = parsed_card.get("header") if isinstance(parsed_card.get("header"), dict) else {}
+    raw_template = str(orig_header.get("template") or "blue")
+    safe_template = raw_template if raw_template in {"blue", "wathet", "red", "orange", "green", "grey"} else "blue"
+    orig_title_obj = orig_header.get("title") if isinstance(orig_header.get("title"), dict) else {}
+    safe_title = str(orig_title_obj.get("content") or "📊 海尔政企战略商机智能研判报告")
+
+    body_obj = parsed_card.get("body") if isinstance(parsed_card.get("body"), dict) else {}
+    source_elements = body_obj.get("elements")
+    if not isinstance(source_elements, list):
+        source_elements = parsed_card.get("elements") if isinstance(parsed_card.get("elements"), list) else []
+
+    flattened: list[dict[str, Any]] = []
+
+    def _flatten_element(el: Any) -> None:
+        if not isinstance(el, dict):
+            return
+        tag = str(el.get("tag") or "")
+        if tag == "hr":
+            if flattened and flattened[-1].get("tag") != "hr":
+                flattened.append({"tag": "hr"})
+            return
+        if tag == "table":
+            flattened.append(_downgrade_table_element_to_panel(el, allow_containers=False))
+            return
+        if tag == "markdown":
+            raw_content = str(el.get("content") or "")
+            recompiled = compile_markdown_to_feishu_v2_elements(
+                raw_content,
+                is_streaming=is_streaming,
+                max_tables=0,
+                allow_containers=False,
+            )
+            flattened.extend(recompiled)
+            return
+        if tag == "column_set":
+            # 保留底部快捷按钮栏；若内部为普通分栏文本则展开
+            cols = el.get("columns") if isinstance(el.get("columns"), list) else []
+            has_button = any(
+                isinstance(c, dict)
+                and any(isinstance(sub, dict) and sub.get("tag") == "button" for sub in (c.get("elements") or []))
+                for c in cols
+            )
+            if has_button:
+                flattened.append(el)
+            else:
+                for c in cols:
+                    if isinstance(c, dict):
+                        for sub in c.get("elements") or []:
+                            _flatten_element(sub)
+            return
+        if tag == "action" and isinstance(el.get("actions"), list):
+            btns = [b for b in el["actions"] if isinstance(b, dict) and b.get("tag") == "button"]
+            if btns:
+                upgraded_btns = [
+                    _build_v2_callback_button(
+                        text=str((b.get("text") or {}).get("content") or "操作"),
+                        payload=b.get("value") if isinstance(b.get("value"), dict) else {},
+                        button_type=str(b.get("type") or "default"),
+                    )
+                    for b in btns
+                ]
+                flattened.append(build_v2_action_buttons_row(upgraded_btns))
+            return
+        # 其余容器（如 interactive_container / collapsible_panel / 未知标签）递归展开内部子组件
+        inner_list = el.get("elements")
+        if isinstance(inner_list, list):
+            for child in inner_list:
+                _flatten_element(child)
+
+    for item in source_elements:
+        _flatten_element(item)
+
+    while flattened and flattened[0].get("tag") == "hr":
+        flattened.pop(0)
+    if not flattened:
+        flattened = [{"tag": "markdown", "content": "（内容已安全降级展示）"}]
+
+    safe_card: dict[str, Any] = {
+        "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
-            "template": "red" if is_high_risk else "blue",
-            "title": {"tag": "plain_text", "content": header_title},
+            "template": safe_template,
+            "title": {"tag": "plain_text", "content": safe_title},
         },
-        "elements": elements,
+        "body": {"elements": flattened},
     }
-    return json.dumps(card, ensure_ascii=False)
+    return json.dumps(safe_card, ensure_ascii=False)
+
+
+def extract_card_v2_text(card_or_json: dict[str, Any] | str) -> str:
+    """递归提取飞书 Card Schema 2.0（及兼容 1.0）卡片内的全部可读文本与表格单元格文本（便于测试与诊断校验）。"""
+    card_obj = json.loads(card_or_json) if isinstance(card_or_json, str) else card_or_json
+    if not isinstance(card_obj, dict):
+        return ""
+
+    chunks: list[str] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            tag = node.get("tag")
+            if tag == "markdown" and isinstance(node.get("content"), str):
+                chunks.append(node["content"])
+                return
+            if tag == "table":
+                for col in node.get("columns") or []:
+                    if isinstance(col, dict) and isinstance(col.get("display_name"), str):
+                        chunks.append(col["display_name"])
+                for row in node.get("rows") or []:
+                    if isinstance(row, dict):
+                        chunks.extend(str(v) for v in row.values())
+                return
+            for key, val in node.items():
+                if key in {"value", "behaviors", "config"}:
+                    continue
+                _walk(val)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(card_obj)
+    return "\n".join(chunks)
 
 
 # ---------------------------------------------------------------------------
