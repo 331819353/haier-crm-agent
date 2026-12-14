@@ -1517,6 +1517,12 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
         ext_cfg = ExtensionsConfig.from_file(str(ext_file))
         app_cfg = AppConfig.from_file(str(config_file))
 
+        # 校验 config.yaml 外部检索与抓取工具已彻底切换为中国大陆直连工具链（零海外 DuckDuckGo / Jina）
+        assert "ddg_search" not in raw_yaml and "jina_ai" not in raw_yaml
+        tool_uses = {t.name: t.use for t in app_cfg.tools}
+        assert tool_uses.get("web_search") == "app.haier_crm.cn_web_tools:cn_web_search_tool"
+        assert tool_uses.get("web_fetch") == "app.haier_crm.cn_web_tools:cn_web_fetch_tool"
+
         mws = load_configured_extension_middlewares(app_cfg, scope="lead")
         assert any(isinstance(m, HaierComplianceMiddleware) for m in mws), (
             f"extensions_config.json 中必须加载 HaierComplianceMiddleware，实际: {mws}"

@@ -23,13 +23,14 @@
    - **禁用指令新建会话（防误重置）**：系统不再支持 `/new`（或 `新建会话`、`/reset`）指令及新建会话按钮；若用户输入旧版新建指令，机器人不会重置当前话题上下文，而是引导用户直接**创建新话题**发起新会话，彻底杜绝多人协同场景下误清空他人会话记录。
    - **共享话题上下文、隔离个人凭证（仅本人可见）**：同一话题下多用户共享商机研讨上下文，但每次调用 `opportunity` MCP 均严格按**当前发言人** `sender_open_id` 取用其本人内存凭证，认证过程与 Token 100% 仅本人可见、绝不跨用户共用。
 
-3. **四重本地上传文件物理屏蔽（`SKILL.md` 数据规则第 5 条）**
-   - 飞书接入层直接拦截 `file` / `image` / `media` / `audio` / `sticker` / `folder` 消息（绝不下载落盘），并自动剥离富文本 `post` 消息中的内嵌图片与附件。
-   - DeerFlow 运行时通过 [`HaierComplianceMiddleware`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/compliance_middleware.py) 与安全护栏剥离 `additional_kwargs["files"]`、禁用 `list_uploaded_files` / `view_image`，并封锁对 `/mnt/user-data/uploads` 的一切访问，确保研判依据仅来自 **政企CRM-MCP 内部台账** 与 **五维网络公开情报**。
+3. **中国大陆境内权威公开情报直连检索 + 四重本地上传文件物理屏蔽**
+   - **100% 中国大陆境内公开信源（零海外网站依赖）**：[`cn_web_tools.py`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/cn_web_tools.py) 默认直连中国大陆网络（`trust_env=False`），并发聚合国内搜索引擎（360搜索、必应中国国内版、百度搜索及可选博查国内搜索），硬性拦截海外网站及非大陆顶级域名，对政府官网 `.gov.cn`、中国政府采购网、中国招标投标公共服务平台、巨潮资讯网、新华网、人民网等权威渠道优先排序并自动标注中文渠道名与高/中可信度；正文提取器原生支持 `UTF-8` 与 `GB18030`/`GBK`/`GB2312` 智能解码与每一跳防 SSRF 校验。
+   - **四重本地上传文件屏蔽（`SKILL.md` 数据规则第 5 条）**：飞书接入层直接拦截 `file` / `image` / `media` / `audio` / `sticker` / `folder` 消息（绝不下载落盘）并剥离富文本内嵌附件；DeerFlow 运行时通过 [`HaierComplianceMiddleware`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/compliance_middleware.py) 与安全护栏禁用 `list_uploaded_files` / `view_image` 并封锁 `/mnt/user-data/uploads`，确保研判依据仅来自 **政企CRM-MCP 内部台账** 与 **中国大陆五维公开权威情报**。
 
-4. **标准领导层四模块报告 + 强制「口径说明」+ 高危红头预警**
-   - 严格按「1. 战略客户基本面画像 -> 2. 海尔联动分析 -> 3. 综合风险评估 -> 4. 综合定级与决策建议」输出，每个模块下方附独立 `> **口径说明：**` 引用块（内部标明政企CRM-MCP快照日期与台账统计口径；外部同时标明具体渠道来源与高/中/低可信度；缺失或无权限字段明确标注「内部无该数据，建议线下核实」）。
-   - 识别到「竞品已锁单」「关键决策人离职」「预算取消」等高危信号时自动切换飞书红色警示卡片头并置顶高亮提醒；超长报告按章节安全分片，完整保留全部口径说明。
+4. **飞书实时滚动工作日志 + 标准领导层四模块报告 + 高危红头预警**
+   - **实时滚动工作日志**：任务触发后飞书进度卡片实时滚动展示带 `[MM:SS]` 时间戳的执行步骤（技能规范装载、海尔政企 CRM-MCP 内部台账拉取、五维国内公开情报检索关键词与命中渠道、国内权威网站正文提取及深度交叉研判心跳），全流程进度透明可见。
+   - **标准四模块与强制「口径说明」**：严格按「1. 战略客户基本面画像 -> 2. 海尔联动分析 -> 3. 综合风险评估 -> 4. 综合定级与决策建议」输出，每个模块下方附独立 `> **口径说明：**` 引用块（内部标明政企CRM-MCP快照日期与台账统计口径；外部同时标明国内具体渠道来源与高/中/低可信度；缺失或无权限字段明确标注「内部无该数据，建议线下核实」）。
+   - **高危红头预警**：识别到「竞品已锁单」「关键决策人离职」「预算取消」等高危信号时自动切换飞书红色警示卡片头并置顶高亮提醒；超长报告按章节安全分片，完整保留全部口径说明。
 
 ---
 
@@ -58,6 +59,7 @@
         │   ├── vault.py                          # InMemoryTokenVault + PendingQueryStore + 发言人上下文解析
         │   ├── provider.py                       # 双模凭证提供器（原生支持海尔 IAMA 单点登录与飞书密码卡）
         │   ├── auth_router.py                    # 短期内存签名票据与 /api/haier-auth/login & callback 路由
+        │   ├── cn_web_tools.py                   # 中国大陆境内公开情报直连检索与 GB18030 自适应网页提取工具
         │   ├── mcp_bridge.py                     # 按发言人实时鉴权的 Streamable-HTTP MCP 工具与拦截器
         │   ├── compliance_middleware.py          # 本地上传文件物理封锁与报告口径合规中间件
         │   └── llm.py                            # 海尔 AI 模型网关（AI_BASE_URL / AI_API_KEY / AI_BUSINESS_MODEL）封装

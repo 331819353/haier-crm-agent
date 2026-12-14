@@ -46,8 +46,9 @@ _HAIER_COMPLIANCE_MARKER_KEY = "haier_crm_compliance_injected"
 HAIER_COMPLIANCE_SYSTEM_REMINDER = """
 <haier_crm_compliance_rules>
 【海尔政企 CRM《战略用户商机智能分析》(v1.3.0) 强制合规准则】
-1. 唯一合法数据源（严禁读取本地上传文件）：
-   - 事实依据仅限两类：① 政企CRM `opportunity` MCP（调用 `opportunity_mcp_query`，先查商机再按「统一社会信用代码」聚合该客户名下全部商机）；② 网络公开情报（`web_search` / `web_fetch` 五维检索：政策动态、客户业务动态、人事信息、招投标标讯、竞争信息，可按需用 `read_file` 读取 `/mnt/skills/public/strategic-opportunity-analysis/references/search-keywords.md`）。
+1. 唯一合法数据源（严禁读取本地上传文件，严禁访问海外网站）：
+   - 事实依据仅限两类：① 政企CRM `opportunity` MCP（调用 `opportunity_mcp_query`，先查商机再按「统一社会信用代码」或客户名称聚合该客户名下全部商机）；② **中国大陆境内公开权威情报**（使用简体中文关键词调用 `web_search` / `web_fetch` 开展五维检索：政策动态、客户业务动态、人事信息、招投标标讯、竞争合作信息，可按需用 `read_file` 读取 `/mnt/skills/public/strategic-opportunity-analysis/references/search-keywords.md`）。
+   - **仅限中国大陆境内网站**：外部检索与正文读取必须限定于中国大陆境内公开权威渠道（如政府官网 `.gov.cn`、中国政府采购网、中国招标投标公共服务平台、巨潮资讯网、沪深北交易所、新华网、人民网、客户官网及国内主流财经行业媒体），**严禁检索、抓取或引用任何海外网站**。
    - 一律屏蔽并忽略用户在会话中本地上传过的任何文件、图片或附件（`/mnt/user-data/uploads` 已封锁）。
 2. 零凭证泄露与禁止编造：
    - 严禁向用户索要、回显、记录或猜测任何海尔单点登录 Token。

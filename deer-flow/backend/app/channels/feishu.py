@@ -33,6 +33,8 @@ from app.channels.feishu_card_interaction import (
     build_button_card,
 )
 from app.channels.feishu_haier import (
+    HAIER_ROLLING_WORK_LOG_METADATA_KEY,
+    HAIER_WORK_LOG_SUMMARY_METADATA_KEY,
     FeishuEventDeduplicator,
     build_dm_fallback_notice_card,
     build_file_shield_card,
@@ -40,6 +42,7 @@ from app.channels.feishu_haier import (
     build_haier_auth_success_card_v2,
     build_haier_final_card_content,
     build_help_card,
+    build_initial_rolling_work_log_text,
     build_logout_card,
     build_plaintext_token_warning_card,
     build_status_card,
@@ -293,6 +296,7 @@ def _card_text_budget() -> int:
         chat_type="group",
         topic_id="om_" + "x" * 40,
         show_reauth_button=True,
+        execution_trace_summary="> ⏱️ 本次研判共执行 99 步内部 CRM 台账与国内公开情报核验，总耗时 999s",
     )
     return FEISHU_CARD_MAX_BYTES - _card_text_bytes(wrapper_sample)
 
@@ -1719,9 +1723,9 @@ class FeishuChannel(Channel):
         *,
         metadata: dict[str, Any] | None = None,
     ) -> asyncio.Task | None:
-        """为每条入站源消息启动一次进度占位卡片。"""
+        """为每条入站源消息启动一次进度占位卡片（海尔模式下默认渲染 t=00:00 结构化实时工作日志首帧）。"""
         if text is None:
-            text = "⏳ 正在调用海尔政企 CRM 与外部公开情报研判中，请稍候..." if self._haier_crm_enabled else "thinking..."
+            text = build_initial_rolling_work_log_text() if self._haier_crm_enabled else "thinking..."
         running_card_id = self._running_card_ids.get(source_message_id)
         if running_card_id:
             return None
@@ -1813,7 +1817,7 @@ class FeishuChannel(Channel):
         await self._remember_thread_mapping(msg, msg.thread_ts, card_message_id)
 
     def _build_polished_final_cards(self, msg: OutboundMessage, composed_text: str) -> list[str]:
-        """构建带高危风险红色警示头部、无损口径说明分片与底部快捷按钮的最终研判报告卡片列表。"""
+        """构建带高危风险红色警示头部、无损口径说明分片、核验耗时摘要与底部快捷按钮的最终研判报告卡片列表。"""
         text_chunks = _split_card_text(composed_text)
         is_high_risk = has_high_risk_signal(composed_text)
         show_reauth = any(
@@ -1822,6 +1826,13 @@ class FeishuChannel(Channel):
         )
         chat_type = self._lookup_message_chat_type(msg.thread_ts, msg.metadata)
         topic_id = self._non_empty_str(msg.metadata.get("topic_id") if isinstance(msg.metadata, dict) else None)
+        trace_summary: str | None = None
+        if isinstance(msg.metadata, dict):
+            raw_summary = msg.metadata.get(HAIER_WORK_LOG_SUMMARY_METADATA_KEY)
+            if isinstance(raw_summary, dict):
+                trace_summary = self._non_empty_str(raw_summary.get("summary_line"))
+            elif isinstance(raw_summary, str):
+                trace_summary = self._non_empty_str(raw_summary)
         cards: list[str] = []
         total = len(text_chunks)
         for index, chunk_text in enumerate(text_chunks):
@@ -1835,6 +1846,7 @@ class FeishuChannel(Channel):
                     chat_type=chat_type,
                     topic_id=topic_id,
                     show_reauth_button=show_reauth,
+                    execution_trace_summary=trace_summary if index == total - 1 else None,
                 )
             )
         return cards
@@ -1862,7 +1874,12 @@ class FeishuChannel(Channel):
                 "请直接发送 **商机ID** 或 **客户名称**（群聊中请 `@机器人`）开始研判。"
             )
 
-        use_haier_final_cards = bool(self._haier_crm_enabled and msg.is_final and not card_request)
+        is_pending_clarification = bool(
+            isinstance(msg.metadata, dict) and msg.metadata.get(PENDING_CLARIFICATION_METADATA_KEY)
+        )
+        use_haier_final_cards = bool(
+            self._haier_crm_enabled and msg.is_final and not card_request and not is_pending_clarification
+        )
         raw_card_kw: dict[str, bool] = {"raw_card_content": True} if (card_request or use_haier_final_cards) else {}
         if source_message_id:
             if card_request:
@@ -2147,6 +2164,9 @@ class FeishuChannel(Channel):
         if not (chat_id and isinstance(query_text, str) and query_text.strip()):
             return False
 
+        resumed_metadata = dict(pending.get("metadata") or {})
+        if self._haier_crm_enabled:
+            resumed_metadata.setdefault(HAIER_ROLLING_WORK_LOG_METADATA_KEY, True)
         resumed_inbound = self._make_inbound(
             chat_id=chat_id,
             user_id=operator_open_id,
@@ -2154,7 +2174,7 @@ class FeishuChannel(Channel):
             msg_type=InboundMessageType.CHAT,
             thread_ts=self._non_empty_str(pending.get("thread_ts")) or msg_id,
             files=[],
-            metadata=dict(pending.get("metadata") or {}),
+            metadata=resumed_metadata,
         )
         resumed_inbound.topic_id = self._non_empty_str(pending.get("topic_id"))
         resumed_inbound.connection_id = self._non_empty_str(pending.get("connection_id"))
@@ -2790,6 +2810,8 @@ class FeishuChannel(Channel):
             }
             if source_preview:
                 metadata[SOURCE_PREVIEW_METADATA_KEY] = source_preview
+            if self._haier_crm_enabled:
+                metadata[HAIER_ROLLING_WORK_LOG_METADATA_KEY] = True
             if parsed.stripped_attachment_count > 0:
                 metadata["haier_stripped_attachments"] = parsed.stripped_attachment_count
             if parsed.post_file_count:
@@ -3481,7 +3503,7 @@ class FeishuChannel(Channel):
 
             if self._haier_crm_enabled:
                 # 1. 本地文件数据源屏蔽：纯附件消息直接回复合规提示卡片（SKILL.md 数据规则第 5 条）
-                if parsed.blocked_attachment_only:
+                if getattr(parsed, "blocked_attachment_only", False):
                     self._schedule_haier_side_effect(
                         self._send_file_shield_notice(parsed),
                         name="local_file_shield_notice",

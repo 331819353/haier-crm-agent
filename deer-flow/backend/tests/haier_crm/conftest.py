@@ -72,6 +72,8 @@ def reset_haier_singletons(monkeypatch):
     monkeypatch.setenv("FEISHU_APP_ID", "cli_unit_test_offline")
     monkeypatch.setenv("FEISHU_APP_SECRET", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
     for env_key in (
+        "HAIER_CN_WEB_USE_ENV_PROXY",
+        "BOCHA_API_KEY",
         "GATEWAY_HOST",
         "GATEWAY_PORT",
         "HAIER_SERVER_IP",
@@ -131,6 +133,9 @@ def reset_haier_singletons(monkeypatch):
 
             ticket_store = get_auth_ticket_store()
             ticket_store.clear()
+
+            if hasattr(haier_crm, "set_cn_search_provider_override"):
+                haier_crm.set_cn_search_provider_override(None)
 
     _clear_all()
     try:

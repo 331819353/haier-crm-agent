@@ -46,7 +46,7 @@ models:
 # ============================================================================
 # 工具注册配置
 # - 海尔政企 CRM Opportunity MCP（按发言人内存凭证实时鉴权，冷启动零静态 Token）
-# - 外部网络公开情报（DuckDuckGo web_search + Jina Reader web_fetch）
+# - 外部国内公开情报（直连中国大陆境内搜索引擎 cn_web_search_tool + GB18030/UTF-8 正文提取 cn_web_fetch_tool，硬性拦截海外网站）
 # - 只读文件工具（仅用于读取 /mnt/skills/public/strategic-opportunity-analysis/... 技能参考词库；
 #   HaierComplianceMiddleware 与 Guardrails 已彻底封锁 /mnt/user-data/uploads）
 # ============================================================================
@@ -66,13 +66,14 @@ tools:
 
   - name: web_search
     group: web
-    use: deerflow.community.ddg_search.tools:web_search_tool
+    use: app.haier_crm.cn_web_tools:cn_web_search_tool
     max_results: 8
 
   - name: web_fetch
     group: web
-    use: deerflow.community.jina_ai.tools:web_fetch_tool
-    timeout: 15
+    use: app.haier_crm.cn_web_tools:cn_web_fetch_tool
+    timeout: 10
+    max_chars: 12000
 
   - name: read_file
     group: file:read

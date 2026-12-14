@@ -29,10 +29,16 @@ from langgraph_sdk.errors import APIStatusError, ConflictError
 
 from app.channels import buzz_run_policy as _buzz_run_policy  # noqa: F401
 from app.channels import feishu_run_policy as _feishu_run_policy  # noqa: F401
+from app.channels import feishu_haier as _feishu_haier
 from app.channels.catalog import get_channel_definition
 from app.channels.commands import FEISHU_TASK_START_SUBCOMMAND, KNOWN_CHANNEL_COMMANDS, is_feishu_task_command
 from app.channels.connection_identity import fallback_store_channel, lookup_thread_id
 from app.channels.dedupe_store import InboundDedupeStore, MemoryInboundDedupeStore
+from app.channels.feishu_haier import (
+    HAIER_ROLLING_WORK_LOG_METADATA_KEY,
+    HAIER_WORK_LOG_SUMMARY_METADATA_KEY,
+    HaierRollingWorkLog,
+)
 from app.channels.goal_status import goal_reply_text, goal_status_text, is_active_goal_state
 from app.channels.message_bus import (
     HUMAN_INPUT_REQUEST_METADATA_KEY,
@@ -956,6 +962,22 @@ def _current_turn_messages(result: dict | list) -> list[dict[str, Any]]:
         if not isinstance(msg, dict):
             continue
         if msg.get("type") == "human":
+            break
+        current_turn.append(msg)
+    current_turn.reverse()
+    return current_turn
+
+
+def _current_turn_messages_for_work_log(result: dict | list, *, thread_id: str | None = None) -> list[dict[str, Any]]:
+    """提取当前轮次的全部 AI 与工具消息（跳过隐藏控制类 HumanMessage，避免跨轮次重复统计历史工具调用）。"""
+    messages = _messages_from_result(result)
+    current_turn: list[dict[str, Any]] = []
+    for msg in reversed(messages):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("type") == "human":
+            if _is_hidden_human_control_message(msg, thread_id=thread_id):
+                continue
             break
         current_turn.append(msg)
     current_turn.reverse()
@@ -3660,6 +3682,7 @@ class ChannelManager:
         current_message_id: str | None = None
         latest_text = ""
         last_published_text = ""
+        last_published_display = ""
         last_published_len = 0
         last_publish_at = 0.0
         stream_error: BaseException | None = None
@@ -3668,6 +3691,73 @@ class ChannelManager:
         pin_recovery_text: str | None = None
         pinned_model_value = run_context.get("model_name")
         expected_pin = pinned_model_value.strip() if isinstance(pinned_model_value, str) and pinned_model_value.strip() else None
+
+        meta_map = msg.metadata if isinstance(msg.metadata, Mapping) else {}
+        feishu_rolling_allowed = msg.channel_name == "feishu" and meta_map.get(HAIER_ROLLING_WORK_LOG_METADATA_KEY) is not False
+        explicit_rolling_log = bool(feishu_rolling_allowed and meta_map.get(HAIER_ROLLING_WORK_LOG_METADATA_KEY) is True)
+        rolling_log = HaierRollingWorkLog() if feishu_rolling_allowed else None
+        rolling_log_active = explicit_rolling_log
+        published_streaming_answer_phase = False
+        pending_dirty_display: str | None = None
+        last_stream_frame_at = time.monotonic()
+        last_heartbeat_at = last_stream_frame_at
+        stream_finished = False
+
+        def _rolling_log_min_interval() -> float:
+            patch_min = float(_feishu_haier.ROLLING_LOG_PATCH_MIN_INTERVAL_SECONDS)
+            stream_min = float(STREAM_UPDATE_MIN_INTERVAL_SECONDS)
+            if stream_min < 1.0 or patch_min < 1.0:
+                return max(0.0, min(stream_min, patch_min))
+            return max(stream_min, patch_min)
+
+        async def _publish_streaming_frame(display_text: str, now_ts: float) -> None:
+            nonlocal last_published_display, last_published_text, last_published_len, last_publish_at, pending_dirty_display, published_streaming_answer_phase
+            await self.bus.publish_outbound(
+                OutboundMessage(
+                    channel_name=msg.channel_name,
+                    chat_id=msg.chat_id,
+                    thread_id=thread_id,
+                    text=display_text,
+                    is_final=False,
+                    thread_ts=msg.thread_ts,
+                    connection_id=msg.connection_id,
+                    owner_user_id=msg.owner_user_id,
+                    metadata=_response_metadata(msg.metadata),
+                )
+            )
+            last_published_display = display_text
+            last_published_text = latest_text
+            last_published_len = len(latest_text)
+            last_publish_at = now_ts
+            pending_dirty_display = None
+            if latest_text:
+                published_streaming_answer_phase = True
+
+        async def _rolling_log_ticker() -> None:
+            nonlocal rolling_log_active, last_heartbeat_at, pending_dirty_display
+            assert rolling_log is not None
+            while not stream_finished and stream_error is None:
+                hb_interval = max(0.02, float(_feishu_haier.ROLLING_LOG_HEARTBEAT_INTERVAL_SECONDS))
+                sleep_step = min(0.25, max(0.02, hb_interval / 4.0))
+                await asyncio.sleep(sleep_step)
+                if stream_finished or stream_error is not None:
+                    break
+                now_ts = time.monotonic()
+                min_interval = _rolling_log_min_interval()
+                if now_ts - last_stream_frame_at >= hb_interval and now_ts - last_heartbeat_at >= hb_interval:
+                    if rolling_log.record_heartbeat(now=now_ts):
+                        rolling_log_active = True
+                        last_heartbeat_at = now_ts
+                        candidate = rolling_log.render_card_markdown(latest_text, now=now_ts)
+                        if candidate != last_published_display:
+                            pending_dirty_display = candidate
+                if (
+                    pending_dirty_display is not None
+                    and pending_dirty_display != last_published_display
+                    and (not last_published_display or now_ts - last_publish_at >= min_interval)
+                ):
+                    await _publish_streaming_frame(pending_dirty_display, now_ts)
+
         stream_kwargs: dict[str, Any] = {
             "input": {"messages": [human_message]},
             "config": run_config,
@@ -3680,6 +3770,10 @@ class ChannelManager:
         if request_headers := _run_request_headers(msg, idempotency_key):
             stream_kwargs["headers"] = request_headers
 
+        rolling_ticker_task: asyncio.Task[None] | None = None
+        if rolling_log is not None:
+            rolling_ticker_task = asyncio.create_task(_rolling_log_ticker())
+
         _note_run_requested()
         try:
             async for chunk in client.runs.stream(
@@ -3689,10 +3783,18 @@ class ChannelManager:
             ):
                 # Any frame proves the Gateway admitted the run.
                 _note_run_confirmed()
+                now_ts = time.monotonic()
+                last_stream_frame_at = now_ts
+                last_heartbeat_at = now_ts
                 event = getattr(chunk, "event", "")
                 data = getattr(chunk, "data", None)
+                log_changed = False
+                is_clarification_frame = False
 
                 if event in MESSAGE_STREAM_EVENTS:
+                    if rolling_log is not None and rolling_log.ingest_messages_stream_event(data, now=now_ts):
+                        log_changed = True
+                        rolling_log_active = True
                     accumulated_text, current_message_id = _accumulate_stream_text(streamed_buffers, current_message_id, data)
                     if accumulated_text:
                         latest_text = accumulated_text
@@ -3713,12 +3815,37 @@ class ChannelManager:
                     replay_gap = True
                 elif event == "values" and isinstance(data, (dict, list)):
                     last_values = data
+                    if rolling_log is not None and rolling_log.ingest_values_turn_messages(
+                        _current_turn_messages_for_work_log(data, thread_id=thread_id),
+                        now=now_ts,
+                    ):
+                        log_changed = True
+                        rolling_log_active = True
                     # Clarification text is only in the values snapshot;
                     # publish it so the user sees the question mid-stream.
                     if _has_current_turn_clarification(data):
+                        is_clarification_frame = True
                         clarification_text = _extract_response_text(data, thread_id=thread_id)
                         if clarification_text and clarification_text != latest_text:
                             latest_text = clarification_text
+
+                if rolling_log is not None and rolling_log_active and not is_clarification_frame:
+                    if not log_changed and (not latest_text or latest_text == last_published_text):
+                        continue
+                    candidate_display = rolling_log.render_card_markdown(latest_text, now=now_ts)
+                    if candidate_display == last_published_display:
+                        continue
+                    min_interval = _rolling_log_min_interval()
+                    entering_answer_phase = bool(latest_text and not published_streaming_answer_phase)
+                    if (
+                        last_published_display
+                        and not entering_answer_phase
+                        and now_ts - last_publish_at < min_interval
+                    ):
+                        pending_dirty_display = candidate_display
+                        continue
+                    await _publish_streaming_frame(candidate_display, now_ts)
+                    continue
 
                 if not latest_text or latest_text == last_published_text:
                     continue
@@ -3730,23 +3857,17 @@ class ChannelManager:
                     if now - last_publish_at < STREAM_UPDATE_MIN_INTERVAL_SECONDS and new_chars < STREAM_UPDATE_MIN_CHARS:
                         continue
 
-                display_text = latest_text + " ▉"
-                await self.bus.publish_outbound(
-                    OutboundMessage(
-                        channel_name=msg.channel_name,
-                        chat_id=msg.chat_id,
-                        thread_id=thread_id,
-                        text=display_text,
-                        is_final=False,
-                        thread_ts=msg.thread_ts,
-                        connection_id=msg.connection_id,
-                        owner_user_id=msg.owner_user_id,
-                        metadata=_response_metadata(msg.metadata),
-                    )
-                )
-                last_published_text = latest_text
-                last_published_len = len(latest_text)
-                last_publish_at = now
+                await _publish_streaming_frame(latest_text + " ▉", now)
+
+            stream_finished = True
+            if (
+                rolling_log is not None
+                and rolling_log_active
+                and stream_error is None
+                and pending_dirty_display is not None
+                and pending_dirty_display != last_published_display
+            ):
+                await _publish_streaming_frame(pending_dirty_display, time.monotonic())
         except Exception as exc:
             stream_error = exc
             if _is_admitted_run_conflict(exc):
@@ -3763,6 +3884,11 @@ class ChannelManager:
                 pin_recovery = await self._stale_pin_recovery(msg, exc, expected_pin=expected_pin, thread_id=thread_id)
                 pin_recovery_text = pin_recovery.text if pin_recovery else None
         finally:
+            stream_finished = True
+            if rolling_ticker_task is not None:
+                rolling_ticker_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await rolling_ticker_task
             if stream_error is not None:
                 _note_run_error(stream_error)
             if replay_gap and last_values is None and not latest_text and stream_error is None:
@@ -3800,6 +3926,15 @@ class ChannelManager:
                 len(artifacts),
                 stream_error,
             )
+            final_metadata = _response_metadata_with_clarification(
+                result,
+                msg.metadata,
+                pending_clarification=pending_clarification,
+            )
+            if rolling_log is not None and rolling_log_active and stream_error is None and not pending_clarification:
+                if work_summary := rolling_log.build_final_summary():
+                    final_metadata[HAIER_WORK_LOG_SUMMARY_METADATA_KEY] = work_summary
+
             await self.bus.publish_outbound(
                 OutboundMessage(
                     channel_name=msg.channel_name,
@@ -3812,7 +3947,7 @@ class ChannelManager:
                     thread_ts=msg.thread_ts,
                     connection_id=msg.connection_id,
                     owner_user_id=msg.owner_user_id,
-                    metadata=_response_metadata_with_clarification(result, msg.metadata, pending_clarification=pending_clarification),
+                    metadata=final_metadata,
                 )
             )
             if stream_error is not None and not self._keep_dedupe_key_after(msg, stream_error):

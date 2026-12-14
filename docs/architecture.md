@@ -28,56 +28,73 @@
 
 ```mermaid
 flowchart TB
-    subgraph Feishu["飞书客户端 (单聊 P2P / 群聊 Group Thread)"]
+    subgraph Feishu["飞书客户端 (单聊 P2P / 普通群 / 话题群)"]
         U1["授权战略客户经理 (User A)"]
         U2["决策领导层 (User B)"]
-        CardAuth["Card 2.0 密码掩码认证表单\n(群聊仅本人可见临时卡片 / 私聊卡片)"]
-        CardReport["Card 2.0 商机研判报告卡片\n(流式进度更新 + 口径说明 + 交互按钮)"]
+        CardAuth["Card 2.0 密码掩码与海尔 IAMA 认证卡 (仅本人可见)"]
+        CardRolling["实时滚动工作日志进度卡片 (MM:SS 步骤流 + 5s 心跳 + <=1 QPS 刷新)"]
+        CardReport["四模块商机研判终版报告卡片 (高危红头 + 口径说明 + 核验耗时摘要)"]
     end
 
-    subgraph Ingress["飞书接入与安全网关层 (feishu_bridge)"]
-        WS["lark.ws.Client 长连接 / FastAPI Webhook\n(im.message.receive_v1 + card.action.trigger)"]
-        Dedup["EventDeduplicator\n(event_id 内存幂等去重 & <3s 快速响应)"]
-        TokenGuard["PlaintextTokenGuard\n(正则拦截聊天框误发 JWT/Bearer 明文)"]
-        FileShield["LocalFileShield\n(拦截 file/image/media & 剥离 post 附件)"]
-        Router["SessionRouter\n(纯一话题一会话: feishu_thread_id / root_id / msg_id)"]
+    subgraph Ingress["飞书接入与安全网关层 (channels)"]
+        WS["lark.ws.Client 长连接 (im.message.receive_v1 + card.action.trigger)"]
+        Dedup["FeishuEventDeduplicator (event_id 内存幂等去重 & <3s 快速响应)"]
+        TokenGuard["PlaintextTokenGuard (正则拦截聊天框误发 JWT/Bearer 明文)"]
+        FileShield["LocalFileShield (拦截本地附件消息 & 剥离富文本内嵌媒体)"]
+        Router["TopicRouter (纯一话题一会话: feishu_thread_id / root_id / msg_id)"]
+        WorkLog["HaierRollingWorkLog (ChannelManager 流式工具事件状态机与脱敏节流器)"]
     end
 
-    subgraph AuthVault["零持久化认证中心 (auth_vault)"]
-        Provider["HaierTokenProvider (双模可插拔)\nMode A: 企业 SSO/OAuth2 换票\nMode B: 飞书卡片 2.0 表单直填"]
-        Vault["InMemoryTokenVault\n(纯内存 Dict[feishu_open_id, SecretToken]\n绑定 JWT exp / TTL / /logout 瞬时擦除)"]
-        Pending["PendingQueryStore\n(未认证挂起请求队列, 认证后自动续跑)"]
-        Redactor["SensitiveTokenRedactionFilter\n(全局日志/异常堆栈脱敏过滤器)"]
+    subgraph AuthVault["零持久化认证中心 (haier_crm)"]
+        Provider["HaierTokenProvider (海尔 IAMA 单点登录 + 飞书 Card 2.0 双通道)"]
+        Vault["InMemoryTokenVault (纯内存 SecretToken, 绑定 JWT exp / TTL / /logout 擦除)"]
+        Pending["PendingQueryStore (未认证挂起请求队列, 认证完成自动续跑)"]
+        Redactor["SensitiveTokenRedactionFilter (全局日志与工作日志参数脱敏过滤器)"]
     end
 
-    subgraph Engine["DeerFlow 智能体运行时与 MCP 注入层 (deerflow_adapter)"]
-        CtxVar["contextvars.ContextVar\n(current_feishu_open_id 协程级上下文绑定)"]
-        Agent["DeerFlow Agent Graph\n(加载 strategic-opportunity-analysis 技能)"]
-        MCPInjector["Per-User MCP Header Injector\n(httpx 传输层实时读取 Vault 注入 Bearer)"]
-        WebSearch["外部公开情报检索工具\n(五维关键词族 + 高/中/低可信度标注)"]
+    subgraph Engine["DeerFlow 智能体运行时与国内数据源适配层"]
+        Agent["DeerFlow LeadAgent (DeepSeek-V4-Flash + strategic-opportunity-analysis 技能)"]
+        Compliance["HaierComplianceMiddleware (本地上传文件封锁 + 中国大陆公开信源强制约束)"]
+        MCPBridge["Haier CRM MCP Bridge (按发言人 open_id 实时从内存取票注入 Bearer)"]
+        CNWeb["cn_web_tools (直连中国大陆搜索引擎与网页正文提取, 硬过滤海外站点)"]
     end
 
-    subgraph External["内外部数据源"]
-        HaierMCP["海尔政企 CRM MCP Server\nhttps://pregecrm.haier.net/crm-mcp-server/mcp"]
-        Internet["权威公开网络渠道\n(政府网站/官网/巨潮公告/招投标平台等)"]
+    subgraph External["中国大陆内外部权威数据源"]
+        HaierMCP["海尔政企 CRM MCP 服务 (https://pregecrm.haier.net/crm-mcp-server/mcp)"]
+        CNInternet["中国大陆公开权威网站 (.gov.cn / 政采网 / 招投标平台 / 巨潮资讯 / 主流财经媒体)"]
     end
 
-    U1 & U2 -->|"消息 / @bot / 卡片交互"| WS
+    U1 & U2 -->|"创建话题 / @机器人 / 卡片交互"| WS
     WS --> Dedup --> TokenGuard --> FileShield --> Router
-    WS -->|"card.action.trigger"| Provider
+    WS -->|"card.action.trigger / IAMA 回调"| Provider
     Provider <--> CardAuth
     Provider --> Vault
-    Router -->|"无有效 Token 时挂起并推送临时认证卡"| Pending
-    Pending -->|"认证成功自动恢复"| CtxVar
-    Router -->|"已认证: 绑定 sender_open_id + session_id"| CtxVar
-    CtxVar --> Agent
-    Agent --> MCPInjector
-    MCPInjector -.->|"按 ContextVar open_id 实时取票(不经 LLM)"| Vault
-    MCPInjector -->|"Authorization: Bearer <token>"| HaierMCP
-    Agent --> WebSearch --> Internet
-    Agent -->|"Markdown 报告 + 高危预警标识"| CardReport
-    Redactor -.->|"全局拦截 Bearer / eyJ..."| Ingress & Engine
+    Router -->|"无有效个人凭证时挂起并推送仅本人可见认证卡"| Pending
+    Pending -->|"认证成功自动唤醒"| Agent
+    Router -->|"已认证: 按话题绑定 thread_id + 按发言人绑定 open_id"| Agent
+    Agent --> Compliance
+    Agent --> MCPBridge
+    MCPBridge -.->|"按当前发言人 open_id 实时内存取票"| Vault
+    MCPBridge -->|"Authorization: Bearer <token>"| HaierMCP
+    Agent --> CNWeb --> CNInternet
+    Agent -->|"tool_calls / ToolMessage / 流式文本"| WorkLog
+    WorkLog -->|"is_final=False (PATCH <=1 QPS)"| CardRolling
+    WorkLog -->|"is_final=True (四模块报告 + 核验步数摘要)"| CardReport
+    Redactor -.->|"全链路抹除 Bearer / JWT / 应用密钥"| Ingress & Engine
 ```
+
+### 2.1 中国大陆境内公开情报直连检索与正文提取架构（`cn_web_tools.py`）
+
+针对政企战略客户研判场景与中国大陆服务器直连网络环境，系统彻底弃用 `duckduckgo.com` 与 `r.jina.ai` 等海外检索/代理抓取服务，内置原生的中国大陆公开情报工具链（[`cn_web_tools.py`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/cn_web_tools.py)）：
+
+1. **绕过海外代理直连大陆网络（默认 `trust_env=False`）**：检索与网页抓取默认直连中国大陆网络出口，确保搜索引擎始终返回中国大陆境内中文索引，在无海外代理的内网/云服务器环境下稳定低延迟运行。
+2. **多引擎并发检索与海外站点硬过滤（`cn_web_search_tool` / `web_search`）**：
+   - 组合 **必应中国国内版（`cn.bing.com`）**、**360 搜索（`www.so.com`）**、**百度搜索（`www.baidu.com`，自动解包真实落地链接，遇反爬验证页自动静默跳过、绝不绕过验证码）** 及可选 **博查国内搜索（`BOCHA_API_KEY`）**。
+   - **海外域名与非大陆后缀硬拦截**：严格剔除 `wikipedia.org`、`reddit.com`、`bloomberg.com`、`reuters.com`、`nytimes.com`、`google.*`、`duckduckgo.com`、`jina.ai`、`youtube.com`、`x.com` 等海外站点及 `.tw`、`.hk`、`.mo`、`.jp`、`.kr`、`.sg`、`.uk`、`.us` 等非中国大陆顶级域名。
+   - **大陆权威渠道加权排序与口径元数据**：优先置顶 `*.gov.cn`（中国政府网及各级政府官网）、`ccgp.gov.cn`（中国政府采购网）、`cebpubservice.com`（中国招标投标公共服务平台）、`cninfo.com.cn`（巨潮资讯网）、沪深北交易所、`xinhuanet.com`（新华网）、`people.com.cn`（人民网）等高权威信源，并在返回 JSON 中自动标注 `source_name`（具体中文渠道名）与 `credibility_hint`（`高` / `中`），支撑大模型精确生成 `> **口径说明：**`。
+3. **中国大陆网页正文直连提取与中文编码自适应（`cn_web_fetch_tool` / `web_fetch`）**：
+   - 内置 **SSRF 内网防护与海外访问阻断**：在每次连接及重定向跳转前解析 DNS，严格拦截回环地址（`127.0.0.0/8`）、私网地址（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`）、链路本地与透明代理段（`169.254.0.0/16`、`198.18.0.0/15`）、海尔内部域名（`*.haier.net`）以及全部海外黑名单域名。
+   - **中文编码智能识别**：结合响应头与 HTML `<meta charset=...>` 标签自动识别并无损解码 `UTF-8` 与 `GB18030` / `GBK` / `GB2312`，彻底消除国内政务网与传统企事业单位门户乱码问题。
 
 ---
 
@@ -166,14 +183,14 @@ class HaierTokenProvider(Protocol):
      - 当话题群（Topic Group）不支持 `/ephemeral/v1/send` 时，系统自动通过一对一私聊（`receive_id_type="open_id"`）向当前发言人推送专属认证卡片，并在群话题内回复附带 **`[🔐 点击进行海尔认证（仅本人可见）]`** 按钮的提示卡片（状态卡、帮助卡与报告卡底部亦常驻该按钮）。
      - 群内**任何成员**点击 **`[🔐 点击进行海尔认证（仅本人可见）]`** 时，`card.action.trigger` 回调读取点击者自身的 `operator.open_id`，向点击者返回专属 Toast（`已为您开启专属认证卡片，仅您本人可见`），并仅向该 `operator.open_id` 推送临时认证卡片（不支持时自动发至该点击者一对一私聊），提交后严格写入 `InMemoryTokenVault[operator.open_id]` 并自动续跑其本人挂起的查询。
    - **单聊（`chat_type == "p2p"`）**：直接在单聊中发送 Card 2.0 专属认证表单卡片，提交后原地替换为无输入框的脱敏状态卡。
-2. **Card Schema 2.0 密码掩码表单结构**：
+2. **Card Schema 2.0 密码掩码表单结构**（注意：飞书 Card 2.0 强制要求 `"update_multi": true`，按钮回调需声明 `behaviors`）：
    ```json
    {
      "schema": "2.0",
-     "config": { "wide_screen_mode": true, "update_multi": false },
+     "config": { "wide_screen_mode": true, "update_multi": true },
      "header": {
        "template": "wathet",
-       "title": { "tag": "plain_text", "content": "🔐 海尔政企 CRM 单点登录凭证授权" }
+       "title": { "tag": "plain_text", "content": "🔐 海尔政企 CRM 单点登录专属认证（仅本人可见）" }
      },
      "body": {
        "elements": [
@@ -191,7 +208,6 @@ class HaierTokenProvider(Protocol):
                "input_type": "password",
                "show_icon": true,
                "required": true,
-               "max_length": 4096,
                "placeholder": {
                  "tag": "plain_text",
                  "content": "请粘贴海尔单点登录 Bearer Token（输入自动掩码）"
@@ -207,7 +223,17 @@ class HaierTokenProvider(Protocol):
                  "action": "submit_haier_token",
                  "pending_request_id": "<uuid_or_empty>",
                  "is_ephemeral": true
-               }
+               },
+               "behaviors": [
+                 {
+                   "type": "callback",
+                   "value": {
+                     "action": "submit_haier_token",
+                     "pending_request_id": "<uuid_or_empty>",
+                     "is_ephemeral": true
+                   }
+                 }
+               ]
              }
            ]
          }
@@ -316,19 +342,30 @@ sequenceDiagram
 
 ---
 
-## 7. Card 2.0 报告流式交互与 30KB 超长报告自动分片
+## 7. 飞书实时滚动工作日志、流式报告平滑过渡与超长卡片无损分片
 
-战略商机综合研判需要串联「MCP 商机拉取 -> 统一社会信用代码全量商机聚合 -> 五维外部公开情报检索 -> 风险定级与四大模块报告生成」，耗时通常在 20～60 秒：
+战略商机综合研判需要串联「技能规范装载 -> 海尔政企 CRM-MCP 内部商机台账拉取 -> 五维中国大陆公开情报检索与权威网页正文提取 -> 风险定级与四大模块报告生成」，全程通常耗时 20～60 秒。为消除静态等待焦虑，系统在 `ChannelManager._handle_streaming_chat` 与 `FeishuChannel` / `feishu_haier.py` 之间实现了**端到端实时滚动工作日志（`HaierRollingWorkLog`）**：
 
-1. **共享进度卡片原地刷新（`PATCH /open-apis/im/v1/messages/:message_id`）**：
-   - 收到合法查询且 Token 就绪后，立即在话题内回复一张 `"schema": "2.0"`、`"config": {"update_multi": true, "wide_screen_mode": true}` 的初始卡片（必须在更新前后均开启 `update_multi: true` 以支持群内全员同步刷新）。
-   - 订阅 DeerFlow 执行事件流（MCP 工具调用开始/完成、外部搜索关键词进度、报告流式生成），通过节流控制器（**最大刷新频率限制为 1.5 QPS，即间隔 >= 700ms**，严格低于飞书单消息 `PATCH` 5 QPS 的限流红线）动态更新当前阶段提示。
+1. **全生命周期四阶段实时滚动工作日志（`PATCH /open-apis/im/v1/messages/:message_id`）**：
+   - **阶段一：首帧即时响应（`t=00:00`）**：用户提问通过个人凭证门禁后，立即点亮原消息 `OK` 表情并在当前话题内创建 `update_multi: true` 共享进度卡片，首帧即展示结构化工作日志头：
+     - `⏳ **战略商机智能研判进行中 · 实时工作日志**`
+     - `> [00:00] 🚀 已接入独立话题会话，正在装载《战略用户商机智能分析》技能规范...`
+   - **阶段二：工具调用与返回实时滚动（最多展示最新 8 行，超长自动折叠）**：
+     - 实时消费 LangGraph `runs.stream` 的 `messages-tuple` / `messages` 与 `values` 当前轮次消息（按 `tool_call_id` 严格幂等去重，且支持流式空参数分片在收到完整参数后原地补全摘要；所有参数与返回摘要均强制经过 `redact_sensitive_text` 脱敏并截断至约 40 字符）：
+       - 技能规范与参考词库读取（`read_file` / `ls` / `glob` / `grep`）：`📖 正在读取商机研判技能规范与五维检索词库...` -> `✅ 商机研判技能规范与五维检索词库装载完成`
+       - 内部商机台账查询（`opportunity_mcp_query` / `opportunity_mcp_list_tools`）：`🏛️ 正在调用海尔政企 CRM-MCP 拉取内部商机台账（<商机ID/客户名摘要>）...` -> `✅ 政企 CRM-MCP 内部商机台账拉取完成（命中 N 条记录）`
+       - 中国大陆公开情报检索（`web_search`）：`🔍 正在检索国内大陆公开情报：「<检索关键词>」...` -> `✅ 国内公开情报检索完成（命中 N 条：<权威中文渠道摘要>）`
+       - 国内权威网站正文提取（`web_fetch`）：`🌐 正在读取国内权威网站正文（<站点域名>）...` -> `✅ 国内网站正文提取完成（<站点域名>）`
+   - **阶段三：慢调用与深度推理 5 秒温和心跳 + `<= 1 QPS` 安全限频**：
+     - 当大模型深度推理或慢速网络请求超过 **5 秒**无新流式事件到达时，后台协程计时器自动刷新温和状态行（如 `🧠 正在深度交叉核验内部台账与五维国内公开情报（⏱️ 已耗时 12s）...`），确保用户始终看到实时进展。
+     - 节流器将稳态卡片 `PATCH` 刷新间隔严格控制在 **`>= 1.0s`（即 `<= 1 QPS`）**，远低于飞书单条消息 `5 QPS` 的限流红线，并在周期内合并高频工具状态变更。
+   - **阶段四：报告流式输出过渡与终版报告净化定格**：
+     - 一旦 `DeepSeek-V4-Flash` 开始流式生成报告正文（`is_final=False`），卡片顶部自动收缩为最新 3 行紧凑工作日志（`⚡ **实时工作日志**（已完成 N 步 · 耗时 Xs）`），下方通过 `---` 分隔线实时流式呈现 `报告正文 ▉`。
+     - 当生成完毕（`is_final=True`）时，自动切换为纯净的四模块领导层研判报告卡片（移除过程日志干扰，仅在底部操作按钮上方保留单行核验轨迹摘要 `> ⏱️ 本次研判共执行 N 步内部 CRM 台账与国内公开情报核验，总耗时 Xs`），并点亮原消息 `DONE` 表情。
 2. **高危信号顶部强制高亮提醒（`SKILL.md` 第五章第 3 条）**：
-   - 卡片渲染器检测输出报告是否触发高危信号（如：**竞品已锁单**、**关键决策人离职/被查**、**预算取消**）。一旦命中，自动将飞书 Card 2.0 的 `header.template` 切换为醒目的 `"red"`（未命中高危则为 `"blue"` 或 `"indigo"`），并在卡片首部渲染高亮警示块。
-3. **30KB 卡片体积安全分片（防 `230025` 报错）**：
-   - 飞书单张 Card 2.0 序列化 JSON 体积上限约为 **30KB**。由于完整四模块报告包含详尽商机表格与多段 `> **口径说明：**`，卡片渲染器在发送最终 `PATCH` 前自动计算 UTF-8 字节长度：
-   - 若 `byte_len <= 25,000`：单张卡片完整呈现四大模块 + 底部操作按钮栏。
-   - 若 `byte_len > 25,000`：按一级章节标题（`### 1. 战略客户基本面画像` / `### 2. 海尔联动分析` vs `### 3. 综合风险评估` / `### 4. 综合定级与决策建议`）无损切分为「报告（上篇）」与同话题内紧随其后的 `ReplyMessage`「报告（下篇）」，确保表格与各自的 `> **口径说明：**` 绝不被拦腰截断。
+   - 卡片渲染器检测输出报告是否触发非否定语义的高危信号（如：**竞品已锁单**、**关键决策人离职/被查**、**预算取消**）。一旦命中，自动将报告卡片 `header.template` 切换为醒目的 `"red"`（未命中高危则为 `"blue"`）。
+3. **24KB/30KB 卡片体积安全分片与 `口径说明` 完整性保护（防 `230025` 报错）**：
+   - 飞书单张卡片请求体上限为 **30KB**。系统按 **24KB** 安全预算精确计算双重 JSON 转义后的字节开销：当超长四模块报告超出单卡预算时，优先在一/二/三级章节标题边界无损切分，并强制回退避开连续的 `> **口径说明：**` 引用块，确保所有模块的 `> **口径说明：**` 完整不断裂。
 
 ---
 
@@ -344,11 +381,12 @@ sequenceDiagram
 ├── .env.example                               # 环境变量模板（零真实凭证）
 ├── start.sh                                   # 一键启动脚本（校验环境并拉起 DeerFlow Gateway + Feishu 长连接）
 ├── docs/
-│   └── architecture.md                        # 系统架构、零持久化认证、会话隔离与合规设计文档（本文档）
+│   ├── feishu-bot-setup-guide.md              # 飞书机器人零基础创建、6项最小权限一键导入与长连接配置说明书
+│   └── architecture.md                        # 系统架构、零持久化认证、国内公开情报与实时滚动工作日志设计文档（本文档）
 ├── skills/
 │   └── strategic-opportunity-analysis/        # 原始上传技能归档副本
 └── deer-flow/                                 # DeerFlow v2.3.0 核心工程
-    ├── config.yaml                            # 模型、五维联网检索工具、飞书通道、海尔 MCP 工具与安全护栏配置
+    ├── config.yaml                            # 海尔 DeepSeek-V4-Flash 模型、国内公开情报工具、飞书通道、MCP 与护栏配置
     ├── extensions_config.json                 # 注册 HaierComplianceMiddleware 与 build_haier_crm_interceptor
     ├── skills/
     │   └── public/
@@ -358,28 +396,30 @@ sequenceDiagram
     │           └── references/search-keywords.md # 五维外部公开情报关键词族与高/中/低可信度规则
     └── backend/
         ├── app/
-        │   ├── haier_crm/                     # 【模块组 A：零持久化凭证中心、MCP 动态桥接与合规中间件】
-        │   │   ├── __init__.py                # 统一导出共享安全与认证契约
+        │   ├── haier_crm/                     # 【模块组 A：零持久化凭证中心、MCP 动态桥接、国内情报工具与合规中间件】
+        │   │   ├── __init__.py                # 统一导出共享安全、认证与国内联网检索契约
         │   │   ├── secret.py                  # SecretToken 禁序列化封装 + SensitiveTokenRedactionFilter 全局日志脱敏
         │   │   ├── vault.py                   # InMemoryTokenVault (绑定 feishu_open_id 与 JWT exp/TTL) + PendingQueryStore
-        │   │   ├── provider.py                # HaierTokenProvider (card 卡片直填模式 + sso 静默换票/签名票据网页认证)
-        │   │   ├── auth_router.py             # 可选轻量级内存签名票据认证路由 (/api/haier-auth/login & /callback)
-        │   │   ├── mcp_bridge.py              # 按调用者实时注入 Bearer 头连接海尔 Streamable-HTTP MCP (规避启动期无票 401 陷阱)
-        │   │   ├── compliance_middleware.py   # HaierComplianceMiddleware (阻断本地文件上传状态与 /mnt/user-data/uploads 访问)
-        │   │   └── llm.py                     # 运行时环境变量感知的 OpenAI 兼容模型封装
-        │   └── channels/                      # 【模块组 B：飞书原生长连接通道增强与 Card 2.0 交互层】
+        │   │   ├── provider.py                # HaierTokenProvider (海尔 IAMA 单点登录 + 部署网卡 IP 自适应 + 卡片直填兜底)
+        │   │   ├── auth_router.py             # 内存签名票据与请求 Host 自适应认证路由 (/api/haier-auth/login & /callback)
+        │   │   ├── mcp_bridge.py              # 按调用者实时注入 Bearer 头连接海尔 Streamable-HTTP MCP
+        │   │   ├── cn_web_tools.py            # 中国大陆境内公开情报多引擎直连检索 (cn_web_search_tool) 与正文提取 (cn_web_fetch_tool)
+        │   │   ├── compliance_middleware.py   # HaierComplianceMiddleware (阻断本地上传文件并强化中国大陆公开权威信源约束)
+        │   │   └── llm.py                     # 海尔 AI 模型网关 (DeepSeek-V4-Flash) 环境变量感知封装
+        │   └── channels/                      # 【模块组 B：飞书原生长连接通道、实时滚动工作日志与 Card 2.0 交互层】
         │       ├── commands.py                # 拦截 /new(引导创建新话题)，支持 /auth(绑定凭证)、/logout(注销凭证)、/status(状态)、/help(帮助)
-        │       ├── feishu_haier.py            # 群聊 @bot 门禁、LocalFileShield、Card 2.0 密码临时卡、一话题一会话引导卡、高危红头与口径说明无损分片
+        │       ├── manager.py                 # ChannelManager 流式运行编排：消费工具调用/完成事件、5s 心跳与 <=1 QPS 滚动日志推送
+        │       ├── feishu_haier.py            # HaierRollingWorkLog 滚动日志状态机、LocalFileShield、Card 2.0 认证卡、高危红头与口径无损分片
         │       └── feishu.py                  # FeishuChannel 核心：bot/v3/info 自发现、全渠道一话题一会话路由、open_haier_auth 与网页回调续跑编排
         └── tests/
-            └── haier_crm/                     # 【模块组 C：安全红线、并发凭证隔离与飞书全链路自动化测试套件】
-                └── test_*.py                  # 覆盖零落盘脱敏、真实 Streamable-HTTP 多人同话题凭证隔离、四层附件屏蔽与卡片交互
+            └── haier_crm/                     # 【模块组 C：安全红线、国内情报过滤、实时滚动工作日志与飞书全链路测试套件】
+                └── test_*.py                  # 覆盖零落盘脱敏、MCP 多人凭证隔离、海外站点拦截、滚动工作日志节流与全栈简中校验
 ```
 
 ### 8.2 模块边界职责矩阵
 
 | 模块分组 | 代码路径边界 | 核心职责与安全合规验收项 |
 | :--- | :--- | :--- |
-| **海尔认证与 MCP 核心层** | `deer-flow/backend/app/haier_crm/**`<br>`deer-flow/config.yaml`<br>`deer-flow/extensions_config.json`<br>`deer-flow/skills/public/**` | 1. 维护纯内存态 `InMemoryTokenVault`、`SecretToken` 反序列化锁死与全局日志脱敏。<br>2. 在每次调用 `https://pregecrm.haier.net/crm-mcp-server/mcp` 时按 `runtime.context["channel_user_id"]` 动态取票注入 `Authorization: Bearer <token>`，自动处理 `401`（清理失效票据提示重认证）与 `403`（提示无权限、严禁编造）。<br>3. 通过 `HaierComplianceMiddleware` 阻断沙箱本地上传文件读取并放行公共技能参考文件。 |
-| **飞书原生接入与卡片交互层** | `deer-flow/backend/app/channels/feishu_haier.py`<br>`deer-flow/backend/app/channels/feishu.py`<br>`deer-flow/backend/app/channels/commands.py`<br>`docs/architecture.md` | 1. 启动期安装日志脱敏并自发现 `bot_open_id`，强制群聊 `@机器人` 过滤与 `reply_in_thread=True` 话题级商机上下文隔离。<br>2. 执行 `PlaintextTokenGuard`（拦截聊天框明文凭证并提醒撤回）与 `LocalFileShield`（拒绝下载附件、剥离富文本图片）。<br>3. 通过 `/open-apis/ephemeral/v1/send` 推送群内“仅对你可见”Card 2.0 密码表单（及 `[🔐 点击进行海尔认证（仅本人可见）]` 专属触发流），提交后销毁临时卡片并自动恢复挂起请求；支持高危红头预警与 `> **口径说明：**` 无损分片。 |
-| **安全与端到端质量验证层** | `deer-flow/backend/tests/haier_crm/**` | 通过自动化测试严格验证：全盘零明文凭证残留、同话题多用户并发调用 MCP 零串票、四层本地文件屏蔽 100% 生效、群聊专属认证与自动续跑闭环及全简体中文规范。 |
+| **海尔认证、MCP 与国内情报层** | `deer-flow/backend/app/haier_crm/**`<br>`deer-flow/config.yaml`<br>`deer-flow/extensions_config.json`<br>`deer-flow/skills/public/**` | 1. 维护纯内存态 `InMemoryTokenVault`、`SecretToken` 反序列化锁死与全量密钥日志脱敏。<br>2. 每次调用 `https://pregecrm.haier.net/crm-mcp-server/mcp` 时按 `runtime.context["channel_user_id"]` 动态取票注入 `Authorization: Bearer <token>`，自动处理 `401`/`UNAUTHORIZED` 与 `403`。<br>3. 通过 `cn_web_tools.py` 直连检索与抓取中国大陆境内公开权威网站（硬性过滤海外站点、防 SSRF、兼容 `UTF-8`/`GB18030` 解码并自动标注中文渠道名与可信度），配合 `HaierComplianceMiddleware` 阻断本地上传文件读取。 |
+| **飞书原生接入、实时工作日志与卡片交互层** | `deer-flow/backend/app/channels/manager.py`<br>`deer-flow/backend/app/channels/feishu_haier.py`<br>`deer-flow/backend/app/channels/feishu.py`<br>`deer-flow/backend/app/channels/commands.py`<br>`docs/architecture.md`<br>`docs/feishu-bot-setup-guide.md` | 1. 启动期安装日志脱敏并自发现 `bot_open_id`，强制群聊 `@机器人` 过滤与全渠道纯「一话题一会话」路由隔离。<br>2. 执行 `PlaintextTokenGuard` 与 `LocalFileShield`（拒绝下载附件、剥离富文本内嵌图片）。<br>3. 推送群内“仅对你可见”Card 2.0 专属认证卡并在提交后销毁与自动续跑；在研判全流程提供 `[MM:SS]` 实时滚动工作日志（5 秒心跳、`<= 1 QPS` 安全限频、正文流式过渡）以及高危红头预警与 `> **口径说明：**` 无损分片。 |
+| **安全与端到端质量验证层** | `deer-flow/backend/tests/haier_crm/**` | 通过自动化测试严格验证：全盘零明文凭证残留、同话题多用户并发调用 MCP 零串票、四层本地文件屏蔽、中国大陆公开情报检索与海外站点硬拦截、飞书实时滚动工作日志闭环及 100% 简体中文规范。 |

@@ -1,4 +1,4 @@
-"""海尔政企 CRM 零持久化内存凭证保险箱、海尔 IAMA 单点登录票据路由、模型网关封装、按发言人 MCP 桥接与合规中间件共享包。"""
+"""海尔政企 CRM 零持久化内存凭证保险箱、海尔 IAMA 单点登录票据路由、国内情报检索、按发言人 MCP 桥接与合规中间件共享包。"""
 
 from app.haier_crm.auth_router import (
     AuthTicketClaims,
@@ -13,6 +13,22 @@ from app.haier_crm.auth_router import (
 )
 from app.haier_crm.auth_router import (
     router as haier_auth_router,
+)
+from app.haier_crm.cn_web_tools import (
+    OVERSEAS_BLOCKED_DOMAINS,
+    OVERSEAS_BLOCKED_TLD_SUFFIXES,
+    classify_cn_source,
+    cn_web_fetch_tool,
+    cn_web_search_tool,
+    decode_cn_html_bytes,
+    extract_clean_cn_article,
+    fetch_cn_webpage,
+    filter_and_rank_cn_results,
+    is_internal_restricted_domain,
+    is_overseas_or_blocked_domain,
+    search_cn_web,
+    set_cn_search_provider_override,
+    validate_cn_public_fetch_target,
 )
 from app.haier_crm.compliance_middleware import (
     BLOCKED_UPLOAD_TOOLS,
@@ -83,6 +99,8 @@ __all__ = [
     "HaierTokenProvider",
     "InMemoryTokenVault",
     "OFFLINE_API_KEY_PLACEHOLDER",
+    "OVERSEAS_BLOCKED_DOMAINS",
+    "OVERSEAS_BLOCKED_TLD_SUFFIXES",
     "PendingQueryStore",
     "REDACTED_TOKEN_PLACEHOLDER",
     "SecretToken",
@@ -92,10 +110,17 @@ __all__ = [
     "build_haier_auth_login_url",
     "build_haier_crm_interceptor",
     "call_haier_crm_mcp",
+    "classify_cn_source",
+    "cn_web_fetch_tool",
+    "cn_web_search_tool",
     "contains_plaintext_token",
     "current_feishu_open_id",
+    "decode_cn_html_bytes",
     "derive_request_public_base_url",
     "detect_deployment_host_ip",
+    "extract_clean_cn_article",
+    "fetch_cn_webpage",
+    "filter_and_rank_cn_results",
     "get_auth_ticket_store",
     "get_haier_crm_mcp_url",
     "get_pending_query_store",
@@ -104,7 +129,9 @@ __all__ = [
     "haier_auth_router",
     "install_log_redaction",
     "is_haier_auth_route_enabled",
+    "is_internal_restricted_domain",
     "is_loopback_or_wildcard_host",
+    "is_overseas_or_blocked_domain",
     "is_usable_deployment_ipv4",
     "issue_haier_auth_ticket",
     "list_haier_crm_mcp_tools",
@@ -116,6 +143,9 @@ __all__ = [
     "resolve_active_feishu_open_id",
     "resolve_public_base_url",
     "rewrite_loopback_url_for_deployment",
+    "search_cn_web",
+    "set_cn_search_provider_override",
     "set_haier_mcp_http_client_factory",
+    "validate_cn_public_fetch_target",
     "verify_haier_auth_ticket",
 ]
