@@ -137,6 +137,9 @@ def reset_haier_singletons(monkeypatch):
             if hasattr(haier_crm, "set_cn_search_provider_override"):
                 haier_crm.set_cn_search_provider_override(None)
 
+            if hasattr(haier_crm, "get_live_log_bus"):
+                haier_crm.get_live_log_bus().clear()
+
     _clear_all()
     try:
         yield

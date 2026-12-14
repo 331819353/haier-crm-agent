@@ -265,378 +265,521 @@ class TestMainlandChinaWebSearchAndFetch:
 
 
 class TestFeishuRealTimeRollingWorkLog:
-    """验证飞书智能体运行期间的实时滚动工作日志（[MM:SS] 时间戳、工具进度、心跳、脱敏、流式过渡与终版报告定格）。"""
+    """验证飞书卡片 100% 真实运行日志流式终端（零预设假阶段、```text 代码块、工具执行期子步骤实时推送、thread_id 隔离与脱敏）。"""
 
-    def test_rolling_work_log_state_machine_dedup_folding_heartbeat_and_secret_redaction(self, monkeypatch):
+    def test_zero_canned_stage_templates_and_authentic_terminal_log_rendering_with_secret_redaction(self, monkeypatch):
+        import re
         import uuid
 
+        import app.channels.feishu_haier as feishu_haier_mod
         from app.channels.feishu_haier import (
+            ROLLING_LOG_MAX_VISIBLE_LINES,
+            ROLLING_LOG_STREAMING_VISIBLE_LINES,
             HaierRollingWorkLog,
             build_initial_rolling_work_log_text,
         )
+        from app.haier_crm.live_log import LiveLogEvent
         from .conftest import make_test_jwt
 
+        # 1. 严格断言所有预设阶段话术模板与假心跳函数均已彻底物理删除
+        assert not hasattr(feishu_haier_mod, "_HEARTBEAT_STAGE_TEMPLATES")
+        assert not hasattr(feishu_haier_mod, "ROLLING_LOG_HEARTBEAT_INTERVAL_SECONDS")
+        assert not hasattr(HaierRollingWorkLog, "record_heartbeat")
+        assert ROLLING_LOG_MAX_VISIBLE_LINES == 12
+        assert ROLLING_LOG_STREAMING_VISIBLE_LINES == 5
+
+        forbidden_canned_phrases = (
+            "📖 正在读取商机研判技能规范",
+            "🧠 正在深度交叉核验",
+            "🧠 正在深度解析商机诉求",
+            "📝 正在汇总多维事实依据",
+        )
+
         init_md = build_initial_rolling_work_log_text()
-        assert "战略商机智能研判进行中 · 实时工作日志" in init_md
-        assert "`[00:00]`" in init_md
+        assert "🖥️ **Agent 实时运行日志**" in init_md
+        assert "```text\n" in init_md and init_md.endswith("\n```")
+        assert re.search(r"\[\d{2}:\d{2}:\d{2}\] \[agent\]", init_md) is not None
+        for canned in forbidden_canned_phrases:
+            assert canned not in init_md
 
-        synthetic_ai_key = f"sk-rolling-secret-{uuid.uuid4().hex}"
+        synthetic_ai_key = f"sk-live-terminal-{uuid.uuid4().hex}"
         monkeypatch.setenv("AI_API_KEY", synthetic_ai_key)
-        accidental_jwt = make_test_jwt(sub="H_LOG_REDACT_01")
+        accidental_jwt = make_test_jwt(sub="H_TERM_REDACT_01")
 
-        work_log = HaierRollingWorkLog(started_at=100.0, max_visible_lines=4, streaming_visible_lines=2)
+        work_log = HaierRollingWorkLog(started_at=100.0)
 
-        # 1. 流式分片：先收到空参数 tool_call，随后收到完整参数 -> 原地升级补全参数且步数不重复累加
-        assert work_log.record_tool_call("tc_crm_1", "opportunity_mcp_query", {}, now=101.0) is True
-        assert work_log.step_count == 1
+        # 2. 注入进程内 ThreadExecutionLogBus 真实子步骤事件 + SSE 工具调用帧，校验幂等融合、代码围栏转义与敏感凭证脱敏
+        work_log.ingest_live_log_event(
+            LiveLogEvent(
+                timestamp="[21:15:01]",
+                tag="llm",
+                message="请求模型 DeepSeek-V4-Flash (消息=3条, 可用工具=8个)",
+                formatted="[21:15:01] [llm] 请求模型 DeepSeek-V4-Flash (消息=3条, 可用工具=8个)",
+                seq=1,
+                thread_id="df_t1",
+            )
+        )
+        work_log.ingest_live_log_event(
+            LiveLogEvent(
+                timestamp="[21:15:02]",
+                tag="tool",
+                message=f'调用 opportunity_mcp_query({{"opportunity_id":"SJ2026098812","hdr":"Bearer {accidental_jwt}"}})',
+                formatted="",
+                seq=2,
+                thread_id="df_t1",
+            )
+        )
+        # 同一工具调用的 SSE 帧随后到达时必须自动幂等去重（不重复刷两行相同 [tool] 调用）
         assert work_log.record_tool_call(
-            "tc_crm_1",
+            "tc_crm_01",
             "opportunity_mcp_query",
-            {"opportunity_id": "SJ2026098812", "debug_auth": f"Bearer {accidental_jwt}"},
-            now=101.4,
-        ) is True
-        assert work_log.step_count == 1
-        # 相同完整参数重复到达应幂等忽略
-        assert work_log.record_tool_call(
-            "tc_crm_1",
-            "opportunity_mcp_query",
-            {"opportunity_id": "SJ2026098812", "debug_auth": f"Bearer {accidental_jwt}"},
-            now=101.8,
+            {"opportunity_id": "SJ2026098812"},
         ) is False
 
-        assert work_log.record_tool_result(
-            "tc_crm_1",
-            "opportunity_mcp_query",
-            json.dumps({"records": [{"商机ID": "SJ2026098812"}], "leak": synthetic_ai_key}, ensure_ascii=False),
-            now=103.0,
-        ) is True
-        # 相同 tool_call_id 完成事件重复到达应幂等忽略
-        assert work_log.record_tool_result("tc_crm_1", "opportunity_mcp_query", "{}", now=103.2) is False
-
-        # 2. 继续追加多步国内检索与网页读取，触发 > max_visible_lines 自动滚动折叠
-        work_log.record_tool_call("tc_s1", "web_search", {"query": f"山东重工 招标 {accidental_jwt}"}, now=104.0)
-        work_log.record_tool_result(
-            "tc_s1",
-            "web_search",
-            json.dumps(
-                {
-                    "total_results": 2,
-                    "results": [
-                        {"url": "http://www.ccgp.gov.cn/a.htm", "source_name": "中国政府采购网"},
-                        {"url": "http://www.cninfo.com.cn/b.htm", "source_name": "巨潮资讯网"},
-                    ],
-                },
-                ensure_ascii=False,
-            ),
-            now=106.0,
+        work_log.ingest_live_log_event(
+            LiveLogEvent(
+                timestamp="[21:15:03]",
+                tag="mcp",
+                message="响应 query_opportunity_details -> 状态=ok 字节=1842B 记录=2条 (168ms)",
+                formatted="",
+                seq=3,
+                thread_id="df_t1",
+            )
         )
-        work_log.record_tool_call("tc_f1", "web_fetch", {"url": "http://www.ccgp.gov.cn/a.htm"}, now=107.0)
-        work_log.record_tool_result("tc_f1", "web_fetch", "【国内公开网页正文提取】采购预算 2850 万元", now=109.0)
+        # SSE 工具返回帧携带反引号 ``` 与敏感密钥：必须转义反引号防止截断代码块，并全量抹除密钥
+        assert work_log.record_tool_result(
+            "tc_crm_01",
+            "opportunity_mcp_query",
+            f'{{"records":2,"snippet":"```injected```","secret":"{synthetic_ai_key}"}}',
+        ) is True
 
-        pure_tool_md = work_log.render_card_markdown("", now=110.0)
-        assert "已执行 3 步" in pure_tool_md
-        assert "前序" in pure_tool_md and "滚动折叠" in pure_tool_md
-        assert "中国政府采购网" in pure_tool_md
-        assert "www.ccgp.gov.cn" in pure_tool_md
-        assert accidental_jwt not in pure_tool_md
-        assert synthetic_ai_key not in pure_tool_md
+        # 继续压入超过 12 条真实检索与抓取技术日志，验证 12 行终端滚动窗口
+        for i in range(12):
+            work_log.ingest_live_log_event(
+                LiveLogEvent(
+                    timestamp=f"[21:15:{10 + i:02d}]",
+                    tag="cn_search" if i % 2 == 0 else "cn_fetch",
+                    message=(
+                        f"请求 360搜索 GET https://www.so.com/s?q=step{i} -> HTTP 200 原始命中={i + 3}条 ({95 + i}ms)"
+                        if i % 2 == 0
+                        else f"GET http://www.ccgp.gov.cn/p{i}.htm -> HTTP 200 编码=GB18030 原始=16384B 提取正文=2048字符 ({120 + i}ms)"
+                    ),
+                    formatted="",
+                    seq=10 + i,
+                    thread_id="df_t1",
+                )
+            )
 
-        # 3. 慢推理心跳刷新
-        assert work_log.record_heartbeat(now=116.0) is True
-        hb_md = work_log.render_card_markdown("", now=116.0)
-        assert "⏱️ 已耗时 16s" in hb_md
+        tool_phase_md = work_log.render_card_markdown("", now=115.0)
+        assert tool_phase_md.startswith("🖥️ **Agent 实时运行日志**（已输出 ")
+        assert tool_phase_md.count("```") == 2, f"终端日志代码块围栏必须严格成对闭合: {tool_phase_md}"
+        code_body = tool_phase_md.split("```text\n", 1)[1].rsplit("\n```", 1)[0]
+        visible_lines = code_body.splitlines()
+        assert len(visible_lines) == 12, f"工具执行期应滚动展示最新 12 条真实日志，实际 {len(visible_lines)} 条"
+        assert "HTTP 200" in code_body and "GB18030" in code_body and "ms)" in code_body
+        assert accidental_jwt not in tool_phase_md
+        assert synthetic_ai_key not in tool_phase_md
+        for canned in forbidden_canned_phrases:
+            assert canned not in tool_phase_md
 
-        # 4. 正文开始流式生成：顶部收缩为最新紧凑工作日志 + 分隔线 + 流式正文光标
-        streaming_md = work_log.render_card_markdown("### 1. 战略客户基本面画像\n山东重工集团核心业务稳健", now=118.0)
-        assert "⚡ **实时工作日志**（已完成 3 步 · 耗时 18s）" in streaming_md
-        assert "\n\n---\n\n### 1. 战略客户基本面画像" in streaming_md
-        assert streaming_md.endswith("▉")
-        assert accidental_jwt not in streaming_md
-        assert synthetic_ai_key not in streaming_md
+        # 3. 模型正文流式输出期：顶部收缩为最新 5 条真实日志 ```text 块 + 分隔线 + 流式正文 ▉
+        stream_phase_md = work_log.render_card_markdown("### 1. 战略客户基本面画像\n山东重工集团核心业务稳健", now=118.4)
+        assert "🖥️ **Agent 实时运行日志**（已输出 " in stream_phase_md
+        stream_code_body = stream_phase_md.split("```text\n", 1)[1].split("\n```\n\n---\n\n", 1)[0]
+        assert len(stream_code_body.splitlines()) == 5
+        assert stream_phase_md.endswith("▉")
+        assert accidental_jwt not in stream_phase_md
+        assert synthetic_ai_key not in stream_phase_md
 
-        # 5. 终版单行核验轨迹摘要
-        summary = work_log.build_final_summary(now=120.0)
+        # 4. 终版真实日志条数与总耗时统计
+        summary = work_log.build_final_summary(now=120.2)
         assert summary is not None
-        assert summary["steps"] == 3
-        assert "共执行 3 步内部 CRM 台账与国内公开情报核验" in summary["summary_line"]
+        assert summary["log_count"] >= 15
+        assert "运行统计：共输出" in summary["summary_line"]
+        assert "条真实执行日志" in summary["summary_line"]
 
     @pytest.mark.asyncio
-    async def test_end_to_end_feishu_channel_and_manager_streaming_rolling_work_log_to_final_polished_report(
+    async def test_real_substep_live_log_emissions_from_mcp_cn_search_cn_fetch_and_compliance_middleware(
+        self,
+        mock_haier_mcp_server,
+    ):
+        """实测验证 mcp_bridge、cn_web_tools 与 compliance_middleware 在运行期发射包含 HTTP 状态码、编码、字节数与毫秒耗时的真实日志。"""
+        from dataclasses import dataclass, replace
+        from types import SimpleNamespace
+
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+        from app.haier_crm import (
+            HaierComplianceMiddleware,
+            bind_feishu_open_id,
+            bind_haier_thread_id,
+            call_haier_crm_mcp,
+            get_live_log_bus,
+            get_token_vault,
+        )
+        from app.haier_crm.cn_web_tools import (
+            fetch_cn_webpage,
+            search_cn_web,
+            set_cn_search_provider_override,
+        )
+        from .conftest import make_test_jwt
+
+        @dataclass
+        class _FakeModelRequest:
+            messages: list[Any]
+            system_message: Any
+            tools: list[Any]
+            model: Any
+            runtime: Any
+
+            def override(self, **kwargs: Any) -> "_FakeModelRequest":
+                return replace(self, **kwargs)
+
+        user_jwt = make_test_jwt(sub="H_LIVE_EMITTER_01")
+        get_token_vault().put("ou_emitter_user", user_jwt)
+        mock_haier_mcp_server.register_user_token("ou_emitter_user", user_jwt)
+
+        bus = get_live_log_bus()
+        tid = "df_live_emitter_thread_01"
+        queue = bus.subscribe(tid)
+
+        try:
+            with bind_haier_thread_id(tid), bind_feishu_open_id("ou_emitter_user"):
+                # 1. 真实 Streamable-HTTP MCP 调用 -> 触发 [mcp] 握手、工具发现、远端调用与字节/记录数耗时日志
+                mcp_res = await call_haier_crm_mcp(
+                    opportunity_id="SJ2026098812",
+                    mcp_url=mock_haier_mcp_server.url,
+                )
+                assert "SJ2026098812" in mcp_res
+
+                # 2. 真实境内搜索过滤 -> 触发 [cn_search] 原始命中数、HTTP 200、保留境内与拦截海外统计日志
+                set_cn_search_provider_override(
+                    lambda q, cap: [
+                        {
+                            "title": "山东重工智慧园区项目公开招标公告",
+                            "url": "http://www.ccgp.gov.cn/cggg/20261214.htm",
+                            "content": "官方公开招标公告",
+                            "engine": "必应中国",
+                        },
+                        {
+                            "title": "Overseas Blocked Result",
+                            "url": "https://en.wikipedia.org/wiki/Leak",
+                            "content": "Blocked overseas",
+                            "engine": "测试源",
+                        },
+                    ]
+                )
+                try:
+                    search_out = search_cn_web("山东重工 招标")
+                    assert search_out["total_results"] == 1
+                finally:
+                    set_cn_search_provider_override(None)
+
+                # 3. 真实网页抓取 -> 触发 [cn_fetch] URL、HTTP 200、GB18030 编码、原始字节数、提取字符数与 ms 耗时日志
+                gbk_page = (
+                    '<html><head><meta charset="gb2312"><title>中国政府采购网-公开招标</title></head>'
+                    "<body><main><p>采购项目：智慧楼宇集采，预算 1980 万元。</p></main></body></html>"
+                ).encode("gb18030")
+                fetch_out = fetch_cn_webpage(
+                    "http://www.ccgp.gov.cn/cggg/20261214.htm",
+                    resolver=lambda host: [ipaddress.ip_address("111.206.100.10")],
+                    transport=httpx.MockTransport(
+                        lambda req: httpx.Response(200, headers={"Content-Type": "text/html"}, content=gbk_page)
+                    ),
+                )
+                assert "智慧楼宇集采" in fetch_out
+
+            # 4. HaierComplianceMiddleware 模型与工具包装 -> 通过 runtime.config 绑定 thread_id 并触发 [llm] 与 [tool] 真实耗时日志
+            mw = HaierComplianceMiddleware()
+            fake_runtime = SimpleNamespace(config={"configurable": {"thread_id": tid}}, context={"thread_id": tid})
+            fake_model_req = _FakeModelRequest(
+                messages=[HumanMessage(content="分析商机 SJ2026098812")],
+                system_message=None,
+                tools=[SimpleNamespace(name="opportunity_mcp_query"), SimpleNamespace(name="web_search")],
+                model=SimpleNamespace(model_name="DeepSeek-V4-Flash"),
+                runtime=fake_runtime,
+            )
+
+            async def _fake_model_handler(req):
+                return AIMessage(
+                    content="",
+                    tool_calls=[{"id": "tc_1", "name": "web_search", "args": {"query": "山东重工 招标"}, "type": "tool_call"}],
+                )
+
+            await mw.awrap_model_call(fake_model_req, _fake_model_handler)
+
+            fake_tool_req = SimpleNamespace(
+                tool_call={"id": "tc_1", "name": "web_search", "args": {"query": "山东重工 招标"}},
+                runtime=fake_runtime,
+            )
+
+            async def _fake_tool_handler(req):
+                return ToolMessage(content='{"total_results":3,"region":"CN-Mainland"}', tool_call_id="tc_1", name="web_search")
+
+            await mw.awrap_tool_call(fake_tool_req, _fake_tool_handler)
+
+            emitted: list[Any] = []
+            while not queue.empty():
+                emitted.append(queue.get_nowait())
+        finally:
+            bus.unsubscribe(tid, queue)
+
+        tags = [e.tag for e in emitted]
+        joined_logs = "\n".join(e.formatted for e in emitted)
+
+        assert "mcp" in tags, f"缺少真实 [mcp] 日志: {joined_logs}"
+        assert "cn_search" in tags, f"缺少真实 [cn_search] 日志: {joined_logs}"
+        assert "cn_fetch" in tags, f"缺少真实 [cn_fetch] 日志: {joined_logs}"
+        assert "llm" in tags, f"缺少真实 [llm] 日志: {joined_logs}"
+        assert "tool" in tags, f"缺少真实 [tool] 日志: {joined_logs}"
+
+        assert "initialize + tools/list" in joined_logs
+        assert "query_opportunity" in joined_logs
+        assert "保留境内=1条 拦截海外=1条" in joined_logs
+        assert "HTTP 200" in joined_logs
+        assert "GB18030" in joined_logs
+        assert "DeepSeek-V4-Flash" in joined_logs
+        assert "ms)" in joined_logs
+        assert user_jwt not in joined_logs
+
+    @pytest.mark.asyncio
+    async def test_true_mid_tool_live_streaming_and_concurrent_thread_isolation_to_feishu_cards(
         self,
         tmp_path,
         monkeypatch,
     ):
-        """端到端验证 FeishuChannel + ChannelManager._handle_streaming_chat 从 [00:00] 首卡、多步工具滚动 PATCH、心跳、正文流式过渡到纯净四模块终版卡片。"""
+        """端到端证明：工具尚未返回前发射的多条子步骤日志可实时流式 PATCH 到飞书卡片，且并发双会话按 thread_id 严格隔离零串台。"""
         import asyncio
+        from concurrent.futures import ThreadPoolExecutor
+        import contextvars
         from types import SimpleNamespace
 
         import app.channels.feishu_haier as feishu_haier_mod
         import app.channels.manager as manager_mod
         from app.channels.manager import ChannelManager
-        from app.haier_crm import get_token_vault
+        from app.haier_crm import bind_haier_thread_id, get_live_log_bus, get_token_vault
         from .conftest import create_feishu_harness, make_feishu_message_event, make_test_jwt
 
-        # 缩短单测节流与心跳窗口，完整覆盖真实异步计时协程且不拖慢测试套件
         monkeypatch.setattr(feishu_haier_mod, "ROLLING_LOG_PATCH_MIN_INTERVAL_SECONDS", 0.02)
-        monkeypatch.setattr(feishu_haier_mod, "ROLLING_LOG_HEARTBEAT_INTERVAL_SECONDS", 0.07)
         monkeypatch.setattr(manager_mod, "STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.02)
 
-        user_jwt = make_test_jwt(sub="H_ROLLING_E2E")
-        leaked_arg_jwt = make_test_jwt(sub="H_ACCIDENTAL_TOOL_ARG")
-        get_token_vault().put("ou_rolling_am", user_jwt)
+        user_jwt = make_test_jwt(sub="H_CONCURRENT_STREAM")
+        leaked_substep_jwt = make_test_jwt(sub="H_MID_TOOL_SECRET")
+        get_token_vault().put("ou_stream_am", user_jwt)
 
-        final_report_md = (
-            "### 1. 战略客户基本面画像\n山东重工集团经营稳健，装备制造数字化预算充足。\n\n"
-            "> **口径说明：** 以上商机台账均来自政企CRM-MCP（数据快照 2026-12-14）。\n\n"
-            "### 2. 海尔联动分析\n卡奥斯与智慧楼宇具备联合切入优势。\n\n"
-            "> **口径说明：** 外部招标信息来自中国政府采购网（可信度：高）。\n\n"
-            "### 3. 综合风险评估\n当前未见项目停滞信号。\n\n"
-            "> **口径说明：** 风险核验来自巨潮资讯网公开披露（可信度：高）。\n\n"
+        alpha_report = (
+            "### 1. 战略客户基本面画像\n山东重工集团经营稳健。\n\n"
+            "> **口径说明：** 来自政企CRM-MCP（数据快照 2026-12-14）。\n\n"
             "### 4. 综合定级与决策建议\n商机定级：战略深耕。\n\n"
-            "> **口径说明：** 综合政企CRM-MCP与国内公开权威渠道交叉研判。"
+            "> **口径说明：** 综合政企CRM-MCP与中国政府采购网公开信息。"
+        )
+        beta_report = (
+            "### 1. 战略客户基本面画像\n浪潮集团算力基础设施需求旺盛。\n\n"
+            "> **口径说明：** 来自政企CRM-MCP（数据快照 2026-12-14）。"
         )
 
-        class _FakeRunsClient:
-            async def stream(self, thread_id: str, assistant_id: str, **kwargs: Any):
-                # 步骤 1：读取五维检索参考词库
-                yield SimpleNamespace(
-                    event="messages-tuple",
-                    data=(
-                        {
-                            "type": "ai",
-                            "id": "ai_step_1",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": "call_skill_ref",
-                                    "name": "read_file",
-                                    "args": {"path": "/mnt/skills/public/strategic-opportunity-analysis/references/search-keywords.md"},
-                                }
-                            ],
-                        },
-                        {},
-                    ),
-                )
-                await asyncio.sleep(0.03)
-                yield SimpleNamespace(
-                    event="messages-tuple",
-                    data=(
-                        {
-                            "type": "tool",
-                            "id": "tool_msg_1",
-                            "tool_call_id": "call_skill_ref",
-                            "name": "read_file",
-                            "content": "# 五维外部公开情报检索词库...",
-                        },
-                        {},
-                    ),
-                )
-                await asyncio.sleep(0.03)
-
-                # 步骤 2：调用海尔政企 CRM-MCP（故意夹带敏感 Bearer 字符串校验工作日志强制脱敏）
-                yield SimpleNamespace(
-                    event="messages-tuple",
-                    data=(
-                        {
-                            "type": "ai",
-                            "id": "ai_step_2",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": "call_crm_opp",
-                                    "name": "opportunity_mcp_query",
-                                    "args": {"opportunity_id": "SJ2026098812", "raw_hdr": f"Bearer {leaked_arg_jwt}"},
-                                }
-                            ],
-                        },
-                        {},
-                    ),
-                )
-                await asyncio.sleep(0.03)
-                yield SimpleNamespace(
-                    event="messages-tuple",
-                    data=(
-                        {
-                            "type": "tool",
-                            "id": "tool_msg_2",
-                            "tool_call_id": "call_crm_opp",
-                            "name": "opportunity_mcp_query",
-                            "content": json.dumps({"records": [{"商机ID": "SJ2026098812"}, {"商机ID": "SJ2025041109"}]}, ensure_ascii=False),
-                        },
-                        {},
-                    ),
-                )
-                await asyncio.sleep(0.03)
-
-                # 步骤 3：检索中国大陆公开情报
-                yield SimpleNamespace(
-                    event="messages-tuple",
-                    data=(
-                        {
-                            "type": "ai",
-                            "id": "ai_step_3",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": "call_cn_search",
-                                    "name": "web_search",
-                                    "args": {"query": "山东重工 智慧园区 招标公告"},
-                                }
-                            ],
-                        },
-                        {},
-                    ),
-                )
-                await asyncio.sleep(0.03)
-                yield SimpleNamespace(
-                    event="messages-tuple",
-                    data=(
-                        {
-                            "type": "tool",
-                            "id": "tool_msg_3",
-                            "tool_call_id": "call_cn_search",
-                            "name": "web_search",
-                            "content": json.dumps(
-                                {
-                                    "region": "CN-Mainland",
-                                    "total_results": 2,
-                                    "results": [
-                                        {"url": "http://www.ccgp.gov.cn/notice/1.htm", "source_name": "中国政府采购网"},
-                                        {"url": "https://www.cninfo.com.cn/disc/2.htm", "source_name": "巨潮资讯网"},
-                                    ],
-                                },
-                                ensure_ascii=False,
-                            ),
-                        },
-                        {},
-                    ),
-                )
-                await asyncio.sleep(0.03)
-
-                # 步骤 4：读取国内权威网站正文 + 触发一次慢思考心跳
-                yield SimpleNamespace(
-                    event="messages-tuple",
-                    data=(
-                        {
-                            "type": "ai",
-                            "id": "ai_step_4",
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "id": "call_cn_fetch",
-                                    "name": "web_fetch",
-                                    "args": {"url": "http://www.ccgp.gov.cn/notice/1.htm"},
-                                }
-                            ],
-                        },
-                        {},
-                    ),
-                )
-                await asyncio.sleep(0.03)
-                yield SimpleNamespace(
-                    event="messages-tuple",
-                    data=(
-                        {
-                            "type": "tool",
-                            "id": "tool_msg_4",
-                            "tool_call_id": "call_cn_fetch",
-                            "name": "web_fetch",
-                            "content": "【国内公开网页正文提取 | 来源渠道：中国政府采购网 | 可信度参考：高】",
-                        },
-                        {},
-                    ),
-                )
-                # 暂停超过心跳阈值（0.07s），让后台 _rolling_log_ticker 推送一次心跳刷新
-                await asyncio.sleep(0.16)
-
-                # 步骤 5：流式输出最终四模块报告正文片段
-                half = len(final_report_md) // 2
-                yield SimpleNamespace(
-                    event="messages-tuple",
-                    data=({"type": "AIMessageChunk", "id": "ai_final_ans", "content": final_report_md[:half]}, {}),
-                )
-                await asyncio.sleep(0.03)
-                yield SimpleNamespace(
-                    event="messages-tuple",
-                    data=({"type": "AIMessageChunk", "id": "ai_final_ans", "content": final_report_md[half:]}, {}),
-                )
-                yield SimpleNamespace(
-                    event="values",
-                    data={
-                        "messages": [
-                            {"type": "human", "id": "om_roll_q1", "content": "分析商机 SJ2026098812"},
-                            {"type": "ai", "id": "ai_final_ans", "content": final_report_md},
-                        ]
-                    },
-                )
-
-        fake_langgraph_client = SimpleNamespace(runs=_FakeRunsClient())
+        mid_tool_patches_observed_before_tool_return = 0
 
         async with create_feishu_harness(tmp_path, monkeypatch, bot_open_id="ou_haier_bot") as harness:
+            # 同一群内两个独立话题并发提问：Alpha（山东重工）与 Beta（浪潮集团）
             await harness.deliver_message(
                 make_feishu_message_event(
-                    chat_id="oc_group_rolling",
-                    msg_id="om_roll_q1",
-                    sender_open_id="ou_rolling_am",
+                    chat_id="oc_group_live_bus",
+                    msg_id="om_topic_alpha",
+                    sender_open_id="ou_stream_am",
                     chat_type="group",
-                    content={"text": "@_user_1 分析商机 SJ2026098812"},
+                    content={"text": "@_user_1 分析山东重工商机 SJ2026098812"},
+                    mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
+                )
+            )
+            await harness.deliver_message(
+                make_feishu_message_event(
+                    chat_id="oc_group_live_bus",
+                    msg_id="om_topic_beta",
+                    sender_open_id="ou_stream_am",
+                    chat_type="group",
+                    content={"text": "@_user_1 分析浪潮集团商机 SJ2026077777"},
                     mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
                 )
             )
             inbounds = harness.drain_inbound_messages()
-            assert len(inbounds) == 1
-            inbound_msg = inbounds[0]
-            assert inbound_msg.metadata.get("haier_rolling_work_log") is True
+            assert len(inbounds) == 2
+            msg_alpha, msg_beta = inbounds[0], inbounds[1]
 
-            # 1. 首张占位回复卡片即为结构化 [00:00] 实时工作日志卡片
-            assert len(harness.client.replied_messages) == 1
-            initial_reply_raw = harness.client.replied_messages[0]["content_raw"]
-            assert "战略商机智能研判进行中 · 实时工作日志" in initial_reply_raw
-            assert "[00:00]" in initial_reply_raw
+            # 记录两张独立初始进度卡片的 message_id
+            assert len(harness.client.replied_messages) == 2
+            alpha_card_id = next(
+                r["message_id"] for r in harness.client.replied_messages if r["target_message_id"] == "om_topic_alpha"
+            )
+            beta_card_id = next(
+                r["message_id"] for r in harness.client.replied_messages if r["target_message_id"] == "om_topic_beta"
+            )
 
-            # 2. 通过真实 ChannelManager._handle_streaming_chat 驱动整条流式工作日志 -> 飞书卡片 PATCH 链路
+            class _ConcurrentLiveRunsClient:
+                async def stream(self, thread_id: str, assistant_id: str, **kwargs: Any):
+                    nonlocal mid_tool_patches_observed_before_tool_return
+                    bus = get_live_log_bus()
+
+                    if thread_id == "df_thread_alpha":
+                        # 仅先发出一个工具启动帧，随后在工具尚未返回 ToolMessage 期间连续发射真实子步骤日志（含跨线程 Worker 发射）
+                        yield SimpleNamespace(
+                            event="messages-tuple",
+                            data=(
+                                {
+                                    "type": "ai",
+                                    "id": "ai_alpha_1",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_alpha_search",
+                                            "name": "web_search",
+                                            "args": {"query": "山东重工 招标公告"},
+                                        }
+                                    ],
+                                },
+                                {},
+                            ),
+                        )
+                        with bind_haier_thread_id("df_thread_alpha"):
+                            bus.emit(
+                                "mcp",
+                                f"连接 POST https://pregecrm.haier.net/crm-mcp-server/mcp auth=Bearer {leaked_substep_jwt}",
+                            )
+                            await asyncio.sleep(0.04)
+                            ctx = contextvars.copy_context()
+                            with ThreadPoolExecutor(max_workers=1) as pool:
+                                pool.submit(
+                                    ctx.run,
+                                    bus.emit,
+                                    "cn_search",
+                                    "请求 360搜索 GET https://www.so.com/s?q=山东重工 -> HTTP 200 原始命中=8条 (142ms)",
+                                ).result()
+                            await asyncio.sleep(0.04)
+                            bus.emit(
+                                "cn_fetch",
+                                "GET http://www.ccgp.gov.cn/sdzg.htm -> HTTP 200 编码=GB18030 原始=24576B 提取正文=3120字符 (186ms)",
+                            )
+                            await asyncio.sleep(0.06)
+
+                        # 关键检查点：此时工具尚未返回 ToolMessage，也尚未输出任何正文，飞书 Alpha 卡片必须已收到实时子步骤 PATCH！
+                        await harness.drain()
+                        alpha_mid_patches = [
+                            p for p in harness.client.patched_messages if p["target_message_id"] == alpha_card_id
+                        ]
+                        mid_tool_patches_observed_before_tool_return = len(alpha_mid_patches)
+
+                        yield SimpleNamespace(
+                            event="messages-tuple",
+                            data=(
+                                {
+                                    "type": "tool",
+                                    "id": "tm_alpha_1",
+                                    "tool_call_id": "call_alpha_search",
+                                    "name": "web_search",
+                                    "content": '{"region":"CN-Mainland","total_results":2}',
+                                },
+                                {},
+                            ),
+                        )
+                        await asyncio.sleep(0.03)
+                        yield SimpleNamespace(
+                            event="messages-tuple",
+                            data=({"type": "AIMessageChunk", "id": "ai_alpha_final", "content": alpha_report[:40]}, {}),
+                        )
+                        await asyncio.sleep(0.03)
+                        yield SimpleNamespace(
+                            event="messages-tuple",
+                            data=({"type": "AIMessageChunk", "id": "ai_alpha_final", "content": alpha_report[40:]}, {}),
+                        )
+                        yield SimpleNamespace(
+                            event="values",
+                            data={
+                                "messages": [
+                                    {"type": "human", "id": "om_topic_alpha", "content": msg_alpha.text},
+                                    {"type": "ai", "id": "ai_alpha_final", "content": alpha_report},
+                                ]
+                            },
+                        )
+                    else:
+                        # Beta 会话同时并发发射属于浪潮集团的子步骤日志
+                        with bind_haier_thread_id("df_thread_beta"):
+                            bus.emit(
+                                "cn_search",
+                                "请求 必应中国 GET https://cn.bing.com/search?q=浪潮集团算力招标 -> HTTP 200 原始命中=6条 (118ms)",
+                            )
+                            await asyncio.sleep(0.05)
+                        yield SimpleNamespace(
+                            event="messages-tuple",
+                            data=({"type": "AIMessageChunk", "id": "ai_beta_final", "content": beta_report}, {}),
+                        )
+                        yield SimpleNamespace(
+                            event="values",
+                            data={
+                                "messages": [
+                                    {"type": "human", "id": "om_topic_beta", "content": msg_beta.text},
+                                    {"type": "ai", "id": "ai_beta_final", "content": beta_report},
+                                ]
+                            },
+                        )
+
             manager = ChannelManager(bus=harness.bus, store=harness.store)
-            await manager._handle_streaming_chat(
-                client=fake_langgraph_client,
-                msg=inbound_msg,
-                thread_id="df_thread_rolling_01",
-                assistant_id="lead_agent",
-                run_config={"configurable": {"thread_id": "df_thread_rolling_01"}},
-                run_context={"thread_id": "df_thread_rolling_01"},
-                human_message={"role": "user", "content": inbound_msg.text, "id": "om_roll_q1"},
+            fake_client = SimpleNamespace(runs=_ConcurrentLiveRunsClient())
+
+            await asyncio.gather(
+                manager._handle_streaming_chat(
+                    client=fake_client,
+                    msg=msg_alpha,
+                    thread_id="df_thread_alpha",
+                    assistant_id="lead_agent",
+                    run_config={"configurable": {"thread_id": "df_thread_alpha"}},
+                    run_context={"thread_id": "df_thread_alpha"},
+                    human_message={"role": "user", "content": msg_alpha.text, "id": "om_topic_alpha"},
+                ),
+                manager._handle_streaming_chat(
+                    client=fake_client,
+                    msg=msg_beta,
+                    thread_id="df_thread_beta",
+                    assistant_id="lead_agent",
+                    run_config={"configurable": {"thread_id": "df_thread_beta"}},
+                    run_context={"thread_id": "df_thread_beta"},
+                    human_message={"role": "user", "content": msg_beta.text, "id": "om_topic_beta"},
+                ),
             )
             await harness.drain()
 
-            patches = harness.client.patched_messages
-            assert len(patches) >= 4, f"应当产生多帧渐进式飞书卡片 PATCH 更新，实际仅 {len(patches)} 帧"
+            # 1. 证明工具尚未返回前，子步骤真实日志已经实时 PATCH 到飞书卡片
+            assert mid_tool_patches_observed_before_tool_return >= 2, (
+                f"工具执行期（返回前）应已向飞书推送至少 2 次子步骤真实日志 PATCH，实际 {mid_tool_patches_observed_before_tool_return} 次"
+            )
 
-            intermediate_patches_raw = "\n".join(p["content_raw"] for p in patches[:-1])
-            final_patch_raw = patches[-1]["content_raw"]
-            all_wire_raw = initial_reply_raw + "\n" + "\n".join(p["content_raw"] for p in patches)
+            alpha_patches = [p["content_raw"] for p in harness.client.patched_messages if p["target_message_id"] == alpha_card_id]
+            beta_patches = [p["content_raw"] for p in harness.client.patched_messages if p["target_message_id"] == beta_card_id]
+            assert len(alpha_patches) >= 3
+            assert len(beta_patches) >= 2
 
-            # 3. 校验中间 PATCH 帧涵盖五维词库读取、海尔 CRM-MCP 拉取、国内公开情报检索、国内网站正文读取、心跳与流式过渡
-            assert "五维外部公开情报检索词库" in intermediate_patches_raw
-            assert "海尔政企 CRM-MCP 拉取内部商机台账" in intermediate_patches_raw
-            assert "SJ2026098812" in intermediate_patches_raw
-            assert "命中 2 条记录" in intermediate_patches_raw
-            assert "正在检索国内大陆公开情报" in intermediate_patches_raw
-            assert "山东重工 智慧园区 招标公告" in intermediate_patches_raw
-            assert "中国政府采购网" in intermediate_patches_raw
-            assert "正在读取国内权威网站正文（www.ccgp.gov.cn）" in intermediate_patches_raw
-            assert "⏱️ 已耗时" in intermediate_patches_raw
-            assert "⚡ **实时工作日志**（已完成 4 步" in intermediate_patches_raw
+            alpha_mid_md = "\n".join(json.loads(raw)["elements"][0]["content"] for raw in alpha_patches[:-1])
+            beta_mid_md = "\n".join(json.loads(raw)["elements"][0]["content"] for raw in beta_patches[:-1])
+            all_wire_raw = "\n".join(alpha_patches + beta_patches)
 
-            # 4. 校验全程零敏感凭证泄露
-            assert leaked_arg_jwt not in all_wire_raw
+            # 2. 校验 Alpha 中间帧为 ```text 终端代码块且包含真实 [mcp]/[cn_search]/[cn_fetch]/[tool] 参数、状态码与耗时
+            assert "```text" in alpha_mid_md
+            assert "[mcp]" in alpha_mid_md
+            assert "[cn_search] 请求 360搜索 GET" in alpha_mid_md
+            assert "HTTP 200 原始命中=8条 (142ms)" in alpha_mid_md
+            assert "[cn_fetch] GET http://www.ccgp.gov.cn/sdzg.htm -> HTTP 200 编码=GB18030" in alpha_mid_md
+            assert '[tool] 调用 web_search({"query":"山东重工 招标公告"})' in alpha_mid_md
+
+            # 3. 严格校验双并发会话按 thread_id 100% 隔离，绝不串台
+            assert "浪潮集团" not in "\n".join(alpha_patches)
+            assert "山东重工" not in "\n".join(beta_patches)
+            assert "必应中国" in beta_mid_md and "浪潮集团算力招标" in beta_mid_md
+
+            # 4. 校验全程零敏感凭证泄露，且终版卡片干净定格并清理完所有队列订阅
+            assert leaked_substep_jwt not in all_wire_raw
             assert user_jwt not in all_wire_raw
+            assert "运行统计：共输出" in alpha_patches[-1]
+            assert "### 1. 战略客户基本面画像" in alpha_patches[-1]
+            assert "▉" not in alpha_patches[-1]
+            assert get_live_log_bus().subscriber_count() == 0
 
-            # 5. 校验最终 PATCH 帧（is_final=True）切换为干净的领导层四模块报告卡片 + 口径说明 + 单行核验摘要 + 认证/注销按钮
-            assert "海尔政企战略商机智能研判报告" in final_patch_raw
-            assert "### 1. 战略客户基本面画像" in final_patch_raw
-            assert "### 4. 综合定级与决策建议" in final_patch_raw
-            assert "口径说明：" in final_patch_raw
-            assert "本次研判共执行 4 步内部 CRM 台账与国内公开情报核验" in final_patch_raw
-            assert "open_haier_auth" in final_patch_raw
-            assert "logout_haier_token" in final_patch_raw
-            assert "▉" not in final_patch_raw
 

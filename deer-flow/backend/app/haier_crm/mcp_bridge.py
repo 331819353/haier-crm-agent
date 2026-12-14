@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from collections.abc import Callable, Generator, Mapping
 from datetime import datetime, timezone
 from typing import Any
@@ -32,6 +33,12 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, Field
 
+from app.haier_crm.live_log import (
+    emit_live_log,
+    format_compact_tool_args,
+    resolve_active_haier_thread_id,
+    sanitize_live_log_message,
+)
 from app.haier_crm.provider import get_token_provider
 from app.haier_crm.secret import SecretToken, redact_sensitive_text
 from app.haier_crm.vault import get_token_vault, resolve_active_feishu_open_id
@@ -385,6 +392,53 @@ def _format_mcp_call_result(call_result: Any, *, tool_name: str) -> str:
     )
 
 
+def _count_mcp_result_records(parts: list[str], call_result: Any) -> int:
+    """从 MCP ``CallToolResult`` 结构化载荷或 JSON/文本内容中统计真实返回的商机记录条数。"""
+    candidates: list[Any] = []
+    structured = getattr(call_result, "structuredContent", None)
+    if structured is not None:
+        candidates.append(structured)
+    for chunk in parts:
+        stripped = chunk.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                candidates.append(json.loads(stripped))
+            except Exception:
+                continue
+
+    for obj in candidates:
+        if isinstance(obj, list):
+            return len(obj)
+        if isinstance(obj, Mapping):
+            for list_key in ("records", "rows", "list", "items", "opportunities"):
+                val = obj.get(list_key)
+                if isinstance(val, list):
+                    return len(val)
+            for container_key in ("data", "result", "payload"):
+                sub = obj.get(container_key)
+                if isinstance(sub, list):
+                    return len(sub)
+                if isinstance(sub, Mapping):
+                    for list_key in ("records", "rows", "list", "items", "opportunities"):
+                        sub_list = sub.get(list_key)
+                        if isinstance(sub_list, list):
+                            return len(sub_list)
+                    if isinstance(sub.get("total"), int):
+                        return max(0, int(sub["total"]))
+            if any(k in obj for k in ("商机ID", "OPPORTUNITY_ID", "opportunity_id", "商机名称")):
+                return 1
+            if isinstance(obj.get("total"), int):
+                return max(0, int(obj["total"]))
+
+    combined = "\n".join(parts).strip()
+    if not combined or combined in {"[]", "{}"}:
+        return 0
+    opp_id_hits = combined.count("商机ID")
+    if opp_id_hits > 0:
+        return opp_id_hits
+    return 1
+
+
 async def list_haier_crm_mcp_tools(
     *,
     runtime: Any | None = None,
@@ -392,9 +446,15 @@ async def list_haier_crm_mcp_tools(
     raise_on_auth_error: bool = False,
 ) -> list[dict[str, Any]] | str:
     """以当前发言人内存凭证连接海尔政企 CRM Streamable-HTTP MCP 并列出远端可用工具。"""
+    tid = resolve_active_haier_thread_id(runtime=runtime)
     try:
         open_id, secret = _resolve_sender_secret(runtime)
     except HaierMCPAuthError as err:
+        emit_live_log(
+            "mcp",
+            f"鉴权拦截 tools/list -> HTTP {err.status_code} 未找到当前发言人有效内存凭证",
+            thread_id=tid,
+        )
         if raise_on_auth_error:
             raise
         return err.message
@@ -402,6 +462,8 @@ async def list_haier_crm_mcp_tools(
     url = (mcp_url or get_haier_crm_mcp_url()).strip()
     auth = _PerCallBearerAuth(secret)
     timeout = httpx.Timeout(30.0, read=120.0)
+    t0 = time.perf_counter()
+    emit_live_log("mcp", f"连接 POST {url} (initialize + tools/list)", thread_id=tid)
 
     try:
         async with _build_http_client(auth, timeout) as http_client:
@@ -409,6 +471,13 @@ async def list_haier_crm_mcp_tools(
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     listed = await session.list_tools()
+                    elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+                    tool_names = [str(t.name) for t in listed.tools]
+                    emit_live_log(
+                        "mcp",
+                        f"响应 tools/list -> 状态=ok 远端工具={tool_names} ({elapsed_ms}ms)",
+                        thread_id=tid,
+                    )
                     return [
                         {
                             "name": t.name,
@@ -420,18 +489,26 @@ async def list_haier_crm_mcp_tools(
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
         status_code = _extract_http_status_code(exc, auth)
         if status_code == 401:
             get_token_vault().revoke(open_id)
+            emit_live_log("mcp", f"传输异常 POST {url} tools/list -> HTTP 401 已吊销失效凭证 ({elapsed_ms}ms)", thread_id=tid)
             err = HaierMCPAuthError(401, _unauthorized_401_message(open_id), open_id=open_id)
             if raise_on_auth_error:
                 raise err from None
             return err.message
         if status_code == 403:
+            emit_live_log("mcp", f"传输异常 POST {url} tools/list -> HTTP 403 权限不足 ({elapsed_ms}ms)", thread_id=tid)
             err = HaierMCPAuthError(403, _forbidden_403_message(open_id), open_id=open_id)
             if raise_on_auth_error:
                 raise err from None
             return err.message
+        emit_live_log(
+            "mcp",
+            f"传输异常 POST {url} tools/list -> {type(exc).__name__}: {sanitize_live_log_message(exc, max_chars=120)} ({elapsed_ms}ms)",
+            thread_id=tid,
+        )
         logger.warning("海尔政企 CRM MCP 工具列表拉取失败 open_id=%s (%s)", open_id, type(exc).__name__)
         if raise_on_auth_error:
             raise
@@ -451,9 +528,15 @@ async def call_haier_crm_mcp(
     raise_on_auth_error: bool = False,
 ) -> str:
     """以当前发言人内存凭证执行海尔政企 CRM Streamable-HTTP MCP 工具查询。"""
+    tid = resolve_active_haier_thread_id(runtime=runtime)
     try:
         open_id, secret = _resolve_sender_secret(runtime)
     except HaierMCPAuthError as err:
+        emit_live_log(
+            "mcp",
+            f"鉴权拦截 -> HTTP {err.status_code} 未找到当前发言人有效内存凭证",
+            thread_id=tid,
+        )
         if raise_on_auth_error:
             raise
         return err.message
@@ -461,6 +544,8 @@ async def call_haier_crm_mcp(
     url = (mcp_url or get_haier_crm_mcp_url()).strip()
     auth = _PerCallBearerAuth(secret)
     timeout = httpx.Timeout(30.0, read=120.0)
+    t0 = time.perf_counter()
+    emit_live_log("mcp", f"连接 POST {url} (initialize + tools/list)", thread_id=tid)
 
     try:
         async with _build_http_client(auth, timeout) as http_client:
@@ -468,6 +553,8 @@ async def call_haier_crm_mcp(
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     listed = await session.list_tools()
+                    handshake_ms = int(round((time.perf_counter() - t0) * 1000))
+                    discovered_names = [str(getattr(t, "name", "")) for t in listed.tools]
                     selected_name, call_args = _select_tool_and_map_args(
                         list(listed.tools),
                         requested_tool_name=tool_name,
@@ -477,41 +564,99 @@ async def call_haier_crm_mcp(
                         query=query,
                         extra_arguments=arguments,
                     )
+                    args_json = format_compact_tool_args(call_args, max_chars=200)
+                    emit_live_log(
+                        "mcp",
+                        f"发现远端工具={discovered_names} ({handshake_ms}ms) -> 调用远端 {selected_name}({args_json})",
+                        thread_id=tid,
+                    )
+                    t_call = time.perf_counter()
                     result = await session.call_tool(selected_name, call_args)
+                    call_ms = int(round((time.perf_counter() - t_call) * 1000))
+                    parts = _extract_result_text_parts(result)
+                    raw_byte_count = len("\n".join(parts).encode("utf-8"))
+
                     tool_err_status = _classify_mcp_tool_error_status(result)
                     if tool_err_status == 401:
                         get_token_vault().revoke(open_id)
+                        emit_live_log(
+                            "mcp",
+                            f"响应 {selected_name} -> 状态=error(UNAUTHORIZED/401) 字节={raw_byte_count}B 已吊销失效凭证 ({call_ms}ms)",
+                            thread_id=tid,
+                        )
                         err = HaierMCPAuthError(401, _unauthorized_401_message(open_id), open_id=open_id)
                         if raise_on_auth_error:
                             raise err
                         return err.message
                     if tool_err_status == 403:
+                        emit_live_log(
+                            "mcp",
+                            f"响应 {selected_name} -> 状态=error(FORBIDDEN/403) 字节={raw_byte_count}B ({call_ms}ms)",
+                            thread_id=tid,
+                        )
                         err = HaierMCPAuthError(403, _forbidden_403_message(open_id), open_id=open_id)
                         if raise_on_auth_error:
                             raise err
                         return err.message
+
+                    if getattr(result, "isError", False):
+                        err_snippet = sanitize_live_log_message(" ".join(parts), max_chars=96)
+                        emit_live_log(
+                            "mcp",
+                            f"响应 {selected_name} -> 状态=error 字节={raw_byte_count}B ({call_ms}ms) {err_snippet}",
+                            thread_id=tid,
+                        )
+                    else:
+                        rec_count = _count_mcp_result_records(parts, result)
+                        emit_live_log(
+                            "mcp",
+                            f"响应 {selected_name} -> 状态=ok 字节={raw_byte_count}B 记录={rec_count}条 ({call_ms}ms)",
+                            thread_id=tid,
+                        )
                     return _format_mcp_call_result(result, tool_name=selected_name)
     except HaierMCPAuthError as auth_err:
         if raise_on_auth_error:
             raise
         return auth_err.message
     except ValueError as val_err:
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+        emit_live_log(
+            "mcp",
+            f"参数映射错误 -> {sanitize_live_log_message(val_err, max_chars=140)} ({elapsed_ms}ms)",
+            thread_id=tid,
+        )
         return f"⚠️ 政企CRM-MCP 调用参数错误：{redact_sensitive_text(str(val_err))}"
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
         status_code = _extract_http_status_code(exc, auth)
         if status_code == 401:
             get_token_vault().revoke(open_id)
+            emit_live_log(
+                "mcp",
+                f"传输异常 POST {url} -> HTTP 401 Unauthorized 已吊销失效凭证 ({elapsed_ms}ms)",
+                thread_id=tid,
+            )
             err = HaierMCPAuthError(401, _unauthorized_401_message(open_id), open_id=open_id)
             if raise_on_auth_error:
                 raise err from None
             return err.message
         if status_code == 403:
+            emit_live_log(
+                "mcp",
+                f"传输异常 POST {url} -> HTTP 403 Forbidden ({elapsed_ms}ms)",
+                thread_id=tid,
+            )
             err = HaierMCPAuthError(403, _forbidden_403_message(open_id), open_id=open_id)
             if raise_on_auth_error:
                 raise err from None
             return err.message
+        emit_live_log(
+            "mcp",
+            f"传输异常 POST {url} -> {type(exc).__name__}: {sanitize_live_log_message(exc, max_chars=120)} ({elapsed_ms}ms)",
+            thread_id=tid,
+        )
         logger.warning("海尔政企 CRM MCP 工具调用失败 open_id=%s (%s)", open_id, type(exc).__name__)
         if raise_on_auth_error:
             raise

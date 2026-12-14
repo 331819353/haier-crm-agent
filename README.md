@@ -27,8 +27,8 @@
    - **100% 中国大陆境内公开信源（零海外网站依赖）**：[`cn_web_tools.py`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/cn_web_tools.py) 默认直连中国大陆网络（`trust_env=False`），并发聚合国内搜索引擎（360搜索、必应中国国内版、百度搜索及可选博查国内搜索），硬性拦截海外网站及非大陆顶级域名，对政府官网 `.gov.cn`、中国政府采购网、中国招标投标公共服务平台、巨潮资讯网、新华网、人民网等权威渠道优先排序并自动标注中文渠道名与高/中可信度；正文提取器原生支持 `UTF-8` 与 `GB18030`/`GBK`/`GB2312` 智能解码与每一跳防 SSRF 校验。
    - **四重本地上传文件屏蔽（`SKILL.md` 数据规则第 5 条）**：飞书接入层直接拦截 `file` / `image` / `media` / `audio` / `sticker` / `folder` 消息（绝不下载落盘）并剥离富文本内嵌附件；DeerFlow 运行时通过 [`HaierComplianceMiddleware`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/compliance_middleware.py) 与安全护栏禁用 `list_uploaded_files` / `view_image` 并封锁 `/mnt/user-data/uploads`，确保研判依据仅来自 **政企CRM-MCP 内部台账** 与 **中国大陆五维公开权威情报**。
 
-4. **飞书实时滚动工作日志 + 标准领导层四模块报告 + 高危红头预警**
-   - **实时滚动工作日志**：任务触发后飞书进度卡片实时滚动展示带 `[MM:SS]` 时间戳的执行步骤（技能规范装载、海尔政企 CRM-MCP 内部台账拉取、五维国内公开情报检索关键词与命中渠道、国内权威网站正文提取及深度交叉研判心跳），全流程进度透明可见。
+4. **飞书终端级真实运行日志实时滚动（`ThreadExecutionLogBus`）+ 标准领导层四模块报告 + 高危红头预警**
+   - **100% 真实运行期执行日志流（零预置假阶段）**：通过进程内按 `thread_id` 严格隔离的 [`ThreadExecutionLogBus`](file:///Users/susan/Documents/FeiShuRobot/deer-flow/backend/app/haier_crm/live_log.py)，在飞书卡片 ` ```text ` 代码块中实时滚动输出智能体真实技术日志（`[HH:MM:SS] [llm]` 模型调用与推理耗时、`[tool]` 真实工具名与脱敏 JSON 入参/返回字符数、`[mcp]` 政企 CRM-MCP Streamable-HTTP 握手与返回字节/记录条数、`[cn_search]` 各国内搜索引擎并发 HTTP 状态码/原始命中数与海外拦截统计、`[cn_fetch]` 网页抓取响应编码/原始字节与提取正文长度），所有日志入队前强制经 `redact_sensitive_text` 全量脱敏，有界队列非阻塞淘汰旧项，绝不阻塞工具执行。
    - **标准四模块与强制「口径说明」**：严格按「1. 战略客户基本面画像 -> 2. 海尔联动分析 -> 3. 综合风险评估 -> 4. 综合定级与决策建议」输出，每个模块下方附独立 `> **口径说明：**` 引用块（内部标明政企CRM-MCP快照日期与台账统计口径；外部同时标明国内具体渠道来源与高/中/低可信度；缺失或无权限字段明确标注「内部无该数据，建议线下核实」）。
    - **高危红头预警**：识别到「竞品已锁单」「关键决策人离职」「预算取消」等高危信号时自动切换飞书红色警示卡片头并置顶高亮提醒；超长报告按章节安全分片，完整保留全部口径说明。
 
@@ -59,6 +59,7 @@
         │   ├── vault.py                          # InMemoryTokenVault + PendingQueryStore + 发言人上下文解析
         │   ├── provider.py                       # 双模凭证提供器（原生支持海尔 IAMA 单点登录与飞书密码卡）
         │   ├── auth_router.py                    # 短期内存签名票据与 /api/haier-auth/login & callback 路由
+        │   ├── live_log.py                       # 按 thread_id 隔离的进程内实时真实运行日志发布/订阅总线
         │   ├── cn_web_tools.py                   # 中国大陆境内公开情报直连检索与 GB18030 自适应网页提取工具
         │   ├── mcp_bridge.py                     # 按发言人实时鉴权的 Streamable-HTTP MCP 工具与拦截器
         │   ├── compliance_middleware.py          # 本地上传文件物理封锁与报告口径合规中间件

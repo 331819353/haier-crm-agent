@@ -26,9 +26,10 @@ import logging
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -154,6 +155,19 @@ def haier_get_token_provider() -> Any | None:
     if mod is not None and hasattr(mod, "get_token_provider"):
         return mod.get_token_provider()
     return None
+
+
+def haier_get_live_log_bus() -> Any | None:
+    """获取进程内按 `thread_id` 隔离的真实执行日志总线 `ThreadExecutionLogBus` 单例。"""
+    try:
+        from app.haier_crm.live_log import get_live_log_bus
+
+        return get_live_log_bus()
+    except ImportError:
+        mod = _load_haier_crm_module()
+        if mod is not None and hasattr(mod, "get_live_log_bus"):
+            return mod.get_live_log_bus()
+        return None
 
 
 def haier_register_auth_resume_handler(handler: Callable[[str, str], Any] | None) -> None:
@@ -1129,46 +1143,42 @@ def build_haier_final_card_content(
 
 
 # ---------------------------------------------------------------------------
-# 飞书智能体任务实时滚动工作日志（Rolling Work Log，限频 <= 1 QPS 安全刷新）
+# 飞书智能体任务真实运行日志实时流式终端（Real Runtime Log Stream，<= 1 QPS 节流刷新）
 # ---------------------------------------------------------------------------
 
 HAIER_ROLLING_WORK_LOG_METADATA_KEY = "haier_rolling_work_log"
 HAIER_WORK_LOG_SUMMARY_METADATA_KEY = "haier_work_log_summary"
-ROLLING_LOG_MAX_VISIBLE_LINES = 8
-ROLLING_LOG_STREAMING_VISIBLE_LINES = 3
-ROLLING_LOG_HEARTBEAT_INTERVAL_SECONDS = 5.0
+ROLLING_LOG_MAX_VISIBLE_LINES = 12
+ROLLING_LOG_STREAMING_VISIBLE_LINES = 5
 ROLLING_LOG_PATCH_MIN_INTERVAL_SECONDS = 1.0
 
-_INITIAL_WORK_LOG_ENTRY = "> `[00:00]` 🚀 已接入独立话题会话，正在装载《战略用户商机智能分析》技能规范..."
-
-_HEARTBEAT_STAGE_TEMPLATES: tuple[str, ...] = (
-    "🧠 正在深度解析商机诉求并规划内外部核验路径（⏱️ 已耗时 {elapsed}s）...",
-    "🧠 正在深度交叉核验内部台账与五维国内公开情报（⏱️ 已耗时 {elapsed}s）...",
-    "📝 正在汇总多维事实依据并撰写四模块研判报告与口径说明（⏱️ 已耗时 {elapsed}s）...",
-)
+_TOOL_START_MSG_RE = re.compile(r"^调用\s+([A-Za-z0-9_.:-]+)")
+_TOOL_END_MSG_RE = re.compile(r"^(?:返回|异常|失败|完成)\s+([A-Za-z0-9_.:-]+)")
 
 
-def build_initial_rolling_work_log_text() -> str:
-    """构建飞书收到商机提问后（`t=00:00`）首张进度占位卡片的结构化实时工作日志文案。"""
-    return f"⏳ **战略商机智能研判进行中 · 实时工作日志**\n\n{_INITIAL_WORK_LOG_ENTRY}"
+def format_wall_clock_hhmmss(dt: datetime | None = None) -> str:
+    """返回本地墙钟 `[HH:MM:SS]` 时间戳字符串。"""
+    target = dt if dt is not None else datetime.now()
+    return target.strftime("[%H:%M:%S]")
 
 
 def format_elapsed_mmss(elapsed_seconds: float) -> str:
-    """将运行耗时秒数格式化为 `[MM:SS]` 时间戳标签。"""
+    """将运行耗时秒数格式化为 `[MM:SS]` 字符串。"""
     total_sec = max(0, int(elapsed_seconds))
     minutes, seconds = divmod(total_sec, 60)
     return f"[{minutes:02d}:{seconds:02d}]"
 
 
-def _sanitize_log_snippet(raw: Any, *, max_chars: int = 40) -> str:
-    """对工作日志中的参数或结果摘要执行脱敏、去换行及安全截断。"""
+def _sanitize_terminal_line(raw: Any, *, max_chars: int = 180) -> str:
+    """对真实终端日志行执行敏感凭证脱敏、单行化及代码块反引号防注入处理。"""
     if raw is None:
         return ""
     text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False) if isinstance(raw, (dict, list)) else str(raw)
     text = haier_redact_sensitive_text(text)
-    text = re.sub(r"[\r\n\t`]+", " ", text)
+    text = text.replace("```", "'''")
+    text = re.sub(r"[\r\n\t]+", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > max_chars:
+    if max_chars > 0 and len(text) > max_chars:
         return text[: max(1, max_chars - 1)].rstrip() + "…"
     return text
 
@@ -1186,53 +1196,23 @@ def _normalize_tool_args(raw_args: Any) -> dict[str, Any]:
     return {}
 
 
-def _extract_domain_label(url_or_text: Any) -> str:
-    if not isinstance(url_or_text, str) or not url_or_text.strip():
-        return ""
-    cleaned = haier_redact_sensitive_text(url_or_text.strip())
-    try:
-        parsed = urlparse(cleaned if "://" in cleaned else f"https://{cleaned}")
-        host = (parsed.hostname or "").strip().lower()
-        if host:
-            return _sanitize_log_snippet(host, max_chars=36)
-    except Exception:
-        pass
-    return _sanitize_log_snippet(cleaned, max_chars=36)
-
-
-def _extract_crm_target_summary(args: Mapping[str, Any]) -> str:
-    """从海尔政企 CRM-MCP 工具参数中提取商机编号或客户名称脱敏摘要。"""
-    candidate_keys = (
-        "opportunity_id",
-        "customer_name",
-        "credit_code",
-        "USER_NAME",
-        "GROUP_NAME",
-        "query",
-        "keyword",
-    )
-    parts: list[str] = []
-    sources: list[Mapping[str, Any]] = [args]
-    nested_args = args.get("arguments")
-    if isinstance(nested_args, Mapping):
-        sources.append(nested_args)
-    elif isinstance(nested_args, str) and nested_args.strip():
-        parsed_nested = _normalize_tool_args(nested_args)
-        if parsed_nested:
-            sources.append(parsed_nested)
-
-    for src in sources:
-        for key in candidate_keys:
-            val = src.get(key)
-            if isinstance(val, str) and val.strip():
-                snippet = _sanitize_log_snippet(val.strip(), max_chars=28)
-                if snippet and snippet not in parts:
-                    parts.append(snippet)
-            if len(parts) >= 2:
-                break
-        if len(parts) >= 2:
-            break
-    return " / ".join(parts)
+def _format_compact_json_args(raw_args: Any, *, max_chars: int = 150) -> str:
+    """将真实工具入参序列化为紧凑单行脱敏 JSON 字符串。"""
+    if isinstance(raw_args, Mapping):
+        serialized = json.dumps(dict(raw_args), ensure_ascii=False, separators=(",", ":"))
+        return _sanitize_terminal_line(serialized, max_chars=max_chars)
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return "{}"
+        parsed = _normalize_tool_args(stripped)
+        if parsed:
+            serialized = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+            return _sanitize_terminal_line(serialized, max_chars=max_chars)
+        return _sanitize_terminal_line(stripped, max_chars=max_chars)
+    if raw_args is None:
+        return "{}"
+    return _sanitize_terminal_line(raw_args, max_chars=max_chars)
 
 
 def _flatten_tool_content_text(content: Any) -> str:
@@ -1251,54 +1231,28 @@ def _flatten_tool_content_text(content: Any) -> str:
                         break
         return haier_redact_sensitive_text("\n".join(chunks))
     if isinstance(content, Mapping):
-        return haier_redact_sensitive_text(json.dumps(content, ensure_ascii=False))
+        return haier_redact_sensitive_text(json.dumps(content, ensure_ascii=False, separators=(",", ":")))
     return haier_redact_sensitive_text(str(content or ""))
 
 
+def _build_initial_agent_log_line(ts: str | None = None) -> str:
+    effective_ts = ts if (isinstance(ts, str) and ts.startswith("[")) else format_wall_clock_hhmmss()
+    return f"{effective_ts} [agent] 已接收请求，正在启动会话并连接执行引擎..."
+
+
+def build_initial_rolling_work_log_text() -> str:
+    """构建飞书收到商机提问后首张进度卡片的 `text` 代码块实时运行日志首帧。"""
+    first_line = _build_initial_agent_log_line()
+    return f"🖥️ **Agent 实时运行日志**\n```text\n{first_line}\n```"
+
+
 def format_tool_call_start_line(tool_name: str, tool_args: Any = None) -> str | None:
-    """将工具调用启动事件转换为面向业务用户的简体中文工作日志行。"""
-    normalized_name = (tool_name or "").strip()
+    """从 SSE 工具调用帧构造真实技术调用日志（零预设阶段话术）。"""
+    normalized_name = _sanitize_terminal_line(tool_name or "", max_chars=64)
     if not normalized_name or normalized_name == "ask_clarification":
         return None
-
-    lower_name = normalized_name.lower()
-    args = _normalize_tool_args(tool_args)
-
-    if lower_name in {"read_file", "ls", "glob", "grep"}:
-        target_path = str(args.get("path") or args.get("file_path") or args.get("pattern") or "")
-        if "search-keywords" in target_path:
-            return "📖 正在读取五维外部公开情报检索词库与可信度规范..."
-        return "📖 正在读取商机研判技能规范与五维检索词库..."
-
-    if "opportunity" in lower_name or "crm" in lower_name or "mcp" in lower_name:
-        if "list_tools" in lower_name:
-            return "🏛️ 正在连接海尔政企 CRM-MCP 服务并校验内部台账工具..."
-        target = _extract_crm_target_summary(args)
-        if target:
-            return f"🏛️ 正在调用海尔政企 CRM-MCP 拉取内部商机台账（{target}）..."
-        return "🏛️ 正在调用海尔政企 CRM-MCP 拉取内部商机台账..."
-
-    if "web_search" in lower_name or lower_name in {"cn_web_search", "search_cn_web"}:
-        query_val = args.get("query") or args.get("keywords") or args.get("q") or ""
-        query_snippet = _sanitize_log_snippet(query_val, max_chars=38) if isinstance(query_val, str) and query_val.strip() else ""
-        if query_snippet:
-            return f"🔍 正在检索国内大陆公开情报：「{query_snippet}」..."
-        return "🔍 正在检索国内大陆公开情报..."
-
-    if "web_fetch" in lower_name or lower_name in {"cn_web_fetch", "fetch_cn_webpage"}:
-        domain = _extract_domain_label(args.get("url") or args.get("href"))
-        if domain:
-            return f"🌐 正在读取国内权威网站正文（{domain}）..."
-        return "🌐 正在读取国内权威网站正文..."
-
-    if lower_name == "task":
-        desc = _sanitize_log_snippet(args.get("description") or args.get("prompt") or "", max_chars=30)
-        if desc:
-            return f"🧩 正在协同专项子任务核验商机线索（{desc}）..."
-        return "🧩 正在协同专项子任务核验商机线索..."
-
-    safe_tool = _sanitize_log_snippet(normalized_name, max_chars=28)
-    return f"⚙️ 正在执行研判辅助步骤（{safe_tool}）..."
+    compact_args = _format_compact_json_args(tool_args, max_chars=150)
+    return f"[tool] 调用 {normalized_name}({compact_args})"
 
 
 def format_tool_call_end_line(
@@ -1308,127 +1262,130 @@ def format_tool_call_end_line(
     *,
     status: str | None = None,
 ) -> str | None:
-    """将工具调用返回结果转换为简明简体中文完成状态行（全程强制敏感凭证脱敏）。"""
-    normalized_name = (tool_name or "").strip()
+    """从 SSE `ToolMessage` 帧构造包含真实返回字符数与首行摘要的技术返回日志。"""
+    del tool_args
+    normalized_name = _sanitize_terminal_line(tool_name or "", max_chars=64)
     if not normalized_name or normalized_name == "ask_clarification":
         return None
-
-    lower_name = normalized_name.lower()
-    args = _normalize_tool_args(tool_args)
-    text = _flatten_tool_content_text(tool_content).strip()
+    raw_text = _flatten_tool_content_text(tool_content)
+    char_len = len(raw_text)
+    snippet = _sanitize_terminal_line(raw_text, max_chars=110) or "<empty>"
     is_error_status = (status or "").strip().lower() == "error"
-
-    if lower_name in {"read_file", "ls", "glob", "grep"}:
-        if is_error_status or text.startswith(("Error:", "错误：")):
-            return "⚠️ 技能参考文件读取受限，按内置研判准则继续执行"
-        return "✅ 商机研判技能规范与五维检索词库装载完成"
-
-    if "opportunity" in lower_name or "crm" in lower_name or "mcp" in lower_name:
-        if "403" in text or "无权" in text or "权限校验未通过" in text:
-            return "⚠️ 政企 CRM-MCP 返回权限受限（403），将按真实权限边界如实标注"
-        if is_error_status or any(k in text for k in ("UNAUTHORIZED", "401", "未认证", "登录凭证已过期", "调用失败")):
-            return "⚠️ 政企 CRM-MCP 内部台账暂未返回授权记录，请留意认证状态"
-        record_count: int | None = None
-        if text.startswith(("{", "[")):
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, list):
-                    record_count = len(parsed)
-                elif isinstance(parsed, Mapping):
-                    for key in ("total", "totalCount", "count"):
-                        val = parsed.get(key)
-                        if isinstance(val, int) and val >= 0:
-                            record_count = val
-                            break
-                    if record_count is None:
-                        for key in ("records", "rows", "list", "items", "data"):
-                            val = parsed.get(key)
-                            if isinstance(val, list):
-                                record_count = len(val)
-                                break
-                            if isinstance(val, Mapping):
-                                for sub_key in ("records", "rows", "list", "items"):
-                                    sub_val = val.get(sub_key)
-                                    if isinstance(sub_val, list):
-                                        record_count = len(sub_val)
-                                        break
-            except Exception:
-                record_count = None
-        if isinstance(record_count, int) and record_count > 0:
-            return f"✅ 政企 CRM-MCP 内部商机台账拉取完成（命中 {record_count} 条记录）"
-        return "✅ 政企 CRM-MCP 内部商机台账拉取完成"
-
-    if "web_search" in lower_name or lower_name in {"cn_web_search", "search_cn_web"}:
-        if is_error_status or text.startswith(("Error:", "错误：")):
-            return "⚠️ 国内公开情报本轮检索受限，正在切换检索维度继续核验"
-        hit_count: int | None = None
-        source_labels: list[str] = []
-        if text.startswith(("{", "[")):
-            try:
-                parsed = json.loads(text)
-                items = parsed if isinstance(parsed, list) else parsed.get("results") if isinstance(parsed, Mapping) else None
-                if isinstance(items, list):
-                    hit_count = len(items)
-                    for item in items:
-                        if not isinstance(item, Mapping):
-                            continue
-                        src = item.get("source_name") or _extract_domain_label(item.get("url") or item.get("domain"))
-                        if isinstance(src, str) and src.strip():
-                            clean_src = _sanitize_log_snippet(src.strip(), max_chars=16)
-                            if clean_src and clean_src not in source_labels:
-                                source_labels.append(clean_src)
-                        if len(source_labels) >= 2:
-                            break
-                if hit_count is None and isinstance(parsed, Mapping) and isinstance(parsed.get("total_results"), int):
-                    hit_count = parsed["total_results"]
-            except Exception:
-                pass
-        if hit_count == 0:
-            return "ℹ️ 国内公开情报本轮关键词暂无命中，继续拓展检索维度"
-        if hit_count and source_labels:
-            return f"✅ 国内公开情报检索完成（命中 {hit_count} 条：{'、'.join(source_labels)}）"
-        if source_labels:
-            return f"✅ 国内公开情报检索完成（命中 {'、'.join(source_labels)}）"
-        if hit_count:
-            return f"✅ 国内公开情报检索完成（命中 {hit_count} 条国内来源）"
-        return "✅ 国内公开情报检索完成"
-
-    if "web_fetch" in lower_name or lower_name in {"cn_web_fetch", "fetch_cn_webpage"}:
-        domain = _extract_domain_label(args.get("url") or args.get("href"))
-        if "海外网站" in text or "合规策略拦截" in text:
-            return "🛡️ 已按合规策略自动过滤非中国大陆站点，继续采信国内权威信源"
-        if is_error_status or text.startswith(("Error:", "错误：")):
-            if domain:
-                return f"⚠️ 网站正文读取受限（{domain}），已自动切换其他国内权威来源"
-            return "⚠️ 网站正文读取受限，已自动切换其他国内权威来源"
-        if domain:
-            return f"✅ 国内网站正文提取完成（{domain}）"
-        return "✅ 国内网站正文提取完成"
-
-    if is_error_status or text.startswith(("Error:", "错误：")):
-        return "⚠️ 研判辅助步骤返回提示，继续执行后续分析"
-    return "✅ 研判辅助步骤执行完成"
+    if is_error_status:
+        return f"[tool] 异常 {normalized_name} -> status=error {char_len}字符 ({snippet})"
+    return f"[tool] 返回 {normalized_name} -> {char_len}字符 ({snippet})"
 
 
 @dataclass
 class HaierRollingWorkLog:
-    """单次智能体研判运行的实时滚动工作日志状态机（线程/协程内有序去重与节流渲染）。"""
+    """单次智能体运行的真实执行日志滚动汇聚器（融合进程内 `LiveLogEvent` 队列与 SSE 工具帧）。"""
 
     started_at: float = field(default_factory=time.monotonic)
     max_visible_lines: int = ROLLING_LOG_MAX_VISIBLE_LINES
     streaming_visible_lines: int = ROLLING_LOG_STREAMING_VISIBLE_LINES
-    entries: list[str] = field(default_factory=lambda: [_INITIAL_WORK_LOG_ENTRY])
+    entries: list[str] = field(default_factory=lambda: [_build_initial_agent_log_line()])
     step_count: int = 0
+    log_count: int = 0
     has_activity: bool = False
+    _seen_bus_seqs: set[int] = field(default_factory=set)
     _seen_tool_starts: dict[str, tuple[str, dict[str, Any], bool, int, str]] = field(default_factory=dict)
     _seen_tool_ends: set[str] = field(default_factory=set)
     _chunk_accumulators: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
-    _active_heartbeat_line: str | None = None
-    _heartbeat_count: int = 0
+    _bus_unmatched_starts: dict[str, int] = field(default_factory=dict)
+    _bus_unmatched_ends: dict[str, int] = field(default_factory=dict)
+    _sse_unmatched_start_indices: dict[str, deque[int]] = field(default_factory=dict)
+    _sse_unmatched_end_indices: dict[str, deque[int]] = field(default_factory=dict)
 
     def elapsed_seconds(self, now: float | None = None) -> float:
         current = time.monotonic() if now is None else now
         return max(0.0, current - self.started_at)
+
+    def ingest_live_log_event(self, event: Any) -> bool:
+        """消费来自 `ThreadExecutionLogBus` 的真实运行时日志事件（含 `[llm]`/`[mcp]`/`[cn_search]`/`[cn_fetch]`/`[tool]`）。"""
+        if event is None:
+            return False
+
+        seq = getattr(event, "seq", None) if not isinstance(event, Mapping) else event.get("seq")
+        if isinstance(seq, int):
+            if seq in self._seen_bus_seqs:
+                return False
+            self._seen_bus_seqs.add(seq)
+
+        if isinstance(event, str):
+            clean_full = _sanitize_terminal_line(event, max_chars=240)
+            if not clean_full:
+                return False
+            if not clean_full.startswith("["):
+                clean_full = f"{format_wall_clock_hhmmss()} {clean_full}"
+            self.entries.append(clean_full)
+            self.log_count += 1
+            self.has_activity = True
+            return True
+
+        ts = getattr(event, "timestamp", None) if not isinstance(event, Mapping) else event.get("timestamp")
+        tag = getattr(event, "tag", None) if not isinstance(event, Mapping) else event.get("tag")
+        msg = getattr(event, "message", None) if not isinstance(event, Mapping) else event.get("message")
+        formatted = getattr(event, "formatted", None) if not isinstance(event, Mapping) else event.get("formatted")
+
+        ts_str = _sanitize_terminal_line(ts, max_chars=16) if isinstance(ts, str) and ts.strip() else format_wall_clock_hhmmss()
+        if not ts_str.startswith("["):
+            ts_str = f"[{ts_str}]"
+        tag_str = _sanitize_terminal_line(tag, max_chars=24).strip("[]") if isinstance(tag, str) and tag.strip() else "log"
+        msg_str = _sanitize_terminal_line(msg, max_chars=220) if isinstance(msg, str) and msg.strip() else ""
+
+        if msg_str:
+            rendered_line = f"{ts_str} [{tag_str}] {msg_str}"
+        elif isinstance(formatted, str) and formatted.strip():
+            rendered_line = _sanitize_terminal_line(formatted, max_chars=240)
+        else:
+            return False
+
+        if tag_str == "tool" and msg_str:
+            start_match = _TOOL_START_MSG_RE.match(msg_str)
+            if start_match:
+                t_name = start_match.group(1)
+                if t_name == "ask_clarification":
+                    return False
+                sse_q = self._sse_unmatched_start_indices.get(t_name)
+                if sse_q:
+                    idx = sse_q.popleft()
+                    if 0 <= idx < len(self.entries):
+                        if self.entries[idx] != rendered_line:
+                            self.entries[idx] = rendered_line
+                            self.has_activity = True
+                            return True
+                        return False
+                self._bus_unmatched_starts[t_name] = self._bus_unmatched_starts.get(t_name, 0) + 1
+                self.step_count += 1
+                self.entries.append(rendered_line)
+                self.log_count += 1
+                self.has_activity = True
+                return True
+
+            end_match = _TOOL_END_MSG_RE.match(msg_str)
+            if end_match:
+                t_name = end_match.group(1)
+                if t_name == "ask_clarification":
+                    return False
+                sse_end_q = self._sse_unmatched_end_indices.get(t_name)
+                if sse_end_q:
+                    idx = sse_end_q.popleft()
+                    if 0 <= idx < len(self.entries):
+                        if self.entries[idx] != rendered_line:
+                            self.entries[idx] = rendered_line
+                            self.has_activity = True
+                            return True
+                        return False
+                self._bus_unmatched_ends[t_name] = self._bus_unmatched_ends.get(t_name, 0) + 1
+                self.entries.append(rendered_line)
+                self.log_count += 1
+                self.has_activity = True
+                return True
+
+        self.entries.append(rendered_line)
+        self.log_count += 1
+        self.has_activity = True
+        return True
 
     def record_tool_call(
         self,
@@ -1439,7 +1396,8 @@ class HaierRollingWorkLog:
         fallback_key: str | None = None,
         now: float | None = None,
     ) -> bool:
-        """记录一次工具调用启动；若同一 `tool_call_id` 先收到空参数分片、后收到完整参数则原地补全摘要。"""
+        """记录 SSE 工具调用启动帧；若进程内 `LiveLogEvent` 已输出该工具调用则自动去重。"""
+        del now
         name = (tool_name or "").strip()
         if not name or name == "ask_clarification":
             return False
@@ -1450,15 +1408,15 @@ class HaierRollingWorkLog:
             for v in args_dict.values()
         )
         call_key = (tool_call_id or "").strip() or (fallback_key or "").strip() or f"anon:{name}:{len(self._seen_tool_starts)}"
-        line = format_tool_call_start_line(name, args_dict)
-        if not line:
+        body = format_tool_call_start_line(name, args_dict if args_dict else tool_args)
+        if not body:
             return False
 
         existing = self._seen_tool_starts.get(call_key)
         if existing is not None:
             prev_name, _prev_args, prev_had_args, entry_idx, orig_ts = existing
             if not prev_had_args and has_non_empty_args and 0 <= entry_idx < len(self.entries):
-                upgraded_entry = f"> `{orig_ts}` {line}"
+                upgraded_entry = f"{orig_ts} {body}"
                 if self.entries[entry_idx] != upgraded_entry:
                     self.entries[entry_idx] = upgraded_entry
                     self._seen_tool_starts[call_key] = (prev_name, args_dict, True, entry_idx, orig_ts)
@@ -1466,13 +1424,20 @@ class HaierRollingWorkLog:
                     return True
             return False
 
-        ts_label = format_elapsed_mmss(self.elapsed_seconds(now))
+        bus_ahead = self._bus_unmatched_starts.get(name, 0)
+        if bus_ahead > 0:
+            self._bus_unmatched_starts[name] = bus_ahead - 1
+            self._seen_tool_starts[call_key] = (name, args_dict, True, -1, "")
+            return False
+
+        ts_label = format_wall_clock_hhmmss()
         entry_idx = len(self.entries)
-        self.entries.append(f"> `{ts_label}` {line}")
+        self.entries.append(f"{ts_label} {body}")
         self._seen_tool_starts[call_key] = (name, args_dict, has_non_empty_args, entry_idx, ts_label)
+        self._sse_unmatched_start_indices.setdefault(name, deque()).append(entry_idx)
         self.step_count += 1
+        self.log_count += 1
         self.has_activity = True
-        self._active_heartbeat_line = None
         return True
 
     def record_tool_result(
@@ -1485,7 +1450,8 @@ class HaierRollingWorkLog:
         fallback_key: str | None = None,
         now: float | None = None,
     ) -> bool:
-        """记录一次工具调用完成结果（按 `tool_call_id` 严格幂等去重）。"""
+        """记录 SSE `ToolMessage` 返回帧；若进程内 `LiveLogEvent` 已输出该工具返回则自动去重。"""
+        del now
         raw_id = (tool_call_id or "").strip()
         started = self._seen_tool_starts.get(raw_id) if raw_id else None
         effective_name = (tool_name or (started[0] if started else "") or "").strip()
@@ -1496,34 +1462,24 @@ class HaierRollingWorkLog:
         if end_key in self._seen_tool_ends:
             return False
 
-        recorded_args = started[1] if started else {}
-        line = format_tool_call_end_line(effective_name, tool_content, recorded_args, status=status)
-        if not line:
-            return False
-
         self._seen_tool_ends.add(end_key)
-        if started is None and not (
-            raw_id
-            and any(k == raw_id for k in self._seen_tool_starts)
-        ):
-            self.step_count += 1
-        ts_label = format_elapsed_mmss(self.elapsed_seconds(now))
-        self.entries.append(f"> `{ts_label}` {line}")
-        self.has_activity = True
-        self._active_heartbeat_line = None
-        return True
-
-    def record_heartbeat(self, *, now: float | None = None) -> bool:
-        """当模型深度推理或慢速网络请求超过 5 秒无新事件时，生成温和的实时耗时心跳行。"""
-        elapsed = self.elapsed_seconds(now)
-        ts_label = format_elapsed_mmss(elapsed)
-        template = _HEARTBEAT_STAGE_TEMPLATES[self._heartbeat_count % len(_HEARTBEAT_STAGE_TEMPLATES)]
-        rendered = template.format(elapsed=max(1, int(elapsed)))
-        new_line = f"> `{ts_label}` {rendered}"
-        self._heartbeat_count += 1
-        if new_line == self._active_heartbeat_line:
+        bus_end_ahead = self._bus_unmatched_ends.get(effective_name, 0)
+        if bus_end_ahead > 0:
+            self._bus_unmatched_ends[effective_name] = bus_end_ahead - 1
             return False
-        self._active_heartbeat_line = new_line
+
+        recorded_args = started[1] if started else {}
+        body = format_tool_call_end_line(effective_name, tool_content, recorded_args, status=status)
+        if not body:
+            return False
+
+        if started is None and not (raw_id and raw_id in self._seen_tool_starts):
+            self.step_count += 1
+        ts_label = format_wall_clock_hhmmss()
+        entry_idx = len(self.entries)
+        self.entries.append(f"{ts_label} {body}")
+        self._sse_unmatched_end_indices.setdefault(effective_name, deque()).append(entry_idx)
+        self.log_count += 1
         self.has_activity = True
         return True
 
@@ -1578,15 +1534,14 @@ class HaierRollingWorkLog:
                     tc_args = tc.get("args")
                     if tc_args is None and isinstance(tc.get("function"), Mapping):
                         tc_args = tc["function"].get("arguments")
-                    if tc_name:
-                        if self.record_tool_call(
-                            tc_id,
-                            tc_name,
-                            tc_args,
-                            fallback_key=f"{msg_key}:tc:{idx}:{tc_name}",
-                            now=now,
-                        ):
-                            changed = True
+                    if tc_name and self.record_tool_call(
+                        tc_id,
+                        tc_name,
+                        tc_args,
+                        fallback_key=f"{msg_key}:tc:{idx}:{tc_name}",
+                        now=now,
+                    ):
+                        changed = True
 
             tool_call_chunks = payload.get("tool_call_chunks")
             if not isinstance(tool_call_chunks, list):
@@ -1688,40 +1643,32 @@ class HaierRollingWorkLog:
         return changed
 
     def render_card_markdown(self, latest_text: str = "", *, now: float | None = None) -> str:
-        """渲染飞书流式进度卡片 Markdown（纯工具阶段展示最多 8 行滚动日志，正文生成阶段展示顶部紧凑 3 行日志 + 正文）。"""
-        elapsed_int = max(0, int(self.elapsed_seconds(now)))
-        all_lines = list(self.entries)
-        if self._active_heartbeat_line:
-            all_lines.append(self._active_heartbeat_line)
-
+        """将真实运行日志渲染为飞书 Markdown 的 `text` 终端代码块（工具期展示最新 12 行，正文流式期展示顶部最新 5 行）。"""
         if latest_text:
-            visible_tail = all_lines[-self.streaming_visible_lines :]
-            header = f"⚡ **实时工作日志**（已完成 {self.step_count} 步 · 耗时 {elapsed_int}s）"
-            log_block = "\n".join([header, *visible_tail])
-            return f"{log_block}\n\n---\n\n{latest_text} ▉"
+            elapsed_f = round(self.elapsed_seconds(now), 1)
+            visible_tail = self.entries[-self.streaming_visible_lines :]
+            header = f"🖥️ **Agent 实时运行日志**（已输出 {self.log_count} 条日志 · 耗时 {elapsed_f:.1f}s）"
+            code_block = "```text\n" + "\n".join(visible_tail) + "\n```"
+            return f"{header}\n{code_block}\n\n---\n\n{latest_text} ▉"
 
-        if self.step_count > 0 or elapsed_int > 0:
-            header = f"⏳ **战略商机智能研判进行中 · 实时工作日志**（已执行 {self.step_count} 步 · 耗时 {elapsed_int}s）"
+        if self.log_count > 0:
+            header = f"🖥️ **Agent 实时运行日志**（已输出 {self.log_count} 条日志）"
         else:
-            header = "⏳ **战略商机智能研判进行中 · 实时工作日志**"
-
-        hidden_count = max(0, len(all_lines) - self.max_visible_lines)
-        visible_lines = all_lines[-self.max_visible_lines :]
-        if hidden_count > 0:
-            fold_line = f"> *... 前序 {hidden_count} 条执行日志已滚动折叠 ...*"
-            body_lines = "\n".join([fold_line, *visible_lines])
-        else:
-            body_lines = "\n".join(visible_lines)
-        return f"{header}\n\n{body_lines}"
+            header = "🖥️ **Agent 实时运行日志**"
+        visible_lines = self.entries[-self.max_visible_lines :]
+        code_block = "```text\n" + "\n".join(visible_lines) + "\n```"
+        return f"{header}\n{code_block}"
 
     def build_final_summary(self, *, now: float | None = None) -> dict[str, Any] | None:
-        """在研判完成（`is_final=True`）时生成单行核验步数与总耗时摘要元数据。"""
-        if self.step_count <= 0:
+        """在研判完成（`is_final=True`）时生成真实执行日志条数与总耗时统计摘要。"""
+        total_logs = max(self.log_count, self.step_count)
+        if total_logs <= 0:
             return None
-        elapsed_int = max(1, int(round(self.elapsed_seconds(now))))
-        summary_line = f"> ⏱️ 本次研判共执行 {self.step_count} 步内部 CRM 台账与国内公开情报核验，总耗时 {elapsed_int}s"
+        elapsed_f = round(max(0.1, self.elapsed_seconds(now)), 1)
+        summary_line = f"> ⏱️ 运行统计：共输出 {total_logs} 条真实执行日志，总耗时 {elapsed_f:.1f}s"
         return {
+            "log_count": total_logs,
             "steps": self.step_count,
-            "elapsed_seconds": elapsed_int,
+            "elapsed_seconds": elapsed_f,
             "summary_line": summary_line,
         }

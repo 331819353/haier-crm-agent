@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import posixpath
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import nullcontext
 from typing import Any, override
 
 from langchain.agents import AgentState
@@ -26,6 +28,14 @@ from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, To
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
+
+from app.haier_crm.live_log import (
+    bind_haier_thread_id,
+    emit_live_log,
+    format_compact_tool_args,
+    resolve_active_haier_thread_id,
+    sanitize_live_log_message,
+)
 
 BLOCKED_UPLOAD_TOOLS: frozenset[str] = frozenset(
     {
@@ -146,6 +156,83 @@ def _args_reference_uploads(value: Any) -> bool:
     return False
 
 
+def _extract_model_label(model: Any) -> str:
+    for attr in ("model_name", "model", "name"):
+        val = getattr(model, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return type(model).__name__ if model is not None else "unknown_model"
+
+
+def _extract_message_text_len(content: Any) -> int:
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        total = 0
+        for part in content:
+            if isinstance(part, str):
+                total += len(part)
+            elif isinstance(part, Mapping):
+                txt = part.get("text")
+                if isinstance(txt, str):
+                    total += len(txt)
+        return total
+    return len(str(content or ""))
+
+
+def _extract_message_plain_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        chunks: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                chunks.append(part)
+            elif isinstance(part, Mapping) and isinstance(part.get("text"), str):
+                chunks.append(part["text"])
+        return " ".join(chunks)
+    return str(content or "")
+
+
+def _summarize_model_call_result(model_label: str, result: ModelCallResult, elapsed_ms: int) -> str:
+    messages: list[BaseMessage] = []
+    if isinstance(result, BaseMessage):
+        messages = [result]
+    else:
+        inner = getattr(result, "result", None)
+        if isinstance(inner, list):
+            messages = [m for m in inner if isinstance(m, BaseMessage)]
+
+    tool_names: list[str] = []
+    content_chars = 0
+    for msg in messages:
+        content_chars += _extract_message_text_len(getattr(msg, "content", ""))
+        raw_tcs = getattr(msg, "tool_calls", None)
+        if isinstance(raw_tcs, list):
+            for tc in raw_tcs:
+                if isinstance(tc, Mapping):
+                    t_name = str(tc.get("name") or "").strip()
+                    if t_name:
+                        tool_names.append(t_name)
+
+    if tool_names:
+        return f"响应模型 {model_label} -> 触发工具调用=[{', '.join(tool_names)}] ({elapsed_ms}ms)"
+    return f"响应模型 {model_label} -> 输出文本={content_chars}字符 ({elapsed_ms}ms)"
+
+
+def _summarize_tool_call_result(tool_name: str, result: ToolMessage | Command, elapsed_ms: int) -> str:
+    if isinstance(result, ToolMessage):
+        plain = _extract_message_plain_text(result.content).strip()
+        chars = len(plain)
+        status = str(getattr(result, "status", "") or "").strip().lower()
+        is_err = status == "error" or plain.startswith(("错误：", "Error:", "⚠️", "🔐", "⛔", "数据源屏蔽"))
+        if is_err:
+            snippet = sanitize_live_log_message(plain, max_chars=96)
+            return f"返回 {tool_name} -> 状态=error {chars}字符 ({elapsed_ms}ms) {snippet}"
+        return f"返回 {tool_name} -> {chars}字符 ({elapsed_ms}ms)"
+    return f"返回 {tool_name} -> {type(result).__name__} ({elapsed_ms}ms)"
+
+
 class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
     """在智能体调用模型与执行工具前后强制实施海尔政企 CRM 数据源屏蔽与口径合规。"""
 
@@ -157,6 +244,9 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
 
         if not msg_changed and not has_uploaded_state:
             return None
+
+        tid = resolve_active_haier_thread_id(runtime=runtime)
+        emit_live_log("guard", "已按合规规则剥离会话中的本地上传文件引用 (uploaded_files=[])", thread_id=tid)
 
         update: dict[str, Any] = {"uploaded_files": []}
         if msg_changed:
@@ -246,7 +336,36 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        return handler(self._prepare_model_request(request))
+        tid = resolve_active_haier_thread_id(runtime=getattr(request, "runtime", None))
+        ctx = bind_haier_thread_id(tid) if tid else nullcontext()
+        with ctx:
+            prepared = self._prepare_model_request(request)
+            model_label = _extract_model_label(prepared.model)
+            msg_count = len(prepared.messages or ())
+            tool_count = len(prepared.tools or ())
+            emit_live_log(
+                "llm",
+                f"请求模型 {model_label} (消息={msg_count}条, 可用工具={tool_count}个)",
+                thread_id=tid,
+            )
+            t0 = time.perf_counter()
+            try:
+                res = handler(prepared)
+            except BaseException as exc:
+                elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+                emit_live_log(
+                    "llm",
+                    f"模型调用异常 {model_label} -> {type(exc).__name__}: {sanitize_live_log_message(exc, max_chars=140)} ({elapsed_ms}ms)",
+                    thread_id=tid,
+                )
+                raise
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            emit_live_log(
+                "llm",
+                _summarize_model_call_result(model_label, res, elapsed_ms),
+                thread_id=tid,
+            )
+            return res
 
     @override
     async def awrap_model_call(
@@ -254,7 +373,36 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        return await handler(self._prepare_model_request(request))
+        tid = resolve_active_haier_thread_id(runtime=getattr(request, "runtime", None))
+        ctx = bind_haier_thread_id(tid) if tid else nullcontext()
+        with ctx:
+            prepared = self._prepare_model_request(request)
+            model_label = _extract_model_label(prepared.model)
+            msg_count = len(prepared.messages or ())
+            tool_count = len(prepared.tools or ())
+            emit_live_log(
+                "llm",
+                f"请求模型 {model_label} (消息={msg_count}条, 可用工具={tool_count}个)",
+                thread_id=tid,
+            )
+            t0 = time.perf_counter()
+            try:
+                res = await handler(prepared)
+            except BaseException as exc:
+                elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+                emit_live_log(
+                    "llm",
+                    f"模型调用异常 {model_label} -> {type(exc).__name__}: {sanitize_live_log_message(exc, max_chars=140)} ({elapsed_ms}ms)",
+                    thread_id=tid,
+                )
+                raise
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            emit_live_log(
+                "llm",
+                _summarize_model_call_result(model_label, res, elapsed_ms),
+                thread_id=tid,
+            )
+            return res
 
     @override
     def wrap_tool_call(
@@ -262,10 +410,62 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], ToolMessage | Command],
     ) -> ToolMessage | Command:
-        blocked = self._check_blocked_tool_call(request)
-        if blocked is not None:
-            return blocked
-        return handler(request)
+        tid = resolve_active_haier_thread_id(runtime=getattr(request, "runtime", None))
+        ctx = bind_haier_thread_id(tid) if tid else nullcontext()
+        tool_call = request.tool_call or {}
+        tool_name = str(tool_call.get("name") or "unknown_tool").strip() or "unknown_tool"
+        tool_call_id = str(tool_call.get("id") or "").strip() or None
+        compact_args = format_compact_tool_args(tool_call.get("args") or {}, max_chars=180)
+        should_log = tool_name != "ask_clarification"
+
+        with ctx:
+            if should_log:
+                emit_live_log(
+                    "tool",
+                    f"调用 {tool_name}({compact_args})",
+                    thread_id=tid,
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_name,
+                    phase="start",
+                )
+            blocked = self._check_blocked_tool_call(request)
+            if blocked is not None:
+                if should_log:
+                    emit_live_log(
+                        "tool",
+                        _summarize_tool_call_result(tool_name, blocked, 0),
+                        thread_id=tid,
+                        tool_call_id=tool_call_id,
+                        tool_name=tool_name,
+                        phase="end",
+                    )
+                return blocked
+            t0 = time.perf_counter()
+            try:
+                res = handler(request)
+            except BaseException as exc:
+                elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+                if should_log:
+                    emit_live_log(
+                        "tool",
+                        f"异常 {tool_name} -> {type(exc).__name__}: {sanitize_live_log_message(exc, max_chars=140)} ({elapsed_ms}ms)",
+                        thread_id=tid,
+                        tool_call_id=tool_call_id,
+                        tool_name=tool_name,
+                        phase="end",
+                    )
+                raise
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            if should_log:
+                emit_live_log(
+                    "tool",
+                    _summarize_tool_call_result(tool_name, res, elapsed_ms),
+                    thread_id=tid,
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_name,
+                    phase="end",
+                )
+            return res
 
     @override
     async def awrap_tool_call(
@@ -273,7 +473,59 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        blocked = self._check_blocked_tool_call(request)
-        if blocked is not None:
-            return blocked
-        return await handler(request)
+        tid = resolve_active_haier_thread_id(runtime=getattr(request, "runtime", None))
+        ctx = bind_haier_thread_id(tid) if tid else nullcontext()
+        tool_call = request.tool_call or {}
+        tool_name = str(tool_call.get("name") or "unknown_tool").strip() or "unknown_tool"
+        tool_call_id = str(tool_call.get("id") or "").strip() or None
+        compact_args = format_compact_tool_args(tool_call.get("args") or {}, max_chars=180)
+        should_log = tool_name != "ask_clarification"
+
+        with ctx:
+            if should_log:
+                emit_live_log(
+                    "tool",
+                    f"调用 {tool_name}({compact_args})",
+                    thread_id=tid,
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_name,
+                    phase="start",
+                )
+            blocked = self._check_blocked_tool_call(request)
+            if blocked is not None:
+                if should_log:
+                    emit_live_log(
+                        "tool",
+                        _summarize_tool_call_result(tool_name, blocked, 0),
+                        thread_id=tid,
+                        tool_call_id=tool_call_id,
+                        tool_name=tool_name,
+                        phase="end",
+                    )
+                return blocked
+            t0 = time.perf_counter()
+            try:
+                res = await handler(request)
+            except BaseException as exc:
+                elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+                if should_log:
+                    emit_live_log(
+                        "tool",
+                        f"异常 {tool_name} -> {type(exc).__name__}: {sanitize_live_log_message(exc, max_chars=140)} ({elapsed_ms}ms)",
+                        thread_id=tid,
+                        tool_call_id=tool_call_id,
+                        tool_name=tool_name,
+                        phase="end",
+                    )
+                raise
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            if should_log:
+                emit_live_log(
+                    "tool",
+                    _summarize_tool_call_result(tool_name, res, elapsed_ms),
+                    thread_id=tid,
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_name,
+                    phase="end",
+                )
+            return res

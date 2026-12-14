@@ -32,8 +32,8 @@ flowchart TB
         U1["授权战略客户经理 (User A)"]
         U2["决策领导层 (User B)"]
         CardAuth["Card 2.0 密码掩码与海尔 IAMA 认证卡 (仅本人可见)"]
-        CardRolling["实时滚动工作日志进度卡片 (MM:SS 步骤流 + 5s 心跳 + <=1 QPS 刷新)"]
-        CardReport["四模块商机研判终版报告卡片 (高危红头 + 口径说明 + 核验耗时摘要)"]
+        CardRolling["真实运行日志终端卡片 (ThreadExecutionLogBus + text 滚动窗口 + <=1 QPS 刷新)"]
+        CardReport["四模块商机研判终版报告卡片 (高危红头 + 口径说明 + 真实运行统计)"]
     end
 
     subgraph Ingress["飞书接入与安全网关层 (channels)"]
@@ -42,7 +42,7 @@ flowchart TB
         TokenGuard["PlaintextTokenGuard (正则拦截聊天框误发 JWT/Bearer 明文)"]
         FileShield["LocalFileShield (拦截本地附件消息 & 剥离富文本内嵌媒体)"]
         Router["TopicRouter (纯一话题一会话: feishu_thread_id / root_id / msg_id)"]
-        WorkLog["HaierRollingWorkLog (ChannelManager 流式工具事件状态机与脱敏节流器)"]
+        WorkLog["HaierRollingWorkLog (消费 ThreadExecutionLogBus 真实日志与 SSE 帧)"]
     end
 
     subgraph AuthVault["零持久化认证中心 (haier_crm)"]
@@ -342,26 +342,21 @@ sequenceDiagram
 
 ---
 
-## 7. 飞书实时滚动工作日志、流式报告平滑过渡与超长卡片无损分片
+## 7. 飞书真实运行日志实时流式终端（`ThreadExecutionLogBus`）与超长卡片无损分片
 
-战略商机综合研判需要串联「技能规范装载 -> 海尔政企 CRM-MCP 内部商机台账拉取 -> 五维中国大陆公开情报检索与权威网页正文提取 -> 风险定级与四大模块报告生成」，全程通常耗时 20～60 秒。为消除静态等待焦虑，系统在 `ChannelManager._handle_streaming_chat` 与 `FeishuChannel` / `feishu_haier.py` 之间实现了**端到端实时滚动工作日志（`HaierRollingWorkLog`）**：
+战略商机综合研判需要串联「模型推理 -> 技能规范读取 -> 海尔政企 CRM-MCP 内部台账请求 -> 多引擎中国大陆公开情报并发检索 -> 国内权威网页正文抓取 -> 四模块报告输出」。由于系统采用 `--workers 1` 单进程异步并发运行，我们在 `app.haier_crm.live_log`（`ThreadExecutionLogBus`）与 `ChannelManager._handle_streaming_chat` / `HaierRollingWorkLog` 之间构建了**按 `thread_id` 严格隔离的 100% 真实运行日志实时流式通道**（零预设模板话术）：
 
-1. **全生命周期四阶段实时滚动工作日志（`PATCH /open-apis/im/v1/messages/:message_id`）**：
-   - **阶段一：首帧即时响应（`t=00:00`）**：用户提问通过个人凭证门禁后，立即点亮原消息 `OK` 表情并在当前话题内创建 `update_multi: true` 共享进度卡片，首帧即展示结构化工作日志头：
-     - `⏳ **战略商机智能研判进行中 · 实时工作日志**`
-     - `> [00:00] 🚀 已接入独立话题会话，正在装载《战略用户商机智能分析》技能规范...`
-   - **阶段二：工具调用与返回实时滚动（最多展示最新 8 行，超长自动折叠）**：
-     - 实时消费 LangGraph `runs.stream` 的 `messages-tuple` / `messages` 与 `values` 当前轮次消息（按 `tool_call_id` 严格幂等去重，且支持流式空参数分片在收到完整参数后原地补全摘要；所有参数与返回摘要均强制经过 `redact_sensitive_text` 脱敏并截断至约 40 字符）：
-       - 技能规范与参考词库读取（`read_file` / `ls` / `glob` / `grep`）：`📖 正在读取商机研判技能规范与五维检索词库...` -> `✅ 商机研判技能规范与五维检索词库装载完成`
-       - 内部商机台账查询（`opportunity_mcp_query` / `opportunity_mcp_list_tools`）：`🏛️ 正在调用海尔政企 CRM-MCP 拉取内部商机台账（<商机ID/客户名摘要>）...` -> `✅ 政企 CRM-MCP 内部商机台账拉取完成（命中 N 条记录）`
-       - 中国大陆公开情报检索（`web_search`）：`🔍 正在检索国内大陆公开情报：「<检索关键词>」...` -> `✅ 国内公开情报检索完成（命中 N 条：<权威中文渠道摘要>）`
-       - 国内权威网站正文提取（`web_fetch`）：`🌐 正在读取国内权威网站正文（<站点域名>）...` -> `✅ 国内网站正文提取完成（<站点域名>）`
-   - **阶段三：慢调用与深度推理 5 秒温和心跳 + `<= 1 QPS` 安全限频**：
-     - 当大模型深度推理或慢速网络请求超过 **5 秒**无新流式事件到达时，后台协程计时器自动刷新温和状态行（如 `🧠 正在深度交叉核验内部台账与五维国内公开情报（⏱️ 已耗时 12s）...`），确保用户始终看到实时进展。
-     - 节流器将稳态卡片 `PATCH` 刷新间隔严格控制在 **`>= 1.0s`（即 `<= 1 QPS`）**，远低于飞书单条消息 `5 QPS` 的限流红线，并在周期内合并高频工具状态变更。
-   - **阶段四：报告流式输出过渡与终版报告净化定格**：
-     - 一旦 `DeepSeek-V4-Flash` 开始流式生成报告正文（`is_final=False`），卡片顶部自动收缩为最新 3 行紧凑工作日志（`⚡ **实时工作日志**（已完成 N 步 · 耗时 Xs）`），下方通过 `---` 分隔线实时流式呈现 `报告正文 ▉`。
-     - 当生成完毕（`is_final=True`）时，自动切换为纯净的四模块领导层研判报告卡片（移除过程日志干扰，仅在底部操作按钮上方保留单行核验轨迹摘要 `> ⏱️ 本次研判共执行 N 步内部 CRM 台账与国内公开情报核验，总耗时 Xs`），并点亮原消息 `DONE` 表情。
+1. **进程内按会话隔离的真实运行日志流（`ThreadExecutionLogBus` + `text` 终端滚动块）**：
+   - **真实技术日志采集源（全链路 `redact_sensitive_text` 强制脱敏）**：
+     - `[llm]`（`compliance_middleware.py`）：输出真实调用模型名称、上下文消息条数、真实推理耗时（`ms`）以及实际产出的 `tool_calls` 列表或正文字符数。
+     - `[tool]`（`compliance_middleware.py` & SSE 帧幂等融合）：输出真实工具名与紧凑脱敏 JSON 入参 `调用 <tool_name>(<json_args>)`，以及真实返回字符数与耗时 `返回 <tool_name> -> <N>字符 (<ms>ms)`（或真实异常信息）。
+     - `[mcp]`（`mcp_bridge.py`）：在工具执行过程中实时输出 `POST https://pregecrm.haier.net/crm-mcp-server/mcp` 连接握手、发现的远端工具与映射后 JSON 参数、以及真实响应状态、字节数、命中记录数与毫秒级延迟。
+     - `[cn_search]` / `[cn_fetch]`（`cn_web_tools.py`）：在单次检索工具内部各国内搜索引擎并发返回时，逐条实时输出 `请求 <引擎名> GET <url> -> HTTP <status> 原始命中=<N>条 (<ms>ms)`、境内外过滤统计与保留域名列表，以及网页抓取的真实 HTTP 状态码、识别出的字符编码（`UTF-8`/`GB18030`/`GBK`）、原始字节数、提取正文字符数与耗时。
+   - **飞书卡片 `text` 代码块动态滚动窗口与 `<= 1 QPS` 节流防抖**：
+     - **首帧即时响应**：通过鉴权门禁后立即在话题内创建 `🖥️ **Agent 实时运行日志**` 卡片，内嵌 `text` 代码块输出首行 `[HH:MM:SS] [agent] 已接收请求，正在启动会话并连接执行引擎...`。
+     - **工具执行期实时滚动（最新 12 行窗口）**：`ChannelManager._handle_streaming_chat` 在启动 `runs.stream(thread_id, ...)` 前订阅 `get_live_log_bus().subscribe(thread_id)`（并在 `finally` 中可靠解绑）；后台异步消费协程在工具尚未返回前即可毫秒级排空 `LiveLogEvent` 队列，按 `>= 1.0s` 最小间隔（`<= 1 QPS`，远低于飞书单消息 `PATCH` 5 QPS 限流红线）原地刷新 `text` 代码块中的最新 **12** 条真实日志（卡片标题同步展示 `已输出 N 条日志`）。
+     - **报告流式生成过渡（顶部紧凑 5 行窗口）**：当模型开始流式输出报告正文（`is_final=False`）时，卡片顶部自动保留最新 **5** 条真实运行日志代码块（`🖥️ **Agent 实时运行日志**（已输出 N 条日志 · 耗时 X.Xs）`），下方经 `---` 分隔线实时流式展示 `报告正文 ▉`。
+     - **终版报告定格（`is_final=True`）**：切换为纯净的四模块领导层研判报告卡片，并在底部操作按钮上方附真实运行统计 `> ⏱️ 运行统计：共输出 N 条真实执行日志，总耗时 X.Xs`，同时点亮原消息 `DONE` 表情。
 2. **高危信号顶部强制高亮提醒（`SKILL.md` 第五章第 3 条）**：
    - 卡片渲染器检测输出报告是否触发非否定语义的高危信号（如：**竞品已锁单**、**关键决策人离职/被查**、**预算取消**）。一旦命中，自动将报告卡片 `header.template` 切换为醒目的 `"red"`（未命中高危则为 `"blue"`）。
 3. **24KB/30KB 卡片体积安全分片与 `口径说明` 完整性保护（防 `230025` 报错）**：
@@ -396,30 +391,31 @@ sequenceDiagram
     │           └── references/search-keywords.md # 五维外部公开情报关键词族与高/中/低可信度规则
     └── backend/
         ├── app/
-        │   ├── haier_crm/                     # 【模块组 A：零持久化凭证中心、MCP 动态桥接、国内情报工具与合规中间件】
-        │   │   ├── __init__.py                # 统一导出共享安全、认证与国内联网检索契约
+        │   ├── haier_crm/                     # 【模块组 A：零持久化凭证中心、真实运行日志总线、MCP 桥接、国内情报与合规】
+        │   │   ├── __init__.py                # 统一导出共享安全、认证、真实日志总线与国内联网检索契约
         │   │   ├── secret.py                  # SecretToken 禁序列化封装 + SensitiveTokenRedactionFilter 全局日志脱敏
         │   │   ├── vault.py                   # InMemoryTokenVault (绑定 feishu_open_id 与 JWT exp/TTL) + PendingQueryStore
+        │   │   ├── live_log.py                # ThreadExecutionLogBus (按 thread_id 隔离的跨线程安全真实运行日志事件队列)
         │   │   ├── provider.py                # HaierTokenProvider (海尔 IAMA 单点登录 + 部署网卡 IP 自适应 + 卡片直填兜底)
         │   │   ├── auth_router.py             # 内存签名票据与请求 Host 自适应认证路由 (/api/haier-auth/login & /callback)
-        │   │   ├── mcp_bridge.py              # 按调用者实时注入 Bearer 头连接海尔 Streamable-HTTP MCP
-        │   │   ├── cn_web_tools.py            # 中国大陆境内公开情报多引擎直连检索 (cn_web_search_tool) 与正文提取 (cn_web_fetch_tool)
-        │   │   ├── compliance_middleware.py   # HaierComplianceMiddleware (阻断本地上传文件并强化中国大陆公开权威信源约束)
+        │   │   ├── mcp_bridge.py              # 按调用者实时注入 Bearer 头连接海尔 Streamable-HTTP MCP 并推送 [mcp] 真实日志
+        │   │   ├── cn_web_tools.py            # 中国大陆境内公开情报直连检索/正文提取并推送 [cn_search]/[cn_fetch] 真实日志
+        │   │   ├── compliance_middleware.py   # HaierComplianceMiddleware (本地上传文件封锁、绑定 thread_id 并推送 [llm]/[tool] 日志)
         │   │   └── llm.py                     # 海尔 AI 模型网关 (DeepSeek-V4-Flash) 环境变量感知封装
-        │   └── channels/                      # 【模块组 B：飞书原生长连接通道、实时滚动工作日志与 Card 2.0 交互层】
+        │   └── channels/                      # 【模块组 B：飞书原生长连接通道、真实运行日志终端渲染与 Card 2.0 交互层】
         │       ├── commands.py                # 拦截 /new(引导创建新话题)，支持 /auth(绑定凭证)、/logout(注销凭证)、/status(状态)、/help(帮助)
-        │       ├── manager.py                 # ChannelManager 流式运行编排：消费工具调用/完成事件、5s 心跳与 <=1 QPS 滚动日志推送
-        │       ├── feishu_haier.py            # HaierRollingWorkLog 滚动日志状态机、LocalFileShield、Card 2.0 认证卡、高危红头与口径无损分片
+        │       ├── manager.py                 # ChannelManager 流式运行编排：订阅 ThreadExecutionLogBus 队列与 <=1 QPS 实时推送
+        │       ├── feishu_haier.py            # HaierRollingWorkLog 真实终端日志汇聚器、LocalFileShield、Card 2.0 认证卡与高危红头分片
         │       └── feishu.py                  # FeishuChannel 核心：bot/v3/info 自发现、全渠道一话题一会话路由、open_haier_auth 与网页回调续跑编排
         └── tests/
-            └── haier_crm/                     # 【模块组 C：安全红线、国内情报过滤、实时滚动工作日志与飞书全链路测试套件】
-                └── test_*.py                  # 覆盖零落盘脱敏、MCP 多人凭证隔离、海外站点拦截、滚动工作日志节流与全栈简中校验
+            └── haier_crm/                     # 【模块组 C：安全红线、国内情报过滤、真实运行日志流与飞书全链路测试套件】
+                └── test_*.py                  # 覆盖零落盘脱敏、MCP 多人凭证隔离、海外站点拦截、真实日志按线程隔离滚动与全栈简中校验
 ```
 
 ### 8.2 模块边界职责矩阵
 
 | 模块分组 | 代码路径边界 | 核心职责与安全合规验收项 |
 | :--- | :--- | :--- |
-| **海尔认证、MCP 与国内情报层** | `deer-flow/backend/app/haier_crm/**`<br>`deer-flow/config.yaml`<br>`deer-flow/extensions_config.json`<br>`deer-flow/skills/public/**` | 1. 维护纯内存态 `InMemoryTokenVault`、`SecretToken` 反序列化锁死与全量密钥日志脱敏。<br>2. 每次调用 `https://pregecrm.haier.net/crm-mcp-server/mcp` 时按 `runtime.context["channel_user_id"]` 动态取票注入 `Authorization: Bearer <token>`，自动处理 `401`/`UNAUTHORIZED` 与 `403`。<br>3. 通过 `cn_web_tools.py` 直连检索与抓取中国大陆境内公开权威网站（硬性过滤海外站点、防 SSRF、兼容 `UTF-8`/`GB18030` 解码并自动标注中文渠道名与可信度），配合 `HaierComplianceMiddleware` 阻断本地上传文件读取。 |
-| **飞书原生接入、实时工作日志与卡片交互层** | `deer-flow/backend/app/channels/manager.py`<br>`deer-flow/backend/app/channels/feishu_haier.py`<br>`deer-flow/backend/app/channels/feishu.py`<br>`deer-flow/backend/app/channels/commands.py`<br>`docs/architecture.md`<br>`docs/feishu-bot-setup-guide.md` | 1. 启动期安装日志脱敏并自发现 `bot_open_id`，强制群聊 `@机器人` 过滤与全渠道纯「一话题一会话」路由隔离。<br>2. 执行 `PlaintextTokenGuard` 与 `LocalFileShield`（拒绝下载附件、剥离富文本内嵌图片）。<br>3. 推送群内“仅对你可见”Card 2.0 专属认证卡并在提交后销毁与自动续跑；在研判全流程提供 `[MM:SS]` 实时滚动工作日志（5 秒心跳、`<= 1 QPS` 安全限频、正文流式过渡）以及高危红头预警与 `> **口径说明：**` 无损分片。 |
-| **安全与端到端质量验证层** | `deer-flow/backend/tests/haier_crm/**` | 通过自动化测试严格验证：全盘零明文凭证残留、同话题多用户并发调用 MCP 零串票、四层本地文件屏蔽、中国大陆公开情报检索与海外站点硬拦截、飞书实时滚动工作日志闭环及 100% 简体中文规范。 |
+| **海尔认证、真实日志总线、MCP 与国内情报层** | `deer-flow/backend/app/haier_crm/**`<br>`deer-flow/config.yaml`<br>`deer-flow/extensions_config.json`<br>`deer-flow/skills/public/**` | 1. 维护纯内存态 `InMemoryTokenVault`、`SecretToken` 反序列化锁死与全量密钥日志脱敏。<br>2. 维护按 `thread_id` 隔离的 `ThreadExecutionLogBus`（`live_log.py`），在 `[llm]`、`[tool]`、`[mcp]`、`[cn_search]`、`[cn_fetch]` 各子步骤实时发射带真实参数、状态码、字节数与毫秒耗时的脱敏执行日志。<br>3. 按 `runtime.context["channel_user_id"]` 动态取票调用海尔政企 CRM MCP；通过 `cn_web_tools.py` 直连检索与抓取中国大陆境内公开权威网站（硬过滤海外站点、防 SSRF、兼容 `UTF-8`/`GB18030` 解码）。 |
+| **飞书原生接入、真实终端日志与卡片交互层** | `deer-flow/backend/app/channels/manager.py`<br>`deer-flow/backend/app/channels/feishu_haier.py`<br>`deer-flow/backend/app/channels/feishu.py`<br>`deer-flow/backend/app/channels/commands.py`<br>`docs/architecture.md`<br>`docs/feishu-bot-setup-guide.md` | 1. 启动期安装日志脱敏并自发现 `bot_open_id`，强制群聊 `@机器人` 过滤与全渠道纯「一话题一会话」路由隔离。<br>2. 执行 `PlaintextTokenGuard` 与 `LocalFileShield`（拒绝下载附件、剥离富文本内嵌图片）。<br>3. 推送群内“仅对你可见”Card 2.0 专属认证卡并在提交后销毁与自动续跑；订阅 `ThreadExecutionLogBus` 在工具执行期以 `<= 1 QPS` 实时刷新 `text` 代码块真实运行日志（最新 12 行，正文流式期顶部最新 5 行），支持高危红头预警与 `> **口径说明：**` 无损分片。 |
+| **安全与端到端质量验证层** | `deer-flow/backend/tests/haier_crm/**` | 通过自动化测试严格验证：全盘零明文凭证残留、同话题多用户并发调用 MCP 零串票、四层本地文件屏蔽、中国大陆公开情报检索与海外站点硬拦截、真实运行日志流零预设话术及按会话隔离、以及 100% 简体中文规范。 |

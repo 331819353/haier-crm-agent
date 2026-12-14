@@ -296,7 +296,7 @@ def _card_text_budget() -> int:
         chat_type="group",
         topic_id="om_" + "x" * 40,
         show_reauth_button=True,
-        execution_trace_summary="> ⏱️ 本次研判共执行 99 步内部 CRM 台账与国内公开情报核验，总耗时 999s",
+        execution_trace_summary="> ⏱️ 运行统计：共输出 999 条真实执行日志，总耗时 999.9s",
     )
     return FEISHU_CARD_MAX_BYTES - _card_text_bytes(wrapper_sample)
 

@@ -3699,9 +3699,13 @@ class ChannelManager:
         rolling_log_active = explicit_rolling_log
         published_streaming_answer_phase = False
         pending_dirty_display: str | None = None
-        last_stream_frame_at = time.monotonic()
-        last_heartbeat_at = last_stream_frame_at
         stream_finished = False
+        live_log_bus = _feishu_haier.haier_get_live_log_bus() if rolling_log is not None else None
+        live_log_queue: asyncio.Queue[Any] | None = (
+            live_log_bus.subscribe(thread_id)
+            if (live_log_bus is not None and hasattr(live_log_bus, "subscribe"))
+            else None
+        )
 
         def _rolling_log_min_interval() -> float:
             patch_min = float(_feishu_haier.ROLLING_LOG_PATCH_MIN_INTERVAL_SECONDS)
@@ -3709,6 +3713,22 @@ class ChannelManager:
             if stream_min < 1.0 or patch_min < 1.0:
                 return max(0.0, min(stream_min, patch_min))
             return max(stream_min, patch_min)
+
+        def _drain_pending_live_log_queue() -> bool:
+            nonlocal rolling_log_active
+            if live_log_queue is None or rolling_log is None:
+                return False
+            drained = False
+            while True:
+                try:
+                    item = live_log_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if rolling_log.ingest_live_log_event(item):
+                    drained = True
+            if drained:
+                rolling_log_active = True
+            return drained
 
         async def _publish_streaming_frame(display_text: str, now_ts: float) -> None:
             nonlocal last_published_display, last_published_text, last_published_len, last_publish_at, pending_dirty_display, published_streaming_answer_phase
@@ -3733,24 +3753,36 @@ class ChannelManager:
             if latest_text:
                 published_streaming_answer_phase = True
 
-        async def _rolling_log_ticker() -> None:
-            nonlocal rolling_log_active, last_heartbeat_at, pending_dirty_display
+        async def _live_log_consumer() -> None:
+            nonlocal rolling_log_active, pending_dirty_display
             assert rolling_log is not None
             while not stream_finished and stream_error is None:
-                hb_interval = max(0.02, float(_feishu_haier.ROLLING_LOG_HEARTBEAT_INTERVAL_SECONDS))
-                sleep_step = min(0.25, max(0.02, hb_interval / 4.0))
-                await asyncio.sleep(sleep_step)
+                min_interval = _rolling_log_min_interval()
+                has_dirty = pending_dirty_display is not None and pending_dirty_display != last_published_display
+                if live_log_queue is not None:
+                    wait_sec = max(0.01, min_interval - (time.monotonic() - last_publish_at)) if has_dirty else 0.5
+                    try:
+                        first_item = await asyncio.wait_for(live_log_queue.get(), timeout=wait_sec)
+                    except TimeoutError:
+                        first_item = None
+                    changed = False
+                    if first_item is not None and rolling_log.ingest_live_log_event(first_item):
+                        changed = True
+                        rolling_log_active = True
+                    if _drain_pending_live_log_queue():
+                        changed = True
+                    if changed:
+                        candidate = rolling_log.render_card_markdown(latest_text, now=time.monotonic())
+                        if candidate != last_published_display:
+                            pending_dirty_display = candidate
+                else:
+                    sleep_step = min(0.25, max(0.02, min_interval if min_interval > 0 else 0.05))
+                    await asyncio.sleep(sleep_step)
+
                 if stream_finished or stream_error is not None:
                     break
                 now_ts = time.monotonic()
                 min_interval = _rolling_log_min_interval()
-                if now_ts - last_stream_frame_at >= hb_interval and now_ts - last_heartbeat_at >= hb_interval:
-                    if rolling_log.record_heartbeat(now=now_ts):
-                        rolling_log_active = True
-                        last_heartbeat_at = now_ts
-                        candidate = rolling_log.render_card_markdown(latest_text, now=now_ts)
-                        if candidate != last_published_display:
-                            pending_dirty_display = candidate
                 if (
                     pending_dirty_display is not None
                     and pending_dirty_display != last_published_display
@@ -3770,9 +3802,9 @@ class ChannelManager:
         if request_headers := _run_request_headers(msg, idempotency_key):
             stream_kwargs["headers"] = request_headers
 
-        rolling_ticker_task: asyncio.Task[None] | None = None
+        rolling_consumer_task: asyncio.Task[None] | None = None
         if rolling_log is not None:
-            rolling_ticker_task = asyncio.create_task(_rolling_log_ticker())
+            rolling_consumer_task = asyncio.create_task(_live_log_consumer())
 
         _note_run_requested()
         try:
@@ -3784,11 +3816,9 @@ class ChannelManager:
                 # Any frame proves the Gateway admitted the run.
                 _note_run_confirmed()
                 now_ts = time.monotonic()
-                last_stream_frame_at = now_ts
-                last_heartbeat_at = now_ts
                 event = getattr(chunk, "event", "")
                 data = getattr(chunk, "data", None)
-                log_changed = False
+                log_changed = _drain_pending_live_log_queue()
                 is_clarification_frame = False
 
                 if event in MESSAGE_STREAM_EVENTS:
@@ -3859,7 +3889,17 @@ class ChannelManager:
 
                 await _publish_streaming_frame(latest_text + " ▉", now)
 
+            await asyncio.sleep(0)
             stream_finished = True
+            if rolling_consumer_task is not None:
+                rolling_consumer_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await rolling_consumer_task
+                rolling_consumer_task = None
+            if _drain_pending_live_log_queue() and rolling_log is not None:
+                candidate = rolling_log.render_card_markdown(latest_text, now=time.monotonic())
+                if candidate != last_published_display:
+                    pending_dirty_display = candidate
             if (
                 rolling_log is not None
                 and rolling_log_active
@@ -3885,10 +3925,13 @@ class ChannelManager:
                 pin_recovery_text = pin_recovery.text if pin_recovery else None
         finally:
             stream_finished = True
-            if rolling_ticker_task is not None:
-                rolling_ticker_task.cancel()
+            if rolling_consumer_task is not None:
+                rolling_consumer_task.cancel()
                 with suppress(asyncio.CancelledError):
-                    await rolling_ticker_task
+                    await rolling_consumer_task
+            if live_log_bus is not None and live_log_queue is not None and hasattr(live_log_bus, "unsubscribe"):
+                with suppress(Exception):
+                    live_log_bus.unsubscribe(thread_id, live_log_queue)
             if stream_error is not None:
                 _note_run_error(stream_error)
             if replay_gap and last_values is None and not latest_text and stream_error is None:
