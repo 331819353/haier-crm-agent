@@ -504,7 +504,7 @@ async def haier_auth_login(
     provider = get_token_provider()
     # 权威优先：仅当配置了「显式具体」公共基地址（非空、非 auto、非回环）时，一律以其
     # 为准，绝不从请求头 Host / X-Forwarded-Host 推导，避免用户经由 VPN / 反向代理 /
-    # 旧书签等入口访问时 redirect_uri 被污染成不可达地址（如 192.168.110.190）。
+    # 旧书签等入口访问时 redirect_uri 被污染成不可达地址（如 192.0.2.10）。
     # 若配置为 "auto" 或完全未配置，则保留按实际请求源推导的灵活语义。
     effective_redirect_uri = ""
     if _has_explicit_fixed_public_base():

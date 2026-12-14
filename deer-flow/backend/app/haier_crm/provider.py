@@ -411,7 +411,7 @@ def resolve_public_base_url(
     *,
     default_auto: bool = False,
 ) -> str:
-    """解析网关对外公共基地址（如 ``http://192.168.110.190:8001``）。
+    """解析网关对外公共基地址（如 ``http://192.0.2.10:8001``）。
 
     - 若调用方通过 Python 参数显式传入非空 *explicit_public_base_url*：除 ``"auto"`` 外原样尊重该显式值，
       以保证单元测试夹具的确定性。

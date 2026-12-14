@@ -102,15 +102,21 @@ chmod 600 .env
 # 编辑 .env 填入 FEISHU_APP_ID、FEISHU_APP_SECRET、AI_API_KEY 以及 HAIER_IAM_CLIENT_ID / HAIER_IAM_CLIENT_SECRET
 ```
 
-### 2. 一键启动服务
+### 2. 一键启动、状态检查与停止服务
 
 ```bash
 ./start.sh
 # 开发热重载模式：
 # ./start.sh --dev
+# 查看本机是否有正在运行的实例：
+# ./start.sh --status
+# 停止本机所有网关与飞书长连接进程：
+# ./start.sh --stop
 ```
 
 > **说明**：`start.sh` 固定使用 `--workers 1` 单进程异步协程并发模式启动，确保飞书卡片交互回调、`/api/haier-auth/*` 海尔 IAMA 回调与 MCP 工具调用共享同一进程内存内的零落盘 `InMemoryTokenVault`。
+>
+> ⚠️ **关键部署提示（严禁同一 `FEISHU_APP_ID` 多机同时在线）**：飞书 WebSocket 长连接集群（`wss://msg-frontier.feishu.cn`）会对共用同一个 `FEISHU_APP_ID` 的所有在线客户端实例执行**随机/轮询负载均衡分流**。若远程服务器与本地开发机使用同一 `FEISHU_APP_ID` 同时运行 `./start.sh`，约一半飞书消息与卡片点击会被分发至本地开发机（导致弹出的认证链接指向本地局域网 IP 而使远程用户跳转失败）。**远程部署运行时，请务必在本地开发机执行 `./start.sh --stop` 关闭本地实例（或为本地联调单独创建测试飞书应用 `FEISHU_APP_ID`），并在远程服务器 `.env` 中显式配置 `HAIER_AUTH_PUBLIC_BASE_URL=http(s)://<远程域名或服务器可达IP:端口>`。**
 
 ### 3. 飞书交互指令与按钮一览
 
