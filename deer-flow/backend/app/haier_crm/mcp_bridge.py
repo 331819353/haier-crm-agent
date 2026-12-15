@@ -529,6 +529,17 @@ async def call_haier_crm_mcp(
 ) -> str:
     """以当前发言人内存凭证执行海尔政企 CRM Streamable-HTTP MCP 工具查询。"""
     tid = resolve_active_haier_thread_id(runtime=runtime)
+    base_crm_meta: dict[str, Any] = {
+        k: v
+        for k, v in {
+            "opportunity_id": opportunity_id,
+            "customer_name": customer_name,
+            "credit_code": credit_code,
+            "query": query,
+            "arguments": dict(arguments) if isinstance(arguments, Mapping) else None,
+        }.items()
+        if v is not None and v != "" and v != {}
+    }
     try:
         open_id, secret = _resolve_sender_secret(runtime)
     except HaierMCPAuthError as err:
@@ -536,6 +547,7 @@ async def call_haier_crm_mcp(
             "mcp",
             f"鉴权拦截 -> HTTP {err.status_code} 未找到当前发言人有效内存凭证",
             thread_id=tid,
+            meta={**base_crm_meta, "status_code": err.status_code, "is_error": True},
         )
         if raise_on_auth_error:
             raise
@@ -545,7 +557,7 @@ async def call_haier_crm_mcp(
     auth = _PerCallBearerAuth(secret)
     timeout = httpx.Timeout(30.0, read=120.0)
     t0 = time.perf_counter()
-    emit_live_log("mcp", f"连接 POST {url} (initialize + tools/list)", thread_id=tid)
+    emit_live_log("mcp", f"连接 POST {url} (initialize + tools/list)", thread_id=tid, meta=base_crm_meta)
 
     try:
         async with _build_http_client(auth, timeout) as http_client:
@@ -565,10 +577,12 @@ async def call_haier_crm_mcp(
                         extra_arguments=arguments,
                     )
                     args_json = format_compact_tool_args(call_args, max_chars=200)
+                    call_meta = {**base_crm_meta, "arguments": dict(call_args) if isinstance(call_args, Mapping) else None}
                     emit_live_log(
                         "mcp",
                         f"发现远端工具={discovered_names} ({handshake_ms}ms) -> 调用远端 {selected_name}({args_json})",
                         thread_id=tid,
+                        meta=call_meta,
                     )
                     t_call = time.perf_counter()
                     result = await session.call_tool(selected_name, call_args)
@@ -605,6 +619,7 @@ async def call_haier_crm_mcp(
                             "mcp",
                             f"响应 {selected_name} -> 状态=error 字节={raw_byte_count}B ({call_ms}ms) {err_snippet}",
                             thread_id=tid,
+                            meta={**call_meta, "is_error": True},
                         )
                     else:
                         rec_count = _count_mcp_result_records(parts, result)
@@ -612,6 +627,7 @@ async def call_haier_crm_mcp(
                             "mcp",
                             f"响应 {selected_name} -> 状态=ok 字节={raw_byte_count}B 记录={rec_count}条 ({call_ms}ms)",
                             thread_id=tid,
+                            meta={**call_meta, "record_count": rec_count, "is_error": False},
                         )
                     return _format_mcp_call_result(result, tool_name=selected_name)
     except HaierMCPAuthError as auth_err:

@@ -180,7 +180,7 @@ class HaierTokenProvider(Protocol):
 1. **按会话场景精准投递个人专属认证卡片**：
    - **普通群聊（`chat_type == "group"`，主路径）**：调用 `POST /open-apis/ephemeral/v1/send`，传入 `chat_id` 与当前触发者 `open_id`。飞书客户端直接在群聊内弹出顶部标有**「仅对你可见」**的专属认证卡片（包含 `[🔐 点击进行海尔认证]` 链接按钮（若配置）+ 密码掩码输入框 + 提交按钮），群内领导及其他成员完全不可见。
    - **群聊按钮触发与话题群自动降级（`action: "open_haier_auth"`）**：
-     - 当话题群（Topic Group）不支持 `/ephemeral/v1/send` 时，系统自动通过一对一私聊（`receive_id_type="open_id"`）向当前发言人推送专属认证卡片，并在群话题内回复附带 **`[🔐 点击进行海尔认证（仅本人可见）]`** 按钮的提示卡片（状态卡、帮助卡与报告卡底部亦常驻该按钮）。
+     - 当话题群（Topic Group）不支持 `/ephemeral/v1/send` 时，系统自动通过一对一私聊（`receive_id_type="open_id"`）向当前发言人推送专属认证卡片，并在群话题内回复附带 **`[🔐 点击进行海尔认证（仅本人可见）]`** 按钮的提示卡片（研判报告卡、状态卡与帮助卡底部不再冗余挂载认证或注销按钮）。
      - 群内**任何成员**点击 **`[🔐 点击进行海尔认证（仅本人可见）]`** 时，`card.action.trigger` 回调读取点击者自身的 `operator.open_id`，向点击者返回专属 Toast（`已为您开启专属认证卡片，仅您本人可见`），并仅向该 `operator.open_id` 推送临时认证卡片（不支持时自动发至该点击者一对一私聊），提交后严格写入 `InMemoryTokenVault[operator.open_id]` 并自动续跑其本人挂起的查询。
    - **单聊（`chat_type == "p2p"`）**：直接在单聊中发送 Card 2.0 专属认证表单卡片，提交后原地替换为无输入框的脱敏状态卡。
 2. **Card Schema 2.0 密码掩码表单结构**（注意：飞书 Card 2.0 强制要求 `"update_multi": true`，按钮回调需声明 `behaviors`）：
@@ -245,12 +245,10 @@ class HaierTokenProvider(Protocol):
    - `on_card_action_trigger` 收到 `action == "submit_haier_token"` 时：
      - **校验操作者一致性**：直接以飞书服务端签发回调中的 `operator_open_id = data.event.operator.open_id` 作为 `InMemoryTokenVault` 的唯一主键（杜绝伪造他人 `open_id`）。
      - **提取并归一化 Token**：从 `data.event.action.form_value["haier_sso_token"]` 读取文本，自动剥离首尾空白及可选的 `"Bearer "` 前缀；拒绝空串或包含非法控制字符的输入。
-     - **JWT `exp` 自解析与双重 TTL 钳制**：若 Token 符合三段式 JWT 格式，仅在内存中 Base64URL 解码第二段 Payload 提取 `exp` 时间戳（不记录任何 Payload 字段）；若 `exp <= now + 30s` 直接返回 Toast 报错「该 Token 已过期，请重新获取」。有效有效期计算公式为：
-       $$\text{expires\_at} = \min\big(\text{jwt\_exp} - 60,\; \text{now} + \text{TOKEN\_MAX\_TTL (8h)}\big)$$
-       若为非 JWT 不透明 Token，则采用默认内存存活期 `TOKEN_DEFAULT_TTL = 2h`。后台定时清理协程每 60 秒扫描并物理删除已过期条目。
+     - **JWT `exp` 自解析与 20 小时存活期保护**：通过海尔 IAM 授权换取或静默换票的个人凭证在进程内存中默认保存 **20 小时**（`DEFAULT_TOKEN_TTL_SECONDS = MAX_TOKEN_TTL_SECONDS = 72000`，当远端返回 HTTP 401 时立即自动吊销）；手动提交的卡片凭证自动校验过期时间并受 `TOKEN_MAX_TTL (20h)` 上限保护。后台定时清理扫描并物理删除已过期条目。
      - **阅后即焚销毁表单**：
        - 若为群聊临时卡片（`is_ephemeral == True`），异步调用 `POST /open-apis/ephemeral/v1/delete`（传入 `data.event.context.open_message_id`）彻底从群界面抹除该临时卡片，同时在回调返回值 `P2CardActionTriggerResponse` 中返回成功 Toast。
-       - 若为单聊卡片，通过 `P2CardActionTriggerResponse` 的 `card` 字段**原地替换**卡片内容为无输入框的「✅ 凭证已激活（内存态有效至 HH:MM）+ `[🔒 立即注销 (/logout)]` 按钮」，确保聊天界面不残留表单。
+       - 若为单聊卡片，通过 `P2CardActionTriggerResponse` 的 `card` 字段**原地替换**卡片内容为无输入框、无冗余底部按钮的「✅ 凭证已激活」脱敏卡片，确保聊天界面不残留表单。
      - **挂起任务无缝续跑**：若 `pending_request_id` 命中 `PendingQueryStore`（10 分钟存活期），立即在后台协程唤醒刚才因缺票暂停的商机分析请求，用户无需二次输入查询指令。
 4. **运行时 401/403 自动熔断重认证**：
    - 若海尔 CRM MCP 返回 HTTP `401 Unauthorized` 或 `403 Forbidden`，MCP 注入层抛出专用异常 `HaierMCPAuthError(status_code)`：
@@ -267,7 +265,7 @@ class HaierTokenProvider(Protocol):
 
 1. **每一个话题为一个独立新会话**：无论是飞书话题群中的独立话题（`feishu_thread_id = omt_xxx`），还是普通群聊或单聊中发送顶层新消息后由机器人通过 `reply_in_thread=True` 自动开启的新话题（`root_id = top_level_msg_id`），**每一个话题均唯一绑定一个独立的 DeerFlow `thread_id`**，不同商机话题之间零上下文串扰。
 2. **每个用户均可创建话题**：任何授权客户经理或决策领导均可在话题群直接创建新话题并 `@机器人`，或在普通群/单聊顶层发送新消息来开启全新的商机研判会话。
-3. **同一个话题下支持多用户协同交互**：客户经理发起某战略客户商机话题后，多位战区领导、行业专家均可进入该话题内 `@机器人` 共同追问（自动命中同一 `topic_id` 并复用同一个 DeerFlow `thread_id` 分析上下文）。
+3. **同一个话题内 `@机器人` 属于同一会话连续追问**：客户经理首次 `@机器人` 开启某战略客户商机话题（或在中途已有话题内首次 `@机器人`）后，系统通过双向话题锚点（`omt_xxx` / `root_id` / `msg_id` / `reply_card_id`）绑定会话；此后多位战区领导、行业专家进入该话题内继续 **`@机器人` 提问**，均 100% 命中同一 `topic_id` 并复用同一个 DeerFlow `thread_id` 分析上下文（群内及话题内未 `@机器人` 的同事间讨论一律静默忽略，严守 6 项最小飞书权限）。
 4. **不再支持指令或按钮新建/重置会话**：系统已移除报告与帮助卡片上的新建会话按钮，并在通道入口拦截 `/new`、`/reset`、`新建会话`、`新商机` 等历史口令（绝不重置或换绑当前话题会话），统一返回简体中文引导提示引导用户直接**创建新话题**开启新会话。
 
 | 维度 | 作用域主键（Key） | 生命周期与隔离语义 |
@@ -298,11 +296,11 @@ sequenceDiagram
     Bot->>DF: channel_user_id="ou_aaa", run(df_sess_01, "分析商机 SJ2026001")
     DF->>Vault: 按 ou_aaa 读取个人凭证调用海尔 CRM MCP + 五维外部检索
     DF-->>Bot: 返回四模块标准研判报告 (含口径说明)
-    Bot->>FS: PatchMessage 渲染完整报告卡 (底部仅含专属认证与注销凭证按钮)
+    Bot->>FS: PatchMessage 渲染完整报告卡 (附业务数据核验摘要，无底部冗余按钮)
 
-    VP->>FS: 在话题 1 内协同追问 (root_id=om_100): "@机器人 细化一下高层拜访资源建议"
-    FS->>Bot: im.message.receive_v1 (sender=ou_bbb, root_id="om_100")
-    Bot->>Bot: 命中话题 1 (topic_id=om_100) -> 共享复用 df_sess_01
+    VP->>FS: 在话题 1 内 @机器人 继续追问 (thread_id=omt_xxx / root_id=om_100): "@机器人 细化一下高层拜访资源建议"
+    FS->>Bot: im.message.receive_v1 (sender=ou_bbb, thread_id="omt_xxx")
+    Bot->>Bot: 双向话题锚点命中话题 1 -> 共享复用同一会话 df_sess_01
     Bot->>DF: channel_user_id="ou_bbb", run(df_sess_01, "细化一下高层拜访资源建议")
     Note over DF,Vault: 严格校验并使用 Vault["ou_bbb"]，绝不借用 ou_aaa 的凭证！
     DF-->>Bot: 返回针对性追问建议
@@ -356,13 +354,13 @@ sequenceDiagram
      - 飞书 `im.v1.message.patch` 严格要求首次创建的进度卡片与后续更新卡片保持相同 Schema 版本。系统在运行期（`is_final=False`）统一通过 `build_haier_streaming_card_v2` 构建 `"schema": "2.0"` 卡片（头部 `⏳ 海尔政企战略商机智能研判 · 实时执行中` + `实时流式` 胶囊标签，`config.update_multi=True`）。
      - **工具执行期实时滚动（最新 12 行窗口）**：`ChannelManager._handle_streaming_chat` 订阅 `get_live_log_bus().subscribe(thread_id)`，按 `>= 1.0s` 最小间隔（`<= 1 QPS`）原地刷新 `text` 代码块中的最新 **12** 条真实日志（流式未闭合代码围栏自动补齐闭合）。
      - **报告流式生成过渡（顶部紧凑 5 行窗口）**：当模型开始流式输出报告正文时，顶部保留最新 **5** 条真实日志代码块，下方实时编译已完成的标题、表格与标注面板，并对流式末尾尚未敲完的 `| ---` 半截表头平滑过渡展示表头预览，绝不闪烁裸 `|---|---|` 源码。
-     - **终版报告定格（`is_final=True`）**：原地平滑切换为完整的四模块 Card Schema 2.0 可视化研判报告卡片，底部附脱敏运行统计面板与快捷认证/注销按钮，同时点亮原消息 `DONE` 表情。
+     - **终版报告定格（`is_final=True`）**：原地平滑切换为完整的四模块 Card Schema 2.0 可视化研判报告卡片，底部仅附业务可读的「本次研判数据核验摘要」标注面板（已移除无意义的认证与注销按钮），同时点亮原消息 `DONE` 表情。
 2. **GFM Markdown -> 飞书 Card Schema 2.0 可视化 AST 编译器（`compile_markdown_to_feishu_v2_elements`）**：
    - **顶部冗余总标题剥离、主体副标题与彩色定级胶囊（`header.subtitle` & `header.text_tag_list`）**：自动识别并剥离与卡片头部重复的首行 `# <客户名> 战略商机智能研判报告` 标题，提取客户主体填入 `header.subtitle`；自动识别四档官方商机定级（`战略深耕` 蓝、`重点跟进` 青、`长期培育` 浅蓝、`审慎控制投入` 橙）及风险状态（`高危风险预警` 红 / `风险可控` 绿），渲染为直观的卡片头部彩色胶囊标签；命中非否定高危信号（`竞品已锁单`、`关键决策人离职/被查`、`预算取消`）时自动将 `header.template` 切换为醒目的 `"red"`。
    - **多级标题与分隔线视觉归一化**：一至三级章节标题前自动插入原生 `{"tag": "hr"}` 分隔线（首元素除外），统一编译为飞书 Card 2.0 原生 `## 📌 ...` / `## 🔹 ...` 视觉标题；飞书卡片不支持的四至六级深层子标题（`####`～`######`）自动编译为 `**▍ 子标题**` 视觉重点行，独立 `---` / `***` / `___` 编译为原生 `{"tag": "hr"}`，彻底杜绝裸井号与裸横线。
    - **GFM 管道表格转原生 `table` 组件与 5 表上限安全降级**：解析任意 GFM 表格（保护转义竖线 `\|` 与行内代码竖线，清洗表头外层 `**`，转换单元格 `<br>` 为换行），编译为飞书 Card 2.0 原生 `{"tag": "table"}`（灰底加粗表头、`data_type="lark_md"`、`page_size<=10`）；严格遵守飞书单卡最多 5 个表格组件的硬限制，单卡上限设为 **4** 个原生 `table`，第 5 个及以上超额表格自动渲染为无裸管道符的结构化键值列表面板。
    - **`> **口径说明：**`、高危告警与引用块转语义配色标注面板（`interactive_container`）**：飞书卡片 JSON 2.0 编译器不支持云文档 `callout` 标签（会报错 `230099 / 200621`），编译器在彻底剥离全部前导 `>` 符号后，采用带圆角边框与语义浅色底纹的 Card 2.0 原生 `interactive_container` 承载标注块——「口径说明」采用灰底灰框面板（`📏 **口径说明：** ...`），高危预警采用红底红框面板（`background_style="red-50"`, `border_color="red"`），常规引用采用浅蓝面板（`background_style="blue-50"`）。
-   - **底部横向操作按钮栏（`column_set` + `button.behaviors`）**：彻底弃用 Schema 1.0 已废除的 `"tag": "action"`，采用 Card 2.0 原生 `column_set` 并排承载 `[🔐 点击进行海尔认证（仅本人可见）]` 与 `[🔒 注销凭证]` 回调按钮（配置 `behaviors: [{"type": "callback", "value": ...}]`）。
+   - **业务友好型实时核验进度与数据核验摘要（`BusinessProgressTracker`）**：默认（`HAIER_LIVE_LOG_STYLE=business`）将底层技术探针事件实时折叠转换为业务可读的核验步骤清单（识别五维情报分类、调取商机条数、中国政府采购网/巨潮资讯网等权威渠道名与文章标题），正文流式输出期顶部自动折叠为单行状态条，终版报告底部仅展示「本次研判数据核验摘要」灰色标注面板（已彻底移除卡片底部无意义的认证与注销按钮）；运维联调时亦可通过 `HAIER_LIVE_LOG_STYLE=technical` 一键切回技术终端视图。
 3. **组件级原子无损分片（`split_haier_final_cards_v2`）与 `230099` 自动安全降级自愈（防 `230025` / `230099`）**：
    - **组件级原子分片**：按 **24KB** 双重 JSON 转义安全预算（低于飞书 30KB `230025` 上限）及单卡 **4** 个原生 `table` 上限，在章节与 AST 组件边界拆分超长报告；强制将章节标题与其首段内容、以及每个 `table` 与紧随其后的「口径说明」标注面板绑定为同一原子单元不拆散，多卡头部自动展示 `第 k/N 页` 标签。
    - **`230099` 自动降级重试**：在 `FeishuChannel._reply_card` / `_create_card` / `_update_card` 中内置单次自愈机制——若飞书服务端因极端嵌套或客户端兼容问题返回 `code=230099`，通道自动记录告警并调用 `downgrade_card_v2_to_safe_markdown_card` 将表格与容器展平为基础 Card 2.0 键值列表卡片立即重试一次，确保研判报告 100% 稳定投递。

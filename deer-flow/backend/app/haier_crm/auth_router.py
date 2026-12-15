@@ -463,6 +463,16 @@ def _render_html_page(*, title: str, heading: str, body_html: str, status_code: 
     return HTMLResponse(content=doc, status_code=status_code, headers=dict(_NO_STORE_HEADERS))
 
 
+def _format_ttl_duration_zh(ttl_seconds: int) -> str:
+    """将凭证剩余存活秒数格式化为可读的中文时长（>= 60 分钟时同时展示小时与分钟）。"""
+    ttl_minutes = max(1, int(ttl_seconds) // 60)
+    if ttl_minutes >= 60:
+        hours = round(ttl_minutes / 60.0, 1)
+        hours_str = f"{int(hours)}" if hours == int(hours) else f"{hours:.1f}"
+        return f"{hours_str} 小时（{ttl_minutes} 分钟）"
+    return f"{ttl_minutes} 分钟"
+
+
 async def _notify_resume_handler(open_id: str, pending_request_id: str) -> bool:
     handler = _RESUME_HANDLER
     if handler is None or not pending_request_id:
@@ -607,9 +617,9 @@ async def haier_auth_post_callback(request: Request) -> Response:
         )
 
     resumed = await _notify_resume_handler(claims.open_id, claims.pending_request_id)
-    ttl_minutes = max(1, meta.ttl_seconds // 60)
+    duration_label = _format_ttl_duration_zh(meta.ttl_seconds)
     success_text = (
-        f"海尔政企 CRM 个人凭证已安全注入进程内存（有效时长约 {ttl_minutes} 分钟，仅您本人可用）。"
+        f"海尔政企 CRM 个人凭证已安全注入进程内存（有效时长约 {duration_label}，仅您本人可用）。"
         + ("系统正在自动继续执行您刚才发起的商机分析，请关闭本窗口返回飞书查看报告。" if resumed else "请关闭本窗口返回飞书会话继续查询商机。")
     )
 
@@ -694,8 +704,14 @@ async def haier_auth_oauth_callback(
         )
     elif access_token.strip():
         try:
-            get_token_vault().put(claims.open_id, access_token.strip())
-            secret = get_token_vault().get_secret(claims.open_id)
+            vault = get_token_vault()
+            vault.put(
+                claims.open_id,
+                access_token.strip(),
+                ttl_seconds=vault.default_ttl_seconds,
+                ignore_jwt_exp=True,
+            )
+            secret = vault.get_secret(claims.open_id)
         except ValueError:
             secret = None
 
@@ -712,10 +728,10 @@ async def haier_auth_oauth_callback(
 
     status_info = get_token_vault().get_status(claims.open_id)
     ttl_seconds = int(status_info.get("remaining_seconds") or 0)
-    ttl_minutes = max(1, ttl_seconds // 60)
+    duration_label = _format_ttl_duration_zh(ttl_seconds)
     resumed = await _notify_resume_handler(claims.open_id, claims.pending_request_id)
     success_text = (
-        f"海尔企业统一身份认证成功！个人凭证已安全注入进程内存（有效时长约 {ttl_minutes} 分钟，仅您本人可用）。"
+        f"海尔企业统一身份认证成功！个人凭证已安全注入进程内存（有效时长约 {duration_label}，仅您本人可用）。"
         + ("系统已自动恢复您的商机分析任务，请关闭本窗口返回飞书查看报告。" if resumed else "请关闭本窗口返回飞书会话继续发起商机分析。")
     )
 

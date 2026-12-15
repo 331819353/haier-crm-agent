@@ -679,7 +679,12 @@ class HaierTokenProvider:
             try:
                 exchanged = self._exchange_fn(normalized_open_id)
                 if isinstance(exchanged, str) and exchanged.strip():
-                    self.vault.put(normalized_open_id, exchanged)
+                    self.vault.put(
+                        normalized_open_id,
+                        exchanged,
+                        ttl_seconds=self.vault.default_ttl_seconds,
+                        ignore_jwt_exp=True,
+                    )
                     return self.vault.get_secret(normalized_open_id)
             except Exception as exc:
                 logger.warning("海尔自定义静默换票钩子执行失败 open_id=%s (%s)", normalized_open_id, type(exc).__name__)
@@ -725,7 +730,12 @@ class HaierTokenProvider:
             return None
 
         try:
-            self.vault.put(normalized_open_id, access_token)
+            self.vault.put(
+                normalized_open_id,
+                access_token,
+                ttl_seconds=self.vault.default_ttl_seconds,
+                ignore_jwt_exp=True,
+            )
         except ValueError as exc:
             logger.warning("海尔企业 SSO 静默换票返回凭证校验未通过 open_id=%s (%s)", normalized_open_id, exc)
             return None
@@ -787,7 +797,12 @@ class HaierTokenProvider:
             try:
                 exchanged = self._code_exchange_fn(normalized_code, normalized_open_id)
                 if isinstance(exchanged, str) and exchanged.strip():
-                    self.vault.put(normalized_open_id, exchanged)
+                    self.vault.put(
+                        normalized_open_id,
+                        exchanged,
+                        ttl_seconds=self.vault.default_ttl_seconds,
+                        ignore_jwt_exp=True,
+                    )
                     return self.vault.get_secret(normalized_open_id)
             except Exception as exc:
                 logger.warning("海尔自定义授权码换票钩子失败 open_id=%s (%s)", normalized_open_id, type(exc).__name__)
@@ -846,7 +861,12 @@ class HaierTokenProvider:
             return None
 
         try:
-            self.vault.put(normalized_open_id, access_token)
+            self.vault.put(
+                normalized_open_id,
+                access_token,
+                ttl_seconds=self.vault.default_ttl_seconds,
+                ignore_jwt_exp=True,
+            )
         except ValueError as exc:
             logger.warning("海尔企业 IAM/SSO 授权码返回凭证无效 open_id=%s (%s)", normalized_open_id, exc)
             return None

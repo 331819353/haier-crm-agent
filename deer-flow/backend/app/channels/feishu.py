@@ -481,6 +481,8 @@ class FeishuChannel(Channel):
         self._ephemeral_card_ids: OrderedDict[str, float] = OrderedDict()
         self._pending_ephemeral_by_req: OrderedDict[str, str] = OrderedDict()
         self._message_chat_types: OrderedDict[str, str] = OrderedDict()
+        self._message_chat_ids: OrderedDict[str, str] = OrderedDict()
+        self._reply_thread_anchors: OrderedDict[tuple[str, str], tuple[str, tuple[str, ...]]] = OrderedDict()
         self._haier_auth_resume_cb = self._on_external_haier_auth_completed
         if self._haier_crm_enabled:
             haier_install_log_redaction()
@@ -587,7 +589,6 @@ class FeishuChannel(Channel):
             return
         try:
             import lark_oapi as lark
-            from lark_oapi.event.callback.model import p2_card_action_trigger as _card_trigger_mod
             from lark_oapi.api.im.v1 import (
                 CreateFileRequest,
                 CreateFileRequestBody,
@@ -605,6 +606,7 @@ class FeishuChannel(Channel):
                 ReplyMessageRequest,
                 ReplyMessageRequestBody,
             )
+            from lark_oapi.event.callback.model import p2_card_action_trigger as _card_trigger_mod
         except ImportError:
             return
 
@@ -668,14 +670,109 @@ class FeishuChannel(Channel):
         logger.warning("[Feishu] main loop not running, could not schedule %s for msg_id=%s", name, msg_id)
         return False
 
-    def _remember_message_chat_type(self, message_id: str | None, chat_type: str | None) -> None:
-        if not (isinstance(message_id, str) and message_id and isinstance(chat_type, str) and chat_type):
-            return
+    def _remember_message_chat_type(self, message_id: str | None, chat_type: str | None, *, chat_id: str | None = None) -> None:
         with self._thread_lock:
-            self._message_chat_types.pop(message_id, None)
-            if len(self._message_chat_types) >= 4096:
-                self._message_chat_types.popitem(last=False)
-            self._message_chat_types[message_id] = chat_type
+            if isinstance(message_id, str) and message_id and isinstance(chat_type, str) and chat_type:
+                self._message_chat_types.pop(message_id, None)
+                if len(self._message_chat_types) >= 4096:
+                    self._message_chat_types.popitem(last=False)
+                self._message_chat_types[message_id] = chat_type
+            if isinstance(message_id, str) and message_id and isinstance(chat_id, str) and chat_id:
+                self._message_chat_ids.pop(message_id, None)
+                if len(self._message_chat_ids) >= 4096:
+                    self._message_chat_ids.popitem(last=False)
+                self._message_chat_ids[message_id] = chat_id
+
+    def _remember_reply_thread_anchors(
+        self,
+        *anchor_ids: str | None,
+        chat_id: str | None = None,
+        feishu_thread_id: str | None = None,
+        root_id: str | None = None,
+        canonical: str | None = None,
+    ) -> None:
+        """在同一会话内双向关联飞书话题锚点（`msg_id` / `reply_card_id` / `omt_xxx` / `root_id`），确保话题内 `@机器人` 追问 100% 命中同一会话。"""
+        clean_chat = self._non_empty_str(chat_id)
+        raw_items = [*anchor_ids, feishu_thread_id, root_id, canonical]
+        clean_items: list[str] = []
+        for item in raw_items:
+            s = self._non_empty_str(item)
+            if s and s not in clean_items:
+                clean_items.append(s)
+        if not clean_items:
+            return
+
+        with self._thread_lock:
+            if not clean_chat:
+                for s in clean_items:
+                    mapped_chat = self._message_chat_ids.get(s)
+                    if mapped_chat:
+                        clean_chat = mapped_chat
+                        break
+            scope = clean_chat or ""
+            if clean_chat:
+                for s in clean_items:
+                    self._message_chat_ids.pop(s, None)
+                    while len(self._message_chat_ids) >= 4096:
+                        self._message_chat_ids.popitem(last=False)
+                    self._message_chat_ids[s] = clean_chat
+
+            chosen_canonical = self._non_empty_str(canonical)
+            merged_members: list[str] = []
+            for s in clean_items:
+                existing = self._reply_thread_anchors.get((scope, s))
+                if existing is not None:
+                    existing_canon, existing_members = existing
+                    if not chosen_canonical and existing_canon:
+                        chosen_canonical = existing_canon
+                    for m in existing_members:
+                        if m not in merged_members:
+                            merged_members.append(m)
+            for s in clean_items:
+                if s not in merged_members:
+                    merged_members.append(s)
+            if len(merged_members) > 24:
+                merged_members = merged_members[-24:]
+            final_canonical = chosen_canonical or clean_items[0]
+            record = (final_canonical, tuple(merged_members))
+            for m in merged_members:
+                key = (scope, m)
+                self._reply_thread_anchors.pop(key, None)
+                while len(self._reply_thread_anchors) >= 4096:
+                    self._reply_thread_anchors.popitem(last=False)
+                self._reply_thread_anchors[key] = record
+
+    def _lookup_reply_thread_anchors(self, chat_id: str | None, *anchor_ids: str | None) -> list[str]:
+        scope = self._non_empty_str(chat_id) or ""
+        found: list[str] = []
+        with self._thread_lock:
+            for item in anchor_ids:
+                s = self._non_empty_str(item)
+                if not s:
+                    continue
+                existing = self._reply_thread_anchors.get((scope, s)) or (
+                    self._reply_thread_anchors.get(("", s)) if scope else None
+                )
+                if existing is not None:
+                    canon, members = existing
+                    for candidate in (canon, *members):
+                        if candidate and candidate not in found:
+                            found.append(candidate)
+        return found
+
+    def _lookup_canonical_topic_anchor(self, chat_id: str | None, *anchor_ids: str | None) -> str | None:
+        scope = self._non_empty_str(chat_id) or ""
+        with self._thread_lock:
+            for item in anchor_ids:
+                s = self._non_empty_str(item)
+                if not s:
+                    continue
+                existing = self._reply_thread_anchors.get((scope, s)) or (
+                    self._reply_thread_anchors.get(("", s)) if scope else None
+                )
+                if existing is not None and existing[0]:
+                    return existing[0]
+        return None
 
     def _lookup_message_chat_type(self, message_id: str | None, metadata: dict[str, Any] | None = None) -> str | None:
         if isinstance(metadata, dict):
@@ -699,6 +796,14 @@ class FeishuChannel(Channel):
     def _default_topic_id(self, parsed: _ParsedMessage) -> str | None:
         """解析消息所属的默认飞书话题标识（纯「一话题一会话」模式统一覆盖话题群、普通群与单聊）。"""
         if self._haier_crm_enabled:
+            canonical = self._lookup_canonical_topic_anchor(
+                parsed.chat_id,
+                parsed.feishu_thread_id,
+                parsed.root_id,
+                parsed.parent_id,
+            )
+            if canonical:
+                return canonical
             return parsed.feishu_thread_id or parsed.root_id or parsed.parent_id or parsed.msg_id
         if parsed.chat_type == "p2p":
             return None
@@ -1491,7 +1596,15 @@ class FeishuChannel(Channel):
         if not response.success():
             raise RuntimeError(f"Feishu card reply failed: code={response.code}, msg={response.msg}, log_id={response.get_log_id()}")
         response_data = getattr(response, "data", None)
-        return getattr(response_data, "message_id", None)
+        reply_msg_id = getattr(response_data, "message_id", None)
+        if self._haier_crm_enabled and response_data is not None:
+            self._remember_reply_thread_anchors(
+                message_id,
+                reply_msg_id,
+                feishu_thread_id=getattr(response_data, "thread_id", None),
+                root_id=getattr(response_data, "root_id", None),
+            )
+        return reply_msg_id
 
     async def _create_card(self, chat_id: str, text: str, *, raw_card_content: bool = False) -> None:
         """Create a new card message in the target chat."""
@@ -2067,6 +2180,18 @@ class FeishuChannel(Channel):
         metadata_topic_ids = [msg.metadata.get("message_id"), topic_id]
         if not (topic_id and topic_id.startswith("feishu-card:")):
             metadata_topic_ids.extend([msg.metadata.get("root_id"), msg.metadata.get("parent_id"), msg.metadata.get("thread_id")])
+            if self._haier_crm_enabled:
+                metadata_topic_ids.extend(
+                    self._lookup_reply_thread_anchors(
+                        msg.chat_id,
+                        msg.thread_ts,
+                        msg.metadata.get("message_id"),
+                        msg.metadata.get("thread_id"),
+                        msg.metadata.get("root_id"),
+                        msg.metadata.get("parent_id"),
+                        *topic_ids,
+                    )
+                )
         # A reply to an older card stays in that card's thread. Its inherited
         # root/parent must not overwrite the conversation switched by /new.
         user_id = ""
@@ -2683,6 +2808,10 @@ class FeishuChannel(Channel):
             for item in ordered_raw:
                 if item and item not in candidates:
                     candidates.append(item)
+            if self._haier_crm_enabled and candidates:
+                for linked in self._lookup_reply_thread_anchors(parsed.chat_id, *candidates):
+                    if linked not in candidates:
+                        candidates.append(linked)
             if candidates:
                 stored = await self._first_stored_topic(store, route, candidates)
                 if stored:
@@ -2895,6 +3024,16 @@ class FeishuChannel(Channel):
             inbound.connection_id = routing.connection_id
             inbound.owner_user_id = routing.owner_user_id
             inbound.workspace_id = routing.workspace_id
+            if self._haier_crm_enabled and routing.topic_id:
+                self._remember_reply_thread_anchors(
+                    routing.topic_id,
+                    parsed.msg_id,
+                    parsed.parent_id,
+                    chat_id=parsed.chat_id,
+                    feishu_thread_id=parsed.feishu_thread_id,
+                    root_id=parsed.root_id,
+                    canonical=routing.topic_id,
+                )
 
             if self._is_batchable_file_inbound(
                 msg_type=parsed.msg_type,
@@ -3338,7 +3477,7 @@ class FeishuChannel(Channel):
         chat_type = raw_chat_type.strip().lower() if isinstance(raw_chat_type, str) and raw_chat_type.strip() else None
         parent_id = self._non_empty_str(getattr(message, "parent_id", None))
         feishu_thread_id = self._non_empty_str(getattr(message, "thread_id", None))
-        self._remember_message_chat_type(msg_id, chat_type)
+        self._remember_message_chat_type(msg_id, chat_type, chat_id=chat_id)
 
         # 安全解析消息 JSON 内容
         raw_content = getattr(message, "content", None)
@@ -3350,7 +3489,7 @@ class FeishuChannel(Channel):
             content = {}
 
         if self._haier_crm_enabled:
-            # 1. 群聊严格要求 @机器人 提及（chat_type != "p2p"）
+            # 1. 群聊与群话题严格要求 `@机器人` 提及（chat_type != "p2p"）；话题内 `@机器人` 自动通过路由层归入同一会话追问
             if chat_type is not None and chat_type != "p2p":
                 if not is_bot_mentioned_in_group(message, content, bot_open_id=self._bot_open_id):
                     logger.debug("[Feishu] 忽略未提及机器人的群聊消息: chat_id=%s msg_id=%s", chat_id, msg_id)

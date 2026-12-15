@@ -23,6 +23,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -31,7 +32,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
-from urllib.parse import urlparse
 
 from app.channels.commands import strip_leading_mentions
 
@@ -699,13 +699,21 @@ def build_haier_auth_card_v2(
     }
 
 
+def _format_minutes_with_hours_zh(ttl_minutes: int) -> str:
+    """当有效时长 >= 60 分钟时同时展示小时与分钟（如 `20 小时（1200 分钟）`）。"""
+    mins = max(1, int(ttl_minutes))
+    if mins >= 60:
+        hours = round(mins / 60.0, 1)
+        hours_str = f"{int(hours)}" if hours == int(hours) else f"{hours:.1f}"
+        return f"{hours_str} 小时（{mins} 分钟）"
+    return f"{mins} 分钟"
+
+
 def build_haier_auth_success_card_v2(*, ttl_minutes: int, chat_id: str, resumed_query: bool) -> dict[str, Any]:
-    """认证提交成功后原地替换私聊表单的脱敏状态卡片（彻底移除输入框）。"""
+    """认证提交成功后原地替换私聊表单的脱敏状态卡片（彻底移除输入框与底部冗余注销按钮）。"""
+    del chat_id
+    duration_str = _format_minutes_with_hours_zh(ttl_minutes)
     resume_line = "\n- 🚀 已自动恢复您刚才挂起的战略商机分析请求，请稍候查看研判报告。" if resumed_query else "\n- 现在可直接输入 **商机ID** 或 **客户名称** 发起战略商机分析。"
-    logout_payload = {
-        "action": "logout_haier_token",
-        "chat_id": chat_id,
-    }
     return {
         "schema": "2.0",
         "config": {
@@ -724,22 +732,9 @@ def build_haier_auth_success_card_v2(*, ttl_minutes: int, chat_id: str, resumed_
                 {
                     "tag": "markdown",
                     "content": (
-                        f"- **存储状态**：仅运行内存态保存（零落盘、零日志留痕），预计剩余有效时长约 **{ttl_minutes} 分钟**。"
+                        f"- **存储状态**：仅运行内存态保存（零落盘、零日志留痕），预计剩余有效时长约 **{duration_str}**。"
                         f"{resume_line}"
                     ),
-                },
-                {
-                    "tag": "button",
-                    "name": "logout_haier_btn",
-                    "type": "default",
-                    "text": {"tag": "plain_text", "content": "🔒 注销凭证"},
-                    "value": logout_payload,
-                    "behaviors": [
-                        {
-                            "type": "callback",
-                            "value": logout_payload,
-                        }
-                    ],
                 },
             ],
         },
@@ -949,7 +944,7 @@ def build_logout_card(*, revoked: bool) -> str:
 TOPIC_PER_SESSION_GUIDANCE_TEXT = (
     "💡 当前采用「一话题一会话」模式，已不再支持通过指令新建会话。"
     "请直接创建新话题并 @机器人（或发送新的顶层消息自动开启新话题）来发起新的商机分析会话；"
-    "同一话题下支持多人协同追问。"
+    "在同一话题下继续 @机器人 即属于在同一会话中进行多轮协同追问。"
 )
 
 
@@ -983,44 +978,19 @@ def build_status_card(
     topic_id: str | None,
 ) -> str:
     """完全脱敏的当前话题会话与个人海尔 CRM 凭证状态卡片（Card Schema 2.0，绝不回显任何凭证字符）。"""
+    del chat_id, chat_type
     authenticated = bool(vault_status and vault_status.get("authenticated"))
     remaining_sec = int(vault_status.get("remaining_seconds", 0)) if isinstance(vault_status, dict) else 0
     remaining_min = max(1, remaining_sec // 60) if authenticated and remaining_sec > 0 else 0
 
     auth_line = (
-        f"✅ **已认证**（仅运行内存保存，剩余有效约 **{remaining_min} 分钟**）"
+        f"✅ **已认证**（仅运行内存保存，剩余有效约 **{_format_minutes_with_hours_zh(remaining_min)}**）"
         if authenticated
-        else "⚪ **未认证**（发送 `/auth` 或点击下方按钮开启仅本人可见的专属认证）"
+        else "⚪ **未认证**（发送 `/auth` 即可开启仅本人可见的专属安全认证）"
     )
-    mode_line = "纯「一话题一会话」（每个话题为一个独立会话，支持话题内多用户交互、每个用户均可创建新话题，个人凭证严隔离）"
+    mode_line = "纯「一话题一会话」（每个话题为一个独立会话，在同一话题内 `@机器人` 即延续该会话多轮追问，个人凭证严隔离）"
     topic_line = f"`{topic_id}`" if topic_id else "当前顶层新话题"
     thread_line = f"`{thread_id}`" if thread_id else "待首条商机提问时自动绑定当前话题"
-
-    buttons: list[dict[str, Any]] = [
-        _build_v2_callback_button(
-            text="🔐 点击进行海尔认证（仅本人可见）",
-            payload={
-                "action": "open_haier_auth",
-                "chat_id": chat_id,
-                "chat_type": chat_type or "p2p",
-            },
-            button_type="primary" if not authenticated else "default",
-            name="status_open_auth_btn",
-        ),
-    ]
-    if authenticated:
-        buttons.append(
-            _build_v2_callback_button(
-                text="🔒 注销凭证",
-                payload={
-                    "action": "logout_haier_token",
-                    "chat_id": chat_id,
-                    "chat_type": chat_type or "p2p",
-                },
-                button_type="default",
-                name="status_logout_btn",
-            )
-        )
 
     card = {
         "schema": "2.0",
@@ -1040,8 +1010,6 @@ def build_status_card(
                         f"- **会话隔离模式**：{mode_line}"
                     ),
                 },
-                {"tag": "hr"},
-                build_v2_action_buttons_row(buttons),
             ]
         },
     }
@@ -1055,12 +1023,7 @@ def build_help_card(
     topic_id: str | None,
 ) -> str:
     """海尔政企战略商机智能分析助手使用指南卡片（Card Schema 2.0，纯「一话题一会话」模式）。"""
-    del topic_id
-    auth_payload = {
-        "action": "open_haier_auth",
-        "chat_id": chat_id,
-        "chat_type": chat_type or "p2p",
-    }
+    del chat_id, chat_type, topic_id
     card = {
         "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
@@ -1074,31 +1037,20 @@ def build_help_card(
                     "tag": "markdown",
                     "content": (
                         "**1. 纯「一话题一会话」协作机制**\n"
-                        "- **创建话题即新会话**：每一个飞书话题对应一个独立商机分析会话，**每个用户均可随时创建新话题**（话题群直接创建话题并 `@机器人`；普通群或单聊发送新的顶层消息即自动开启新话题）。\n"
+                        "- **创建话题即新会话**：每一个飞书话题对应一个独立商机分析会话，**每个用户均可随时创建新话题**（话题群直接创建话题并 `@机器人`；普通群发送新的顶层消息并 `@机器人` 即自动开启新话题）。\n"
                         "  - 示例：`分析商机 SJ2026001`\n"
                         "  - 示例：`分析客户 山东重工集团`\n"
-                        "- **话题内多用户交互**：同一个话题下支持多位成员（领导、客户经理）共同交互追问并共享该商机分析上下文；系统已**不再支持通过指令新建或重置会话**，分析新商机请直接创建新话题。\n\n"
+                        "- **话题内 `@机器人` 同会话追问**：在同一个话题下继续 `@机器人` 提问，即属于在同一个商机会话中进行追问（支持多位成员协同研讨并共享该话题上下文）；分析新商机请直接创建新话题。\n\n"
                         "**2. 常用指令**\n"
                         "- `/auth`（或 `绑定凭证`、`更新Token`）：弹出仅本人可见的专属加密认证卡片\n"
                         "- `/logout`（或 `注销凭证`、`退出登录`）：立即从运行内存中擦除个人凭证\n"
                         "- `/status`（或 `状态`）：查看个人凭证有效状态（脱敏）与当前话题会话信息\n"
                         "- `/help`（或 `帮助`）：查看本帮助指南\n\n"
                         "**3. 安全与数据口径红线**\n"
-                        "- **零落盘凭证与仅本人可见**：个人单点登录凭证仅驻留内存，群聊认证卡片严格仅点击者本人可见，绝不写入磁盘、日志或大模型提示词；严禁在聊天框直接粘贴明文凭证。\n"
+                        "- **零落盘凭证与仅本人可见**：个人单点登录凭证仅驻留内存（默认有效 20 小时），群聊认证卡片严格仅本人可见，绝不写入磁盘、日志或大模型提示词；严禁在聊天框直接粘贴明文凭证。\n"
                         "- **本地附件屏蔽**：自动忽略会话中本地上传的文件与图片，研判事实仅源自 **政企CRM-MCP** 与 **五维公开网络情报**，各模块均附独立「口径说明」标注面板。"
                     ),
                 },
-                {"tag": "hr"},
-                build_v2_action_buttons_row(
-                    [
-                        _build_v2_callback_button(
-                            text="🔐 点击进行海尔认证（仅本人可见）",
-                            payload=auth_payload,
-                            button_type="primary",
-                            name="help_open_auth_btn",
-                        )
-                    ]
-                ),
             ]
         },
     }
@@ -1543,13 +1495,24 @@ def _compile_blockquote_element(quote_lines: list[str], *, allow_containers: boo
             formatted = f"📏 {formatted}"
         return build_v2_callout_panel(formatted, tone="grey") if allow_containers else {"tag": "markdown", "content": formatted}
 
+    if any(
+        marker in joined
+        for marker in (
+            "智能研判核验进度",
+            "本次研判数据核验摘要",
+            "运行统计：",
+            "运行统计:",
+        )
+    ):
+        return build_v2_callout_panel(formatted, tone="grey") if allow_containers else {"tag": "markdown", "content": formatted}
+
+    if "正在实时生成研判报告" in joined:
+        return build_v2_callout_panel(formatted, tone="blue") if allow_containers else {"tag": "markdown", "content": formatted}
+
     if has_high_risk_signal(joined):
         if not _V2_LEADING_EMOJI_RE.match(formatted):
             formatted = f"🚨 {formatted}"
         return build_v2_callout_panel(formatted, tone="red") if allow_containers else {"tag": "markdown", "content": formatted}
-
-    if "运行统计：" in joined or "运行统计:" in joined:
-        return build_v2_callout_panel(formatted, tone="grey") if allow_containers else {"tag": "markdown", "content": formatted}
 
     return build_v2_callout_panel(formatted, tone="blue") if allow_containers else {"tag": "markdown", "content": formatted}
 
@@ -1795,7 +1758,8 @@ def _build_haier_footer_elements(
     execution_trace_summary: str | None = None,
     allow_containers: bool = True,
 ) -> list[dict[str, Any]]:
-    """构建终版研判报告底部的脱敏耗时统计条与 Card 2.0 `column_set` 认证/注销快捷按钮组。"""
+    """构建终版研判报告底部的数据核验摘要面板（已按业务体验要求移除底部冗余的认证与注销按钮）。"""
+    del chat_id, chat_type, show_reauth_button
     footer: list[dict[str, Any]] = []
     if isinstance(execution_trace_summary, str) and execution_trace_summary.strip():
         clean_trace = haier_redact_sensitive_text(execution_trace_summary.strip())
@@ -1806,33 +1770,6 @@ def _build_haier_footer_elements(
                 footer.append(build_v2_callout_panel(clean_trace, tone="grey"))
             else:
                 footer.append({"tag": "markdown", "content": f"<font color='grey'>{clean_trace}</font>"})
-
-    auth_payload = {
-        "action": "open_haier_auth",
-        "chat_id": chat_id,
-        "chat_type": chat_type or "p2p",
-    }
-    logout_payload = {
-        "action": "logout_haier_token",
-        "chat_id": chat_id,
-        "chat_type": chat_type or "p2p",
-    }
-    buttons = [
-        _build_v2_callback_button(
-            text="🔐 点击进行海尔认证（仅本人可见）",
-            payload=auth_payload,
-            button_type="primary" if show_reauth_button else "default",
-            name="report_open_haier_auth_btn",
-        ),
-        _build_v2_callback_button(
-            text="🔒 注销凭证",
-            payload=logout_payload,
-            button_type="default",
-            name="report_logout_haier_btn",
-        ),
-    ]
-    footer.append({"tag": "hr"})
-    footer.append(build_v2_action_buttons_row(buttons))
     return footer
 
 
@@ -1885,12 +1822,27 @@ def _assemble_haier_report_card_v2(
     return json.dumps(card, ensure_ascii=False)
 
 
+def _extract_streaming_report_body_for_risk_check(markdown_text: str) -> str:
+    """在流式进度卡中仅对实际报告正文部分执行高危信号检测，避免检索关键词误触发红头告警。"""
+    stripped = (markdown_text or "").lstrip()
+    if stripped.startswith(">") and "智能研判核验进度" in stripped.split("\n", 1)[0]:
+        return ""
+    if stripped.startswith(">") and "正在实时生成研判报告" in stripped.split("\n", 1)[0]:
+        parts = re.split(r"\n[ \t]*---+[ \t]*\n", stripped, maxsplit=1)
+        return parts[1] if len(parts) > 1 else ""
+    if stripped.startswith("🖥️ **Agent 实时运行日志**"):
+        parts = re.split(r"\n[ \t]*---+[ \t]*\n", stripped, maxsplit=1)
+        return parts[1] if len(parts) > 1 else ""
+    return markdown_text
+
+
 def build_haier_streaming_card_v2(markdown_text: str) -> str:
-    """构建实时运行日志与流式报告输出期（`is_final=False`）的飞书 Card Schema 2.0 卡片 JSON。
+    """构建实时运行进度与流式报告输出期（`is_final=False`）的飞书 Card Schema 2.0 卡片 JSON。
 
     与终版报告卡保持完全一致的 `"schema": "2.0"`，确保飞书 `im.v1.message.patch` 全程零版本冲突（防 `200830`）。
     """
-    is_high_risk = has_high_risk_signal(markdown_text)
+    risk_probe_text = _extract_streaming_report_body_for_risk_check(markdown_text)
+    is_high_risk = has_high_risk_signal(risk_probe_text) if risk_probe_text else False
     cleaned_md, subtitle, tags = extract_report_header_metadata(markdown_text, is_high_risk=is_high_risk)
     body_elements = compile_markdown_to_feishu_v2_elements(
         cleaned_md,
@@ -2517,13 +2469,37 @@ def _flatten_tool_content_text(content: Any) -> str:
     return haier_redact_sensitive_text(str(content or ""))
 
 
+def _resolve_haier_live_log_style() -> str:
+    try:
+        from app.haier_crm.business_log import get_live_log_style
+
+        return get_live_log_style()
+    except Exception:
+        raw = os.getenv("HAIER_LIVE_LOG_STYLE", "business").strip().lower()
+        return "technical" if raw in {"technical", "tech", "raw", "terminal", "debug"} else "business"
+
+
+def _make_business_progress_tracker() -> Any:
+    from app.haier_crm.business_log import BusinessProgressTracker
+
+    return BusinessProgressTracker()
+
+
 def _build_initial_agent_log_line(ts: str | None = None) -> str:
     effective_ts = ts if (isinstance(ts, str) and ts.startswith("[")) else format_wall_clock_hhmmss()
     return f"{effective_ts} [agent] 已接收请求，正在启动会话并连接执行引擎..."
 
 
-def build_initial_rolling_work_log_text() -> str:
-    """构建飞书收到商机提问后首张进度卡片的 `text` 代码块实时运行日志首帧。"""
+def build_initial_rolling_work_log_text(*, style: str | None = None) -> str:
+    """构建飞书收到商机提问后首张进度卡片的首帧内容（默认业务友好视图，支持切换技术终端视图）。"""
+    effective_style = style or _resolve_haier_live_log_style()
+    if effective_style != "technical":
+        try:
+            from app.haier_crm.business_log import build_initial_business_progress_text
+
+            return build_initial_business_progress_text()
+        except Exception:
+            pass
     first_line = _build_initial_agent_log_line()
     return f"🖥️ **Agent 实时运行日志**\n```text\n{first_line}\n```"
 
@@ -2560,12 +2536,14 @@ def format_tool_call_end_line(
 
 @dataclass
 class HaierRollingWorkLog:
-    """单次智能体运行的真实执行日志滚动汇聚器（融合进程内 `LiveLogEvent` 队列与 SSE 工具帧）。"""
+    """单次智能体运行的执行进度汇聚器（默认输出业务可读核验进度，亦可通过 `style='technical'` 输出技术终端日志）。"""
 
     started_at: float = field(default_factory=time.monotonic)
     max_visible_lines: int = ROLLING_LOG_MAX_VISIBLE_LINES
     streaming_visible_lines: int = ROLLING_LOG_STREAMING_VISIBLE_LINES
+    style: str = field(default_factory=_resolve_haier_live_log_style)
     entries: list[str] = field(default_factory=lambda: [_build_initial_agent_log_line()])
+    business_tracker: Any = field(default_factory=_make_business_progress_tracker)
     step_count: int = 0
     log_count: int = 0
     has_activity: bool = False
@@ -2600,6 +2578,8 @@ class HaierRollingWorkLog:
             if not clean_full.startswith("["):
                 clean_full = f"{format_wall_clock_hhmmss()} {clean_full}"
             self.entries.append(clean_full)
+            if self.business_tracker is not None:
+                self.business_tracker.ingest_live_log_event(clean_full)
             self.log_count += 1
             self.has_activity = True
             return True
@@ -2621,6 +2601,9 @@ class HaierRollingWorkLog:
             rendered_line = _sanitize_terminal_line(formatted, max_chars=240)
         else:
             return False
+
+        if self.business_tracker is not None:
+            self.business_tracker.ingest_live_log_event(event)
 
         if tag_str == "tool" and msg_str:
             start_match = _TOOL_START_MSG_RE.match(msg_str)
@@ -2702,6 +2685,8 @@ class HaierRollingWorkLog:
                 if self.entries[entry_idx] != upgraded_entry:
                     self.entries[entry_idx] = upgraded_entry
                     self._seen_tool_starts[call_key] = (prev_name, args_dict, True, entry_idx, orig_ts)
+                    if self.business_tracker is not None:
+                        self.business_tracker.ingest_tool_start(name, args_dict, tool_call_id=call_key)
                     self.has_activity = True
                     return True
             return False
@@ -2717,6 +2702,8 @@ class HaierRollingWorkLog:
         self.entries.append(f"{ts_label} {body}")
         self._seen_tool_starts[call_key] = (name, args_dict, has_non_empty_args, entry_idx, ts_label)
         self._sse_unmatched_start_indices.setdefault(name, deque()).append(entry_idx)
+        if self.business_tracker is not None:
+            self.business_tracker.ingest_tool_start(name, args_dict if args_dict else tool_args, tool_call_id=call_key)
         self.step_count += 1
         self.log_count += 1
         self.has_activity = True
@@ -2761,6 +2748,15 @@ class HaierRollingWorkLog:
         entry_idx = len(self.entries)
         self.entries.append(f"{ts_label} {body}")
         self._sse_unmatched_end_indices.setdefault(effective_name, deque()).append(entry_idx)
+        if self.business_tracker is not None:
+            raw_flat = _flatten_tool_content_text(tool_content)
+            is_err = (status or "").strip().lower() == "error"
+            self.business_tracker.ingest_tool_end(
+                effective_name,
+                raw_flat,
+                tool_call_id=raw_id or end_key,
+                is_error=is_err,
+            )
         self.log_count += 1
         self.has_activity = True
         return True
@@ -2925,7 +2921,13 @@ class HaierRollingWorkLog:
         return changed
 
     def render_card_markdown(self, latest_text: str = "", *, now: float | None = None) -> str:
-        """将真实运行日志渲染为飞书 Markdown 的 `text` 终端代码块（工具期展示最新 12 行，正文流式期展示顶部最新 5 行）。"""
+        """渲染飞书流式进度卡片 Markdown（默认 `business` 业务核验进度面板；`technical` 模式输出 `text` 终端代码块）。"""
+        if self.style != "technical" and self.business_tracker is not None:
+            return self.business_tracker.render_card_markdown(
+                latest_text,
+                elapsed_seconds=self.elapsed_seconds(now),
+            )
+
         if latest_text:
             elapsed_f = round(self.elapsed_seconds(now), 1)
             visible_tail = self.entries[-self.streaming_visible_lines :]
@@ -2942,12 +2944,15 @@ class HaierRollingWorkLog:
         return f"{header}\n{code_block}"
 
     def build_final_summary(self, *, now: float | None = None) -> dict[str, Any] | None:
-        """在研判完成（`is_final=True`）时生成真实执行日志条数与总耗时统计摘要。"""
+        """在研判完成（`is_final=True`）时生成面向业务的核验背书摘要（或技术模式运行统计）。"""
         total_logs = max(self.log_count, self.step_count)
         if total_logs <= 0:
             return None
         elapsed_f = round(max(0.1, self.elapsed_seconds(now)), 1)
-        summary_line = f"> ⏱️ 运行统计：共输出 {total_logs} 条真实执行日志，总耗时 {elapsed_f:.1f}s"
+        if self.style != "technical" and self.business_tracker is not None:
+            summary_line = self.business_tracker.build_final_summary_line(elapsed_seconds=elapsed_f)
+        else:
+            summary_line = f"> ⏱️ 运行统计：共输出 {total_logs} 条真实执行日志，总耗时 {elapsed_f:.1f}s"
         return {
             "log_count": total_logs,
             "steps": self.step_count,

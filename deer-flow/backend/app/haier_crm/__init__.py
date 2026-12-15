@@ -14,6 +14,17 @@ from app.haier_crm.auth_router import (
 from app.haier_crm.auth_router import (
     router as haier_auth_router,
 )
+from app.haier_crm.business_log import (
+    BUSINESS_VISIBLE_MAX_STEPS,
+    BusinessProgressTracker,
+    BusinessStepItem,
+    build_initial_business_progress_text,
+    classify_intel_dimension,
+    describe_crm_query_target,
+    get_live_log_style,
+    resolve_chinese_source_label,
+    summarize_chinese_sources,
+)
 from app.haier_crm.cn_web_tools import (
     OVERSEAS_BLOCKED_DOMAINS,
     OVERSEAS_BLOCKED_TLD_SUFFIXES,
@@ -107,6 +118,9 @@ from app.haier_crm.vault import (
 __all__ = [
     "AuthTicketClaims",
     "BLOCKED_UPLOAD_TOOLS",
+    "BUSINESS_VISIBLE_MAX_STEPS",
+    "BusinessProgressTracker",
+    "BusinessStepItem",
     "DEFAULT_HAIER_AI_MODEL",
     "DEFAULT_HAIER_CRM_MCP_URL",
     "DEFAULT_HAIER_IAM_AUTHORIZE_PATH",
@@ -140,8 +154,10 @@ __all__ = [
     "bind_haier_thread_id",
     "build_haier_auth_login_url",
     "build_haier_crm_interceptor",
+    "build_initial_business_progress_text",
     "call_haier_crm_mcp",
     "classify_cn_source",
+    "classify_intel_dimension",
     "cn_web_fetch_tool",
     "cn_web_search_tool",
     "contains_plaintext_token",
@@ -150,6 +166,7 @@ __all__ = [
     "current_haier_thread_id",
     "decode_cn_html_bytes",
     "derive_request_public_base_url",
+    "describe_crm_query_target",
     "detect_deployment_host_ip",
     "emit_live_log",
     "extract_clean_cn_article",
@@ -160,6 +177,7 @@ __all__ = [
     "get_auth_ticket_store",
     "get_haier_crm_mcp_url",
     "get_live_log_bus",
+    "get_live_log_style",
     "get_pending_query_store",
     "get_token_provider",
     "get_token_vault",
@@ -179,6 +197,7 @@ __all__ = [
     "register_haier_auth_resume_handler",
     "resolve_active_feishu_open_id",
     "resolve_active_haier_thread_id",
+    "resolve_chinese_source_label",
     "resolve_public_base_url",
     "resolve_tool_budget_thresholds",
     "rewrite_loopback_url_for_deployment",
@@ -186,6 +205,7 @@ __all__ = [
     "search_cn_web",
     "set_cn_search_provider_override",
     "set_haier_mcp_http_client_factory",
+    "summarize_chinese_sources",
     "validate_cn_public_fetch_target",
     "verify_haier_auth_ticket",
 ]

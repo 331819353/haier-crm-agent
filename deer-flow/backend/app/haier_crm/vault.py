@@ -23,8 +23,8 @@ from typing import Any
 from app.haier_crm.secret import SecretToken
 from deerflow.mcp.headers import illegal_header_value_reason
 
-DEFAULT_TOKEN_TTL_SECONDS = 2 * 3600  # 非 JWT 令牌默认内存存活 2 小时
-MAX_TOKEN_TTL_SECONDS = 8 * 3600  # 内存凭证最长存活 8 小时硬上限
+DEFAULT_TOKEN_TTL_SECONDS = 20 * 3600  # 非 JWT / IAM 令牌默认内存存活 20 小时
+MAX_TOKEN_TTL_SECONDS = 20 * 3600  # 内存凭证最长存活 20 小时硬上限
 DEFAULT_PENDING_QUERY_TTL_SECONDS = 600.0  # 待认证挂起查询默认保留 10 分钟
 
 # 脱离 LangGraph ToolNode 运行时（如独立异步调用或单元测试）的协程级飞书用户标识上下文变量。
@@ -177,12 +177,23 @@ class InMemoryTokenVault:
         self._lock = threading.RLock()
         self._entries: dict[str, tuple[SecretToken, float]] = {}
 
+    @property
+    def default_ttl_seconds(self) -> int:
+        """返回当前配置的默认内存凭证存活秒数（默认 20 小时 = 72000 秒）。"""
+        return self._default_ttl_seconds
+
+    @property
+    def max_ttl_seconds(self) -> int:
+        """返回当前配置的内存凭证最大存活秒数上限（默认 20 小时 = 72000 秒）。"""
+        return self._max_ttl_seconds
+
     def put(
         self,
         open_id: str,
         raw_token: str,
         *,
         ttl_seconds: int | float | None = None,
+        ignore_jwt_exp: bool = False,
     ) -> TokenMetadata:
         """校验并将 *raw_token* 封装为 ``SecretToken`` 存入 *open_id* 专属内存槽位。"""
         if not isinstance(open_id, str) or not open_id.strip():
@@ -194,21 +205,21 @@ class InMemoryTokenVault:
         max_expires_at = now + float(self._max_ttl_seconds)
 
         jwt_exp = _extract_jwt_exp(cleaned_token)
-        if jwt_exp is not None:
-            if jwt_exp <= now:
-                raise ValueError("该凭证已过期（JWT exp 早于当前时间）")
+        if jwt_exp is not None and jwt_exp <= now:
+            raise ValueError("该凭证已过期（JWT exp 早于当前时间）")
+
+        if jwt_exp is not None and not ignore_jwt_exp:
             expires_at = min(jwt_exp, max_expires_at)
+            if ttl_seconds is not None:
+                override_ttl = float(ttl_seconds)
+                if not math.isfinite(override_ttl) or override_ttl <= 0:
+                    raise ValueError("ttl_seconds 必须为正数")
+                expires_at = min(expires_at, now + override_ttl)
         else:
             effective_ttl = float(self._default_ttl_seconds) if ttl_seconds is None else float(ttl_seconds)
             if not math.isfinite(effective_ttl) or effective_ttl <= 0:
                 raise ValueError("ttl_seconds 必须为正数")
             expires_at = min(now + effective_ttl, max_expires_at)
-
-        if ttl_seconds is not None and jwt_exp is not None:
-            override_ttl = float(ttl_seconds)
-            if not math.isfinite(override_ttl) or override_ttl <= 0:
-                raise ValueError("ttl_seconds 必须为正数")
-            expires_at = min(expires_at, now + override_ttl)
 
         remaining_ttl = max(1, int(math.ceil(expires_at - now)))
         secret = SecretToken(cleaned_token)

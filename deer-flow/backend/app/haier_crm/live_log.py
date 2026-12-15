@@ -185,9 +185,28 @@ def format_compact_tool_args(args: Any, *, max_chars: int = 180) -> str:
     return sanitize_live_log_message(raw, max_chars=max_chars)
 
 
+def _sanitize_live_log_meta(raw_meta: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """对结构化日志元数据中的所有文本字段递归执行敏感凭证脱敏，确保零明文凭证入队。"""
+    if not isinstance(raw_meta, Mapping) or not raw_meta:
+        return None
+
+    def _scrub(val: Any) -> Any:
+        if isinstance(val, str):
+            return sanitize_live_log_message(val, max_chars=240)
+        if isinstance(val, (int, float, bool)) or val is None:
+            return val
+        if isinstance(val, (list, tuple)):
+            return [_scrub(item) for item in list(val)[:20]]
+        if isinstance(val, Mapping):
+            return {str(k): _scrub(v) for k, v in list(val.items())[:20]}
+        return sanitize_live_log_message(str(val), max_chars=180)
+
+    return {str(k): _scrub(v) for k, v in raw_meta.items()}
+
+
 @dataclass(frozen=True, slots=True)
 class LiveLogEvent:
-    """单条真实运行期执行日志事件。"""
+    """单条真实运行期执行日志事件（同时携带技术文本与可选结构化业务语义元数据）。"""
 
     timestamp: str
     tag: str
@@ -198,6 +217,7 @@ class LiveLogEvent:
     tool_call_id: str | None = None
     tool_name: str | None = None
     phase: str | None = None
+    meta: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -287,6 +307,7 @@ class ThreadExecutionLogBus:
         tool_call_id: str | None = None,
         tool_name: str | None = None,
         phase: str | None = None,
+        meta: Mapping[str, Any] | None = None,
     ) -> LiveLogEvent | None:
         """向当前或指定 ``thread_id`` 的所有订阅者广播一条经脱敏的真实运行日志。
 
@@ -321,6 +342,7 @@ class ThreadExecutionLogBus:
             tool_call_id=tool_call_id.strip() if isinstance(tool_call_id, str) and tool_call_id.strip() else None,
             tool_name=tool_name.strip() if isinstance(tool_name, str) and tool_name.strip() else None,
             phase=phase.strip() if isinstance(phase, str) and phase.strip() else None,
+            meta=_sanitize_live_log_meta(meta),
         )
 
         try:
@@ -375,6 +397,7 @@ def emit_live_log(
     tool_call_id: str | None = None,
     tool_name: str | None = None,
     phase: str | None = None,
+    meta: Mapping[str, Any] | None = None,
 ) -> LiveLogEvent | None:
     """安全发射一条真实运行日志（吞吐内部异常，确保日志探针绝不影响主业务链路）。"""
     try:
@@ -387,6 +410,7 @@ def emit_live_log(
             tool_call_id=tool_call_id,
             tool_name=tool_name,
             phase=phase,
+            meta=meta,
         )
     except Exception:
         return None

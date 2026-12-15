@@ -804,9 +804,16 @@ def search_cn_web(
         )
         ranked, stats = _filter_and_rank_cn_results_with_stats(raw_candidates, max_results=limit)
         top_domains = ", ".join(list(dict.fromkeys(r["domain"] for r in ranked))[:6])
+        top_sources = list(dict.fromkeys(str(r.get("source_name") or r["domain"]) for r in ranked))[:6]
         emit_live_log(
             "cn_search",
             f"过滤完成 -> 保留境内={len(ranked)}条 拦截海外={stats['overseas_blocked']}条 域名=[{top_domains}]",
+            meta={
+                "kind": "cn_search_summary",
+                "query": cleaned_query,
+                "kept_count": len(ranked),
+                "sources": top_sources,
+            },
         )
         override_payload: dict[str, Any] = {
             "query": cleaned_query,
@@ -852,9 +859,16 @@ def search_cn_web(
 
     ranked, stats = _filter_and_rank_cn_results_with_stats(combined_raw, max_results=limit)
     top_domains = ", ".join(list(dict.fromkeys(r["domain"] for r in ranked))[:6])
+    top_sources = list(dict.fromkeys(str(r.get("source_name") or r["domain"]) for r in ranked))[:6]
     emit_live_log(
         "cn_search",
         f"过滤完成 -> 保留境内={len(ranked)}条 拦截海外={stats['overseas_blocked']}条 域名=[{top_domains}]",
+        meta={
+            "kind": "cn_search_summary",
+            "query": cleaned_query,
+            "kept_count": len(ranked),
+            "sources": top_sources,
+        },
     )
     payload: dict[str, Any] = {
         "query": cleaned_query,
@@ -1074,10 +1088,20 @@ def fetch_cn_webpage(
 
     decoded_html, detected_charset = _decode_cn_html_bytes_with_charset(raw_bytes, resp_ct)
     article = extract_clean_cn_article(decoded_html, url=current_url, max_chars=max_chars)
+    soup_for_meta = BeautifulSoup((decoded_html or "")[:8192], "html.parser")
+    page_title = _clean_whitespace(soup_for_meta.title.get_text(" ", strip=True)) if soup_for_meta.title else ""
+    src_name, cred_hint, _ = classify_cn_source(current_url, page_title)
     ms = int(round((time.perf_counter() - t0) * 1000))
     emit_live_log(
         "cn_fetch",
         f"GET {_short_url(current_url)} -> HTTP {resp_status} 编码={detected_charset} 原始={len(raw_bytes)}B 提取正文={len(article)}字符 ({ms}ms)",
+        meta={
+            "url": current_url,
+            "ok": True,
+            "source_name": src_name,
+            "credibility": cred_hint,
+            "title": page_title,
+        },
     )
     return article
 

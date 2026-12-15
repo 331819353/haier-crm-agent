@@ -295,20 +295,159 @@ class TestFeishuRealTimeRollingWorkLog:
             "📝 正在汇总多维事实依据",
         )
 
-        init_md = build_initial_rolling_work_log_text()
-        assert "🖥️ **Agent 实时运行日志**" in init_md
-        assert "```text\n" in init_md and init_md.endswith("\n```")
-        assert re.search(r"\[\d{2}:\d{2}:\d{2}\] \[agent\]", init_md) is not None
+        init_biz_md = build_initial_rolling_work_log_text()
+        assert "📊 **智能研判核验进度**" in init_biz_md
+        assert "```text" not in init_biz_md
         for canned in forbidden_canned_phrases:
-            assert canned not in init_md
+            assert canned not in init_biz_md
+
+        # 验证可通过 style="technical" 显式切换技术排障终端视图
+        init_tech_md = build_initial_rolling_work_log_text(style="technical")
+        assert "🖥️ **Agent 实时运行日志**" in init_tech_md
+        assert "```text\n" in init_tech_md and init_tech_md.endswith("\n```")
+        assert re.search(r"\[\d{2}:\d{2}:\d{2}\] \[agent\]", init_tech_md) is not None
 
         synthetic_ai_key = f"sk-live-terminal-{uuid.uuid4().hex}"
         monkeypatch.setenv("AI_API_KEY", synthetic_ai_key)
         accidental_jwt = make_test_jwt(sub="H_TERM_REDACT_01")
 
-        work_log = HaierRollingWorkLog(started_at=100.0)
+        # A. 默认业务友好视图（style="business"）：彻底消除黑框代码终端、HTTP状态码、字符集、毫秒耗时与多引擎刷屏噪音
+        biz_log = HaierRollingWorkLog(started_at=100.0)
+        assert biz_log.style == "business"
 
-        # 2. 注入进程内 ThreadExecutionLogBus 真实子步骤事件 + SSE 工具调用帧，校验幂等融合、代码围栏转义与敏感凭证脱敏
+        biz_log.ingest_live_log_event(
+            LiveLogEvent(
+                timestamp="[21:15:01]",
+                tag="llm",
+                message="请求模型 DeepSeek-V4-Flash (消息=3条, 可用工具=8个)",
+                formatted="[21:15:01] [llm] 请求模型 DeepSeek-V4-Flash (消息=3条, 可用工具=8个)",
+                seq=1,
+                thread_id="df_t1",
+            )
+        )
+        biz_log.ingest_live_log_event(
+            LiveLogEvent(
+                timestamp="[21:15:02]",
+                tag="tool",
+                message=f'调用 opportunity_mcp_query({{"customer_name":"山东重工","opportunity_id":"SJ2026098812","hdr":"Bearer {accidental_jwt}"}})',
+                formatted="",
+                seq=2,
+                thread_id="df_t1",
+                meta={"args": {"customer_name": "山东重工", "opportunity_id": "SJ2026098812", "hdr": f"Bearer {accidental_jwt}"}},
+            )
+        )
+        assert biz_log.record_tool_call(
+            "tc_crm_01",
+            "opportunity_mcp_query",
+            {"opportunity_id": "SJ2026098812"},
+        ) is False
+
+        biz_log.ingest_live_log_event(
+            LiveLogEvent(
+                timestamp="[21:15:03]",
+                tag="mcp",
+                message="响应 query_opportunity_details -> 状态=ok 字节=1842B 记录=5条 (168ms)",
+                formatted="",
+                seq=3,
+                thread_id="df_t1",
+                meta={"customer_name": "山东重工", "opportunity_id": "SJ2026098812", "record_count": 5},
+            )
+        )
+        assert biz_log.record_tool_result(
+            "tc_crm_01",
+            "opportunity_mcp_query",
+            f'{{"records":5,"snippet":"```injected```","secret":"{synthetic_ai_key}"}}',
+        ) is True
+
+        # 模拟一次五维公开情报检索（多个引擎并发请求 + 验证码跳过 + 过滤汇总 -> 在业务视图中必须折叠为单条清晰业务动作）
+        biz_log.ingest_live_log_event(
+            LiveLogEvent(
+                timestamp="[21:15:05]",
+                tag="tool",
+                message='调用 web_search({"query":"山东重工 招标公告 中标"})',
+                formatted="",
+                seq=4,
+                thread_id="df_t1",
+                tool_call_id="tc_search_01",
+                tool_name="web_search",
+                phase="start",
+                meta={"args": {"query": "山东重工 招标公告 中标"}},
+            )
+        )
+        biz_log.ingest_live_log_event(
+            LiveLogEvent(
+                timestamp="[21:15:06]",
+                tag="cn_search",
+                message="请求 百度搜索 GET https://www.baidu.com/s?wd=山东重工 -> HTTP 200 触发安全验证页跳过 原始命中=0条 (110ms)",
+                formatted="",
+                seq=5,
+                thread_id="df_t1",
+            )
+        )
+        biz_log.ingest_live_log_event(
+            LiveLogEvent(
+                timestamp="[21:15:07]",
+                tag="cn_search",
+                message="过滤完成 -> 保留境内=8条 拦截海外=2条 域名=[ccgp.gov.cn, ggzy.gov.cn]",
+                formatted="",
+                seq=6,
+                thread_id="df_t1",
+                meta={
+                    "kind": "cn_search_summary",
+                    "query": "山东重工 招标公告 中标",
+                    "kept_count": 8,
+                    "sources": ["中国政府采购网", "全国公共资源交易平台"],
+                },
+            )
+        )
+        biz_log.ingest_live_log_event(
+            LiveLogEvent(
+                timestamp="[21:15:09]",
+                tag="cn_fetch",
+                message="GET http://www.ccgp.gov.cn/p1.htm -> HTTP 200 编码=GB18030 原始=16384B 提取正文=2048字符 (125ms)",
+                formatted="",
+                seq=7,
+                thread_id="df_t1",
+                meta={
+                    "url": "http://www.ccgp.gov.cn/p1.htm",
+                    "ok": True,
+                    "source_name": "中国政府采购网",
+                    "credibility": "高",
+                    "title": "山东重工智慧园区项目公开招标公告",
+                },
+            )
+        )
+
+        biz_tool_md = biz_log.render_card_markdown("", now=115.0)
+        assert "📊 **智能研判核验进度**" in biz_tool_md
+        assert "已核验海尔政企 CRM 内部台账（客户：山东重工｜商机编号：SJ2026098812） → 调取到 5 条商机记录" in biz_tool_md
+        assert "已检索【招投标标讯】：「山东重工 招标公告 中标」 → 筛选出 8 条公开线索（涵盖中国政府采购网、全国公共资源交易平台等）" in biz_tool_md
+        assert "已精读核验原文（中国政府采购网｜高可信度）：《山东重工智慧园区项目公开招标公告》" in biz_tool_md
+        # 严格校验技术黑话、单引擎跳过噪音与敏感密钥 100% 不暴露给业务人员
+        for tech_noise in ("```text", "HTTP 200", "GB18030", "16384B", "168ms", "125ms", "触发安全验证页跳过", "[llm]", "[cn_fetch]"):
+            assert tech_noise not in biz_tool_md, f"业务进度视图不应暴露底层技术术语 {tech_noise}: {biz_tool_md}"
+        assert accidental_jwt not in biz_tool_md
+        assert synthetic_ai_key not in biz_tool_md
+
+        # 正文流式输出期：顶部自动折叠为单行生成状态条
+        biz_stream_md = biz_log.render_card_markdown("### 1. 战略客户基本面画像\n山东重工集团核心业务稳健", now=118.4)
+        assert "🔄 **正在实时生成研判报告**" in biz_stream_md
+        assert "已核验政企 CRM 商机 5 条" in biz_stream_md
+        assert biz_stream_md.endswith("▉")
+        assert accidental_jwt not in biz_stream_md
+        assert synthetic_ai_key not in biz_stream_md
+
+        biz_summary = biz_log.build_final_summary(now=120.2)
+        assert biz_summary is not None
+        assert "本次研判数据核验摘要" in biz_summary["summary_line"]
+        assert "已核验政企 CRM 内部商机 **5** 条" in biz_summary["summary_line"]
+        assert "交叉检索五维公开情报 **1** 轮" in biz_summary["summary_line"]
+        assert "精读权威信源原文 **1** 篇" in biz_summary["summary_line"]
+        assert "中国政府采购网" in biz_summary["summary_line"]
+
+        # B. 技术排障模式（HAIER_LIVE_LOG_STYLE=technical）：完整保留 12/5 行滚动终端代码块与技术统计
+        work_log = HaierRollingWorkLog(started_at=100.0, style="technical")
+
         work_log.ingest_live_log_event(
             LiveLogEvent(
                 timestamp="[21:15:01]",
@@ -329,7 +468,6 @@ class TestFeishuRealTimeRollingWorkLog:
                 thread_id="df_t1",
             )
         )
-        # 同一工具调用的 SSE 帧随后到达时必须自动幂等去重（不重复刷两行相同 [tool] 调用）
         assert work_log.record_tool_call(
             "tc_crm_01",
             "opportunity_mcp_query",
@@ -346,14 +484,12 @@ class TestFeishuRealTimeRollingWorkLog:
                 thread_id="df_t1",
             )
         )
-        # SSE 工具返回帧携带反引号 ``` 与敏感密钥：必须转义反引号防止截断代码块，并全量抹除密钥
         assert work_log.record_tool_result(
             "tc_crm_01",
             "opportunity_mcp_query",
             f'{{"records":2,"snippet":"```injected```","secret":"{synthetic_ai_key}"}}',
         ) is True
 
-        # 继续压入超过 12 条真实检索与抓取技术日志，验证 12 行终端滚动窗口
         for i in range(12):
             work_log.ingest_live_log_event(
                 LiveLogEvent(
@@ -382,7 +518,6 @@ class TestFeishuRealTimeRollingWorkLog:
         for canned in forbidden_canned_phrases:
             assert canned not in tool_phase_md
 
-        # 3. 模型正文流式输出期：顶部收缩为最新 5 条真实日志 ```text 块 + 分隔线 + 流式正文 ▉
         stream_phase_md = work_log.render_card_markdown("### 1. 战略客户基本面画像\n山东重工集团核心业务稳健", now=118.4)
         assert "🖥️ **Agent 实时运行日志**（已输出 " in stream_phase_md
         stream_code_body = stream_phase_md.split("```text\n", 1)[1].split("\n```\n\n---\n\n", 1)[0]
@@ -391,7 +526,6 @@ class TestFeishuRealTimeRollingWorkLog:
         assert accidental_jwt not in stream_phase_md
         assert synthetic_ai_key not in stream_phase_md
 
-        # 4. 终版真实日志条数与总耗时统计
         summary = work_log.build_final_summary(now=120.2)
         assert summary is not None
         assert summary["log_count"] >= 15
@@ -769,23 +903,27 @@ class TestFeishuRealTimeRollingWorkLog:
             alpha_final_text = extract_card_v2_text(alpha_patches[-1])
             all_wire_raw = "\n".join(alpha_patches + beta_patches)
 
-            # 2. 校验 Alpha 中间帧为 ```text 终端代码块且包含真实 [mcp]/[cn_search]/[cn_fetch]/[tool] 参数、状态码与耗时
-            assert "```text" in alpha_mid_md
-            assert "[mcp]" in alpha_mid_md
-            assert "[cn_search] 请求 360搜索 GET" in alpha_mid_md
-            assert "HTTP 200 原始命中=8条 (142ms)" in alpha_mid_md
-            assert "[cn_fetch] GET http://www.ccgp.gov.cn/sdzg.htm -> HTTP 200 编码=GB18030" in alpha_mid_md
-            assert '[tool] 调用 web_search({"query":"山东重工 招标公告"})' in alpha_mid_md
+            # 2. 校验默认业务视图中间帧：转化为业务可读的核验步骤（五维标签、中文权威渠道名），零技术黑话暴露
+            assert "```text" not in alpha_mid_md
+            assert "智能研判核验进度" in alpha_mid_md
+            assert "正在检索【招投标标讯】公开情报：「山东重工 招标公告」" in alpha_mid_md
+            assert "核验海尔政企 CRM 内部商机台账" in alpha_mid_md
+            assert "已精读核验原文（中国政府采购网｜高可信度）" in alpha_mid_md
+            for raw_jargon in ("HTTP 200", "GB18030", "24576B", "142ms", "[cn_fetch]", "[mcp]", "POST https://"):
+                assert raw_jargon not in alpha_mid_md, f"飞书业务卡片不应暴露底层技术日志 {raw_jargon}: {alpha_mid_md}"
 
             # 3. 严格校验双并发会话按 thread_id 100% 隔离，绝不串台
             assert "浪潮集团" not in "\n".join(alpha_patches)
             assert "山东重工" not in "\n".join(beta_patches)
-            assert "必应中国" in beta_mid_md and "浪潮集团算力招标" in beta_mid_md
+            assert "浪潮集团算力招标" in beta_mid_md and "招投标标讯" in beta_mid_md
 
-            # 4. 校验全程零敏感凭证泄露，且终版卡片干净定格并清理完所有队列订阅
+            # 4. 校验全程零敏感凭证泄露，终版卡片展示业务数据核验摘要且底部无冗余认证/注销按钮
             assert leaked_substep_jwt not in all_wire_raw
             assert user_jwt not in all_wire_raw
-            assert "运行统计：共输出" in alpha_final_text
+            assert "本次研判数据核验摘要" in alpha_final_text
+            assert "中国政府采购网" in alpha_final_text
+            assert "report_open_haier_auth_btn" not in alpha_patches[-1]
+            assert "report_logout_haier_btn" not in alpha_patches[-1]
             assert "1. 战略客户基本面画像" in alpha_final_text
             assert "### 1." not in alpha_final_text
             assert "▉" not in alpha_final_text

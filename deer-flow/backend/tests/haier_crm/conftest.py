@@ -647,6 +647,7 @@ class FakeLarkClient:
         self.patched_messages: list[dict[str, Any]] = []
         self.reactions: list[dict[str, Any]] = []
         self.resource_downloads: list[dict[str, Any]] = []
+        self.reply_thread_id_map: dict[str, str] = {}
         self._counter = 0
 
         message_ns = SimpleNamespace(
@@ -752,17 +753,28 @@ class FakeLarkClient:
             with contextlib.suppress(Exception):
                 parsed_content = json.loads(content_raw)
         out_id = self._next_msg_id("om_reply")
+        target_id = getattr(req, "message_id", None)
+        reply_in_thread = getattr(body, "reply_in_thread", None)
+        synth_thread_id = self.reply_thread_id_map.get(target_id) if isinstance(target_id, str) else None
+        if not synth_thread_id and reply_in_thread and isinstance(target_id, str) and target_id:
+            synth_thread_id = f"omt_auto_{target_id}"
+        synth_root_id = target_id if reply_in_thread and isinstance(target_id, str) and target_id else None
         self.replied_messages.append(
             {
                 "message_id": out_id,
-                "target_message_id": getattr(req, "message_id", None),
+                "target_message_id": target_id,
+                "thread_id": synth_thread_id,
+                "root_id": synth_root_id,
                 "msg_type": getattr(body, "msg_type", None),
-                "reply_in_thread": getattr(body, "reply_in_thread", None),
+                "reply_in_thread": reply_in_thread,
                 "content_raw": content_raw,
                 "content": parsed_content,
             }
         )
-        return FakeLarkResponse(code=0, data=SimpleNamespace(message_id=out_id))
+        return FakeLarkResponse(
+            code=0,
+            data=SimpleNamespace(message_id=out_id, thread_id=synth_thread_id, root_id=synth_root_id),
+        )
 
     def _message_patch(self, req: Any, option: Any = None) -> FakeLarkResponse:
         body = getattr(req, "request_body", None)

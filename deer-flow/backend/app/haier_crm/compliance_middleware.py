@@ -599,6 +599,7 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                 "llm",
                 f"请求模型 {model_label} (消息={msg_count}条, 可用工具={tool_count}个)",
                 thread_id=tid,
+                meta={"tools_locked": tool_count == 0, "msg_count": msg_count},
             )
             t0 = time.perf_counter()
             try:
@@ -653,6 +654,7 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                 "llm",
                 f"请求模型 {model_label} (消息={msg_count}条, 可用工具={tool_count}个)",
                 thread_id=tid,
+                meta={"tools_locked": tool_count == 0, "msg_count": msg_count},
             )
             t0 = time.perf_counter()
             try:
@@ -700,7 +702,8 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         tool_call = request.tool_call or {}
         tool_name = str(tool_call.get("name") or "unknown_tool").strip() or "unknown_tool"
         tool_call_id = str(tool_call.get("id") or "").strip() or None
-        compact_args = format_compact_tool_args(tool_call.get("args") or {}, max_chars=180)
+        raw_args = tool_call.get("args") or {}
+        compact_args = format_compact_tool_args(raw_args, max_chars=180)
         should_log = tool_name != "ask_clarification"
 
         with ctx:
@@ -712,6 +715,7 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                     tool_call_id=tool_call_id,
                     tool_name=tool_name,
                     phase="start",
+                    meta={"args": dict(raw_args) if isinstance(raw_args, Mapping) else compact_args},
                 )
             blocked = self._check_blocked_tool_call(request)
             if blocked is not None:
@@ -763,7 +767,8 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         tool_call = request.tool_call or {}
         tool_name = str(tool_call.get("name") or "unknown_tool").strip() or "unknown_tool"
         tool_call_id = str(tool_call.get("id") or "").strip() or None
-        compact_args = format_compact_tool_args(tool_call.get("args") or {}, max_chars=180)
+        raw_args = tool_call.get("args") or {}
+        compact_args = format_compact_tool_args(raw_args, max_chars=180)
         should_log = tool_name != "ask_clarification"
 
         with ctx:
@@ -775,6 +780,7 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                     tool_call_id=tool_call_id,
                     tool_name=tool_name,
                     phase="start",
+                    meta={"args": dict(raw_args) if isinstance(raw_args, Mapping) else compact_args},
                 )
             blocked = self._check_blocked_tool_call(request)
             if blocked is not None:
