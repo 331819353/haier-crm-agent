@@ -10,6 +10,9 @@
 !.env.example
 !**/.env.example
 
+# Podman 首次启动生成的 PostgreSQL 密码，仅供本机挂载。
+/.podman-secrets/
+
 # DeerFlow 运行期状态、数据库、进程标识与日志文件（全层级忽略，保护在线守护进程数据）
 .deer-flow/
 **/.deer-flow/

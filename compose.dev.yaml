@@ -1,0 +1,8 @@
+# 开发模式沿用同一个服务和数据卷，仅挂载业务代码，避免主机虚拟环境覆盖容器依赖。
+services:
+  gateway:
+    environment:
+      GATEWAY_RELOAD: "1"
+      WATCHFILES_FORCE_POLLING: "true"
+    volumes:
+      - ./deer-flow/backend/app:/app/backend/app:ro

@@ -37,7 +37,7 @@
    - **全栈长连接池复用与按协程 `ContextVar` 严格隔离鉴权**：
      - **政企 CRM-MCP 连接池**：复用事件循环级 `httpx.AsyncClient` 长连接池（64 并发连接 / 24 Keep-Alive）与 300s 远端工具 Schema 缓存，通过 `_ContextScopedBearerAuth` 按当前协程 `ContextVar` 逐请求动态注入发言人个人 `Bearer Token` 并禁用响应 Cookie 驻留，确保 10+ 用户同时查询 MCP 时 **100% 零串票** 且省去重复 TLS 握手与冗余 `tools/list` 往返。
      - **国内公开情报双层无死锁专用线程池 + Singleflight 同词合并**：`cn_web_tools.py` 独立划分外层工具池（36 线程）与内层多搜索引擎扇出池（108 线程），复用无状态 `httpx.Client` 长连接池（160 连接），并对瞬时同词并发检索启用 **Singleflight 在途合并 + 30s 短时缓存**，显著降低外部搜索引擎反爬触发率。
-     - **海尔大模型网关连接池与 SQLite 并发锁加固**：`EnvAwareChatOpenAI` 跨会话共享 `128` 连接长连接池；SQLite Checkpointer / Store / ORM 统一启用 `WAL` 模式与 `30s busy_timeout`。
+     - **模型连接池和 PostgreSQL 持久化**。`EnvAwareChatOpenAI` 跨会话共享 128 个连接。应用数据、LangGraph Checkpointer、Store 和飞书事件去重使用同一个 PostgreSQL 数据库。
    - **飞书 OpenAPI 专用线程池、长连接池与 `429`/`99991400` 频控退避自愈**：为 `lark-oapi` 挂载无状态 `HTTPAdapter(pool_maxsize=64)` 长连接池、冷启动租户 Token 刷新互斥锁与 32 线程飞书专用执行器；关键卡片（首帧进度卡、认证卡、澄清卡、终版报告卡）遇飞书 `429` / `99991400` 瞬时限流自动指数退避带抖动重试，流式中间进度帧在多会话高并发下自动错峰平滑降频并优雅合并限流帧。
 
 ---
@@ -48,7 +48,11 @@
 haier-crm-agent/
 ├── .gitignore                                    # 忽略 .env 本地密钥文件与运行期缓存目录
 ├── .env.example                                  # 环境变量脱敏配置模板（仅含占位符，零真实密钥）
-├── start.sh                                      # 一键启动脚本（配置 PYTHONPATH 并以单进程启动网关）
+├── start.sh                                      # Podman 启动、检查、日志和停止命令
+├── Containerfile                                 # 使用 uv.lock 构建带 PostgreSQL 驱动的 Python 网关镜像
+├── compose.yaml                                  # 单进程网关和 PostgreSQL 17（pgvector 0.8.2）
+├── compose.dev.yaml                              # 开发热重载配置
+├── deploy/gateway.py                             # 容器内读取配置和密码，启动网关
 ├── README.md                                     # 项目说明与部署运维指南
 ├── docs/
 │   ├── feishu-bot-setup-guide.md                 # 飞书机器人零基础创建、权限一键导入与长连接配置说明书
@@ -99,32 +103,35 @@ haier-crm-agent/
 
 ---
 
-## 四、快速启动与交互说明
+## 四、使用 Podman 启动
 
-### 1. 配置环境变量
+### 1. 准备环境
+
+在项目根目录执行以下命令。主机需要 Podman、支持 `up --wait` 的 Compose 提供程序和 OpenSSL。macOS 上先挂载 `/Volumes/SBHui`，脚本会检查挂载点并在需要时启动已有的默认虚拟机。
 
 ```bash
-# 进入项目根目录
-cp .env.example .env
+podman compose version
+cp -n .env.example .env
 chmod 600 .env
-# 编辑 .env 填入 FEISHU_APP_ID、FEISHU_APP_SECRET、AI_API_KEY 以及 HAIER_IAM_CLIENT_ID / HAIER_IAM_CLIENT_SECRET
 ```
 
-### 2. 一键启动、状态检查与停止服务
+在 `.env` 填写飞书、模型和海尔 IAM 凭证。网关只读挂载该文件。首次启动会生成 `.podman-secrets/` 下的两个随机密码，分别用于 PostgreSQL 初始化和网关登录。请保留这两个文件，部署时无需手填数据库连接串。
+
+### 2. 启动和检查
 
 ```bash
 ./start.sh
-# 开发热重载模式：
-# ./start.sh --dev
-# 查看本机是否有正在运行的实例：
-# ./start.sh --status
-# 停止本机所有网关与飞书长连接进程：
-# ./start.sh --stop
+./start.sh --status
+curl -fsS http://127.0.0.1:8001/health/ready
+./start.sh --logs
 ```
 
-> **说明**：`start.sh` 固定使用 `--workers 1` 单进程异步协程并发模式启动，确保飞书卡片交互回调、`/api/haier-auth/*` 海尔 IAMA 回调与 MCP 工具调用共享同一进程内存内的零落盘 `InMemoryTokenVault`。
->
-> ⚠️ **关键部署提示（严禁同一 `FEISHU_APP_ID` 多机同时在线）**：飞书 WebSocket 长连接集群（`wss://msg-frontier.feishu.cn`）会对共用同一个 `FEISHU_APP_ID` 的所有在线客户端实例执行**随机/轮询负载均衡分流**。若远程服务器与本地开发机使用同一 `FEISHU_APP_ID` 同时运行 `./start.sh`，约一半飞书消息与卡片点击会被分发至本地开发机（导致弹出的认证链接指向本地局域网 IP 而使远程用户跳转失败）。**远程部署运行时，请务必在本地开发机执行 `./start.sh --stop` 关闭本地实例（或为本地联调单独创建测试飞书应用 `FEISHU_APP_ID`），并在远程服务器 `.env` 中显式配置 `HAIER_AUTH_PUBLIC_BASE_URL=http(s)://<远程域名或服务器可达IP:端口>`。**
+脚本使用 `podman build` 构建网关，再通过 `podman compose` 在后台运行 `postgres` 和 `gateway`。首次启动从空库建表，不导入备份，也不挂载旧的 `deer-flow/.deer-flow`。数据库使用 `docker.io/pgvector/pgvector:0.8.2-pg17`，只在项目网络内监听。初始化会在 `deerflow` 库启用 `vector` 扩展，数据保存在 `feishurobot_pg17data` 卷。工作文件和内部密钥保存在独立的 `feishurobot_runtime` 卷。
+
+- **检查服务**　`/health/ready` 应返回 `status=ready`、`database=ok` 和 `checkpointer=ok`。如修改了 `GATEWAY_PORT`，请使用相应端口。飞书长连接需另查网关日志中的 `connected to wss://`。按 `Ctrl+C` 可退出日志查看，容器继续运行。
+- **开发调试**　`./start.sh --dev` 在同一项目中挂载 `deer-flow/backend/app` 并开启热重载。运行 `./start.sh` 切回普通模式。
+- **停止和更新配置**　`./start.sh --stop` 只停止并移除本项目容器与网络，保留数据卷。修改 `.env` 或配置文件后执行 `./start.sh --stop && ./start.sh`，让容器重新挂载最新文件。重启会清空内存中的个人登录凭证。
+- **单实例**　同一个 `FEISHU_APP_ID` 只运行一个网关。旧版主机进程或其他机器上的同一应用需要先停用，避免分流飞书消息和认证回调。
 
 ### 3. 飞书交互指令与按钮一览
 
@@ -145,5 +152,6 @@ chmod 600 .env
 
 ```bash
 cd deer-flow/backend
-uv run pytest tests/haier_crm -v
+# 开发环境离线测试跳过在线模型和外部搜索。
+uv run pytest tests/haier_crm -k 'not test_live_end_to_end and not test_live_mainland' -q
 ```

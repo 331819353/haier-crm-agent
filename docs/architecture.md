@@ -25,7 +25,7 @@
    - 默认采用 `lark-oapi` **WebSocket 长连接（`lark.ws.Client`）** 同时接收消息事件（`im.message.receive_v1`）与交互卡片回调（`card.action.trigger`），无需公网域名、反向代理或内网穿透；同时保留可选的 **FastAPI Webhook 适配器** 供生产 DMZ 部署切换。
 5. **10+ 人瞬时高并发单进程异步隔离保障（`--workers 1` 零落盘前提下的高吞吐设计）**：
    - 为严守个人凭证「零落盘、仅驻留单进程内存 `InMemoryTokenVault`」红线，系统在单进程异步架构下消除全部串行与线程池瓶颈：`ChannelManager` 并发工作协程池扩容至 `24`（`config.yaml -> channels.max_concurrency: 24`），网关事件循环默认配备 `64+` 线程通用 I/O 池；
-   - **三组物理隔离专用线程池与四套长连接池**：公开检索外层工具池（36 线程）+ 内层搜索引擎扇出池（108 线程，消除嵌套池饥饿死锁）+ 飞书 OpenAPI 专用线程池（32 线程，杜绝检索阻塞卡片收发）；同时为政企 CRM-MCP（`_ContextScopedBearerAuth` 协程 `ContextVar` 级个人凭证隔离 + 300s 工具 Schema 缓存）、海尔大模型网关（`EnvAwareChatOpenAI` 128 连接共享池）、国内公开检索（160 连接无状态池 + Singleflight 瞬时同词合并 + 30s 缓存）以及 `lark-oapi`（`HTTPAdapter` 64 连接池 + 租户凭证刷新锁 + `429`/`99991400` 指数退避重试 + 多流错峰平滑节流）提供全链路连接复用，并在 SQLite Checkpointer/Store 全量开启 `WAL` 与 `busy_timeout=30000`。
+   - **三组物理隔离专用线程池与四套长连接池**：公开检索外层工具池（36 线程）+ 内层搜索引擎扇出池（108 线程，消除嵌套池饥饿死锁）+ 飞书 OpenAPI 专用线程池（32 线程，杜绝检索阻塞卡片收发）；同时为政企 CRM-MCP（`_ContextScopedBearerAuth` 协程 `ContextVar` 级个人凭证隔离 + 300s 工具 Schema 缓存）、海尔大模型网关（`EnvAwareChatOpenAI` 128 连接共享池）、国内公开检索（160 连接无状态池 + Singleflight 瞬时同词合并 + 30s 缓存）以及 `lark-oapi`（`HTTPAdapter` 64 连接池 + 租户凭证刷新锁 + `429`/`99991400` 指数退避重试 + 多流错峰平滑节流）提供全链路连接复用，应用 ORM 与 LangGraph Checkpointer、Store 使用同一 PostgreSQL 数据库，各自维护连接池。
 
 ---
 
@@ -373,13 +373,18 @@ sequenceDiagram
 
 系统直接深度集成于上游 **ByteDance DeerFlow v2.3.0 (`deer-flow/backend`)** 原生 `Gateway + ChannelService` 架构中（复用 `lark-oapi` 独立事件循环长连接、LangGraph 线程持久化映射以及 `runtime.context["channel_user_id"]` 运行时非落盘身份传递），无需额外部署割裂的旁路进程。
 
+根目录的 Podman Compose 项目包含 `postgres` 和 `gateway` 两个服务。PostgreSQL 17 初始化脚本创建普通应用角色并启用 `vector` 扩展。数据库版本、扩展和角色权限通过健康检查后，网关从只读密码文件构造内网连接串并在空库中创建业务表、会话表和 LangGraph 表。后续启动复用项目数据卷。单个网关进程在内存中分发实时事件，关闭本地全文索引和历史归档。个人单点登录凭证仅在该进程内有效。
+
 ### 8.1 最终代码目录结构
 
 ```text
 /Users/susan/Documents/FeiShuRobot/
 ├── README.md                                  # 项目快速启动、环境变量与飞书机器人配置说明（全简体中文）
 ├── .env.example                               # 环境变量模板（零真实凭证）
-├── start.sh                                   # 一键启动脚本（校验环境并拉起 DeerFlow Gateway + Feishu 长连接）
+├── start.sh                                   # Podman 启停和健康检查
+├── Containerfile                              # 基于 Python 3.12 构建单进程网关
+├── compose.yaml                               # PostgreSQL 17（pgvector 0.8.2） 与 Gateway 服务
+├── deploy/gateway.py                          # 加载密钥、校验数据库配置并启动网关
 ├── docs/
 │   ├── feishu-bot-setup-guide.md              # 飞书机器人零基础创建、6项最小权限一键导入与长连接配置说明书
 │   └── architecture.md                        # 系统架构、零持久化认证、国内公开情报与实时滚动工作日志设计文档（本文档）

@@ -1475,6 +1475,7 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
             assert not ui_trad, f"飞书机器人卡片 UI 文案中发现繁体字: {sorted(set(ui_trad))}"
 
     def test_config_extensions_public_skill_and_gateway_import_cleanly(self, monkeypatch):
+        from app.gateway.health import resolve_checkpointer_config
         from app.haier_crm.compliance_middleware import HaierComplianceMiddleware
         from deerflow.agents.middlewares.configured_extensions import load_configured_extension_middlewares
         from deerflow.config.app_config import AppConfig
@@ -1496,7 +1497,9 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
             assert "HAIER" not in env_name or "TOKEN" not in env_name, (
                 f"严禁在 config.yaml 中声明静态海尔凭证环境变量 ${env_name}!"
             )
-            if env_name.endswith("_URL") or "BASE" in env_name:
+            if env_name == "DATABASE_URL":
+                monkeypatch.setenv(env_name, "postgresql://deerflow@postgres.invalid/deerflow")
+            elif env_name.endswith("_URL") or "BASE" in env_name:
                 monkeypatch.setenv(env_name, "https://api.example.invalid/v1")
             else:
                 monkeypatch.setenv(env_name, f"dummy-{env_name.lower()}")
@@ -1506,6 +1509,17 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
 
         ext_cfg = ExtensionsConfig.from_file(str(ext_file))
         app_cfg = AppConfig.from_file(str(config_file))
+
+        # 通过网关实际使用的解析器校验会话检查点与应用数据共用 PostgreSQL。
+        checkpoint = resolve_checkpointer_config(app_cfg)
+        assert app_cfg.database.backend == "postgres"
+        assert checkpoint is not None and checkpoint.type == "postgres"
+        assert checkpoint.connection_string == app_cfg.database.postgres_url == "postgresql://deerflow@postgres.invalid/deerflow"
+        assert app_cfg.run_events.backend == "db"
+        assert app_cfg.dedupe_storage.backend == "postgres"
+        assert app_cfg.stream_bridge.type == "memory"
+        assert not app_cfg.task_continuity.enabled
+        assert app_cfg.memory.backend_config["retrieval_adapter"] == ""
 
         # 校验 config.yaml 外部检索与抓取工具已彻底切换为中国大陆直连工具链（零海外 DuckDuckGo / Jina）
         assert "ddg_search" not in raw_yaml and "jina_ai" not in raw_yaml
@@ -1531,6 +1545,22 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
         import app.gateway.app as gateway_app_mod
 
         assert hasattr(gateway_app_mod, "app")
+
+    def test_podman_deployment_uses_isolated_pgvector_17(self):
+        """核对实际部署清单，避免重新引入旧数据目录、额外数据库或主机数据库端口。"""
+        import yaml
+
+        deployment = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
+        services = deployment["services"]
+        assert set(services) == {"gateway", "postgres"}
+        postgres = services["postgres"]
+        assert postgres["image"] == "docker.io/pgvector/pgvector:0.8.2-pg17"
+        assert not postgres.get("ports")
+        assert "pg17data:/var/lib/postgresql/data" in postgres["volumes"]
+        gateway = services["gateway"]
+        assert gateway["depends_on"]["postgres"]["condition"] == "service_healthy"
+        assert "runtime:/app/.deer-flow" in gateway["volumes"]
+        assert not any("deer-flow/.deer-flow" in mount for mount in gateway["volumes"])
 
     def test_feishu_bot_setup_guide_batch_import_json_and_scope_consistency(self):
         """验证飞书机器人配置说明书中的一键批量导入权限 JSON 语法合法且与源码审计最小权限集、README 100% 一致。"""

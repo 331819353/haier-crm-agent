@@ -11,7 +11,7 @@
 在开始操作前，请先留意下图中**标黄的关键先后顺序**：
 
 - 飞书开放平台在保存「使用长连接接收事件 / 回调」时，会**实时检测您的本地程序是否已经连上飞书服务器**。
-- 因此，**必须先在第四步启动本地 `./start.sh`，保持终端在线运行，再去第五步配置飞书后台的「事件与回调」**，否则飞书后台会提示“未检测到应用连接信息”而无法保存！
+- 因此，**必须先在第四步启动本地 `./start.sh`，保持网关容器在线，再去第五步配置飞书后台的「事件与回调」**，否则飞书后台会提示“未检测到应用连接信息”而无法保存！
 
 ```mermaid
 flowchart TD
@@ -145,23 +145,23 @@ flowchart TD
 
 在前往飞书后台配置「事件与回调」之前，**请务必先在本地把服务跑起来**：
 
-1. 打开终端，执行一键启动脚本：
+1. 确认已安装 Podman 和支持 `up --wait` 的 Compose 提供程序。macOS 上请先挂载 SBHui，然后启动服务并查看网关日志。
    ```bash
    cd /Users/susan/Documents/FeiShuRobot
    ./start.sh
+   ./start.sh --logs
    ```
 
 2. 观察终端输出，当看到类似以下日志时，说明本地程序已经成功与飞书开放平台建立好 WebSocket 长连接心跳：
    ```text
-   🚀 启动海尔政企 CRM 飞书智能研判平台 (127.0.0.1:8001) ...
    INFO:     Application startup complete.
    INFO:     [Feishu] using domain: https://open.feishu.cn
    INFO:     Feishu channel started
    [Lark] [INFO] connected to wss://msg-frontier.feishu.cn/ws/v2?...
    ```
 
-3. **保持该终端窗口处于运行状态（不要按 `Ctrl+C` 关闭）**，然后立即回到浏览器进行下一步飞书后台配置。
-   - *(架构提示：`./start.sh` 内部已固定配置 `--workers 1` 单进程异步协程并发模式，既确保零落盘内存凭证库 `InMemoryTokenVault` 在同一进程内一致共享，也避免多进程争抢飞书长连接事件。请确保同一个 `FEISHU_APP_ID` 只运行一个 `./start.sh` 实例。)*
+3. **保持网关容器运行**，回到浏览器配置飞书后台。按 `Ctrl+C` 可退出日志查看。执行 `./start.sh --status` 查看服务状态。
+   - *(架构提示：网关固定使用 `workers=1` 单进程异步协程并发模式，既确保零落盘内存凭证库 `InMemoryTokenVault` 在同一进程内一致共享，也避免多进程争抢飞书长连接事件。请确保同一个 `FEISHU_APP_ID` 只运行一个 `./start.sh` 实例。)*
 
 ---
 
@@ -236,8 +236,8 @@ flowchart TD
 在正式开始端到端测试前，请最后核对一次本地 `.env` 中的海尔 IAMA 单点登录回调配置：
 
 - 打开 `/Users/susan/Documents/FeiShuRobot/.env` 查看 `HAIER_AUTH_PUBLIC_BASE_URL` 与 `GATEWAY_HOST`：
-  - **自动识别部署服务器 IP（默认推荐）**：默认配置 `GATEWAY_HOST=0.0.0.0` 且 `HAIER_AUTH_PUBLIC_BASE_URL=auto`（即使旧版 `.env` 仍保留了 `http://127.0.0.1:8001`，启动时也会自动识别本服务器真实物理网卡 IP 并升级跳转地址，绝不会误跳 `127.0.0.1`）；运行 `./start.sh` 时终端会直接打印 `🔗 海尔 IAM 授权回调地址（redirect_uri）: http://<部署服务IP>:8001/api/haier-auth/callback`，将该地址登记至海尔 IAMA `https://iama.haier.net` 应用后台合法 `redirect_uri` 白名单即可。
-  - **指定多网卡 IP 或反向代理域名场景**：若服务器存在多张业务网卡需固定某一个 IP，可在 `.env` 中设置 `HAIER_SERVER_IP=<部署服务IP>`；若通过企业域名反向代理对外提供服务，可将 `HAIER_AUTH_PUBLIC_BASE_URL` 设为 `https://crm-bot.haier.net`，登记对应 `/api/haier-auth/callback` 白名单后重启 `./start.sh`。
+  - **自动识别部署服务器 IP（默认推荐）**：默认配置 `GATEWAY_HOST=0.0.0.0` 且 `HAIER_AUTH_PUBLIC_BASE_URL=auto`（即使旧版 `.env` 仍保留了 `http://127.0.0.1:8001`，启动时也会自动识别本服务器真实物理网卡 IP 并升级跳转地址，绝不会误跳 `127.0.0.1`）；运行 `./start.sh` 时终端会直接打印 `海尔 IAM 授权回调地址 http://<部署服务IP>:8001/api/haier-auth/callback`，将该地址登记至海尔 IAMA `https://iama.haier.net` 应用后台合法 `redirect_uri` 白名单即可。
+  - **指定多网卡 IP 或反向代理域名场景**：若服务器存在多张业务网卡需固定某一个 IP，可在 `.env` 中设置 `HAIER_SERVER_IP=<部署服务IP>`；若通过企业域名反向代理对外提供服务，可将 `HAIER_AUTH_PUBLIC_BASE_URL` 设为 `https://crm-bot.haier.net`，登记对应 `/api/haier-auth/callback` 白名单后执行 `./start.sh --stop && ./start.sh`。
   - **双通道无缝兜底**：即使在海尔 IAMA 回调白名单尚未批复的过渡期内，员工依然可以直接在机器人弹出的「仅本人可见」专属认证卡片下方的**密码掩码输入框**中粘贴个人 Bearer Token，点击 `[安全注入并继续分析]` 直接完成内存态认证！
 
 ---
@@ -255,7 +255,7 @@ flowchart TD
 
 ### 8.3 端到端 6 步验收测试清单
 
-版本发布生效（建议此时按 `Ctrl+C` 重启一次 `./start.sh`，让终端日志自动打印出 `[Feishu] discovered bot_open_id=ou_...`）后，请按以下清单逐项打勾验收：
+版本发布生效后，用 `./start.sh --logs` 查看飞书连接日志，按以下清单逐项验收。
 
 - [ ] **1. 在线连通与帮助卡片验收**
   - 在群内发送：`@海尔政企战略商机研判助手 /help`（或在私聊直接发送 `/help`）。
@@ -291,11 +291,11 @@ flowchart TD
 
 | 序号 | 遇到的现象或报错提示 | 根本原因 | 一步解决方法 |
 | :---: | :--- | :--- | :--- |
-| 1 | 飞书后台保存「使用长连接接收事件/回调」时弹窗报错：**“未检测到应用连接信息，请先建立长连接”** | 本地尚未运行 `./start.sh`，或 `.env` 中的 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 填写有误（如多了空格、引号或复制错行）。 | 检查 `.env` 中的 `FEISHU_APP_ID` 与 `FEISHU_APP_SECRET`，在本地终端先执行 `./start.sh` 看到 `connected to wss://...` 后，保持终端不关再去飞书后台点击保存。 |
+| 1 | 飞书后台保存「使用长连接接收事件/回调」时弹窗报错：**“未检测到应用连接信息，请先建立长连接”** | 本地尚未运行 `./start.sh`，或 `.env` 中的 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 填写有误（如多了空格、引号或复制错行）。 | 检查 `.env` 中的 `FEISHU_APP_ID` 与 `FEISHU_APP_SECRET`，在本地终端先执行 `./start.sh`，再用 `./start.sh --logs` 确认出现 `connected to wss://...`，保持网关容器运行并回到飞书后台点击保存。 |
 | 2 | 在群里 `@机器人` 发送消息后**没有任何反应**，本地终端也没有打印 `parsed message` 日志 | ① 忘记在「事件配置」添加 `im.message.receive_v1`；<br>② 漏开通 `im:message.group_at_msg:readonly` 权限；<br>③ 配置完后**忘记在「版本管理与发布」发布新版本**；<br>④ 群消息用的是 `@所有人`（本系统安全规则明确忽略 `@所有人`）。 | 按第四章一键批量导入 6 项权限 -> 核对第六章 `im.message.receive_v1` 已添加 -> 前往「版本管理与发布」创建新版本并发布生效 -> 在群内专门 `@机器人名称` 提问。 |
 | 3 | 1 对 1 私聊给机器人发消息无响应，或飞书客户端提示“该机器人暂不支持接收消息” | 漏开通 `im:message.p2p_msg:readonly`（读取用户发给机器人的单聊消息）权限，或开通后未发布新版本。 | 在「权限管理」通过第四章 JSON 补齐 `im:message.p2p_msg:readonly` 权限，并创建发布一个新版本。 |
 | 4 | 点击认证卡片上的按钮或提交密码表单时，飞书顶部弹出红色提示：**“交互失败 / 操作超时（错误码 200340 或 200621）”** | 在「事件与回调」页面只配置了第一个页签「事件配置」，**漏配了第二个页签「回调配置」**中的「使用长连接接收回调」+ **`card.action.trigger`**（或误选成了不支持长连接的旧版卡片回调），或添加后未重新发版。 | 打开飞书后台「事件与回调」 -> 切换到顶部 **「回调配置」** 页签 -> 订阅方式保存为 **「使用长连接接收回调」** -> 添加新版 **`card.action.trigger`（卡片回传交互）** -> 重新创建并发布版本。 |
 | 5 | 在飞书搜索框或群聊「添加机器人」列表里**搜不到刚创建的机器人** | ① 应用从未发布过线上版本；<br>② 当前操作人的飞书账号不在「版本管理与发布 -> 可用范围」勾选的部门或人员名单内。 | 进入「版本管理与发布」创建新版本 -> 点击「可用范围 - 编辑」将您本人及目标业务团队加入可用范围 -> 提交发布。 |
 | 6 | 点击卡片中的 **`[🔐 点击进行海尔认证]`** 后浏览器打不开页面，或海尔 IAMA 页面提示 `redirect_uri` 不合法 | 服务器防火墙未放行 `8001` 端口，或 `./start.sh` 启动时打印的 `http://<部署服务IP>:8001/api/haier-auth/callback` 尚未加入海尔 IAMA 应用后台白名单。 | 确认服务器安全组/防火墙已放行 `8001` 端口（如需指定特定网卡 IP 或域名可配置 `HAIER_SERVER_IP` / `HAIER_AUTH_PUBLIC_BASE_URL`），并将终端打印的 `/api/haier-auth/callback` 地址登记进海尔 IAMA 后台白名单后重启 `./start.sh`；过渡期可直接在飞书认证卡片下方的密码掩码框粘贴个人凭证完成认证。 |
 | 7 | 机器人能回复文字卡片，但无法点亮 `OK` / `DONE` 表情，或终端日志报 `code=99991672` 权限不足 | 漏开通了 `im:message.reactions:write_only`（消息表情回复）或 `im:message:update`（更新消息卡片）权限。 | 复制本文第四章 4.1 节的批量导入 JSON 到飞书后台「权限管理 -> 批量导入/导出权限」一键补齐，并发布新版本。 |
-| 8 | 消息有时能触发回复、有时卡住，或者刚认证完紧接着提问又提示未认证 | 多台电脑或多个终端窗口同时使用同一个 `FEISHU_APP_ID` 启动了多个 `./start.sh` 进程（飞书长连接在多客户端在线时会按集群模式随机分流事件，而零落盘内存凭证仅保存在各自进程内存中）。 | 检查并关闭多余终端或测试机上的进程，确保同一个 `FEISHU_APP_ID` 在同一时刻仅运行唯一一个 `./start.sh` 单进程服务。 |
+| 8 | 消息有时能触发回复、有时卡住，或者刚认证完紧接着提问又提示未认证 | 多台电脑或多套部署同时使用同一个 `FEISHU_APP_ID` 运行网关（飞书长连接在多客户端在线时会按集群模式随机分流事件，而零落盘内存凭证仅保存在各自进程内存中）。 | 在多余的部署上执行 `./start.sh --stop`，同时检查旧版主机进程，确保同一应用只有一个网关在线。 |

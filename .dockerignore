@@ -1,0 +1,22 @@
+# 仅发送网关源码和依赖清单。Podman build 和 Compose 的构建提供程序都读取此文件。
+**
+!Containerfile
+!deer-flow/backend/pyproject.toml
+!deer-flow/backend/uv.lock
+!deer-flow/backend/README.md
+!deer-flow/backend/app/**
+!deer-flow/backend/packages/**
+!deploy/gateway.py
+
+# 即使这些文件位于上面放行的源码目录，也不能进入镜像或构建缓存。
+**/.env*
+**/.deer-flow
+**/.venv
+**/__pycache__
+**/*.py[cod]
+**/*.sqlite*
+**/*.db
+**/*.log
+**/*.pem
+**/*.key
+**/.DS_Store
