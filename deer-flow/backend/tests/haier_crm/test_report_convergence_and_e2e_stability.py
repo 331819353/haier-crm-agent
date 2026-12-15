@@ -17,9 +17,10 @@ from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.tools import BaseTool, tool
+from langchain_core.tools import tool
 
 from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
+
 from .conftest import (
     MockHaierMCPServer,
     create_feishu_harness,
@@ -82,7 +83,7 @@ class _StubbornEndlessToolCallerModel(BaseChatModel):
     def _llm_type(self) -> str:
         return "stubborn-endless-tool-caller"
 
-    def bind_tools(self, tools: Any, **kwargs: Any) -> "_StubbornEndlessToolCallerModel":
+    def bind_tools(self, tools: Any, **kwargs: Any) -> _StubbornEndlessToolCallerModel:
         names = [
             getattr(t, "name", None) or (t.get("name") if isinstance(t, dict) else str(t))
             for t in (tools or [])
@@ -136,7 +137,7 @@ class _PostToolEmptyOnceModel(BaseChatModel):
     def _llm_type(self) -> str:
         return "post-tool-empty-once"
 
-    def bind_tools(self, tools: Any, **kwargs: Any) -> "_PostToolEmptyOnceModel":
+    def bind_tools(self, tools: Any, **kwargs: Any) -> _PostToolEmptyOnceModel:
         names = [
             getattr(t, "name", None) or (t.get("name") if isinstance(t, dict) else str(t))
             for t in (tools or [])
@@ -602,3 +603,604 @@ class TestReportConvergenceAndE2EStability:
         assert user_jwt not in joined_live_logs
         assert live_api_key not in joined_live_logs
         assert elapsed_sec < 180.0
+
+    def test_oversized_crm_mcp_records_lossless_statistical_aggregation_and_detail_cap(self):
+        """证明超大政企CRM-MCP返回（例如集团客户 200 条商机台账 >90KB）自动产出 100% 精确的全量聚合统计并将输出严格控制在安全字符预算内。"""
+        from types import SimpleNamespace
+
+        from app.haier_crm import DEFAULT_HAIER_MCP_MAX_RESULT_CHARS, compact_oversized_mcp_body
+
+        records = []
+        expected_total_amount = 0.0
+        for idx in range(200):
+            amt = round(100.0 + (idx % 17) * 55.5, 2)
+            expected_total_amount += amt
+            stage = "已丢单" if idx % 5 == 0 else ("方案推进" if idx % 2 == 0 else "商务谈判")
+            industry = "智慧楼宇" if idx % 3 != 0 else "卡奥斯工业互联网"
+            records.append(
+                {
+                    "商机ID": f"SJ2026{idx:06d}",
+                    "商机名称": f"国家重点战略集团跨园区智慧能源与工业互联网改造第{idx}期大型工程项目",
+                    "统一社会信用代码": "91370000863051977N",
+                    "用户名": "山东重工集团有限公司",
+                    "产业生态（领域）": "智慧住居与工业互联网",
+                    "产业名称": industry,
+                    "商机阶段": stage,
+                    "商机负责人工号": f"H0168{idx % 6:03d}",
+                    "商机负责人姓名": f"客户经理{idx % 6}",
+                    "商机金额": f"{amt}",
+                    "备注冗余空字段": "",
+                    "扩展空列表": [],
+                }
+            )
+        raw_json = json.dumps({"total": 200, "records": records}, ensure_ascii=False, indent=2)
+        assert len(raw_json) > 65_000
+
+        fake_result = SimpleNamespace(isError=False, content=[SimpleNamespace(text=raw_json)], structuredContent=None)
+        compacted = compact_oversized_mcp_body(
+            raw_json,
+            parts=[raw_json],
+            call_result=fake_result,
+            max_chars=DEFAULT_HAIER_MCP_MAX_RESULT_CHARS,
+        )
+
+        assert len(compacted) <= DEFAULT_HAIER_MCP_MAX_RESULT_CHARS + 500
+        assert "全量台账无损聚合统计" in compacted
+        assert "共 200 条" in compacted
+        assert f"{expected_total_amount:,.2f}" in compacted
+        assert "91370000863051977N" in compacted
+        assert "方案推进" in compacted and "商务谈判" in compacted and "已丢单" in compacted
+        assert "智慧楼宇" in compacted and "卡奥斯工业互联网" in compacted
+        # 验证在途高金额记录优先排在前面，而不会把已丢单排在首位
+        first_detail_idx = compacted.index("1. {")
+        first_detail_line = compacted[first_detail_idx : compacted.find("\n", first_detail_idx)]
+        assert "已丢单" not in first_detail_line
+
+    @pytest.mark.asyncio
+    async def test_four_stage_chinese_auto_compaction_covers_single_turn_multiturn_and_giant_paste(self, monkeypatch):
+        """证明四级中文/JSON精准上下文压缩同时覆盖：1) 多轮历史追问压缩；2) 单轮重度工具输出压缩与批次折叠；3) 超长单条用户粘贴首尾保留。"""
+        from types import SimpleNamespace
+
+        from langchain_core.messages.utils import count_tokens_approximately
+
+        from app.haier_crm import (
+            compact_model_request_to_budget,
+            estimate_model_request_tokens,
+            estimate_text_tokens,
+            reset_learned_provider_context_windows,
+        )
+
+        reset_learned_provider_context_windows()
+
+        # 1. 验证中文+CRM JSON分词估算彻底消除 LangChain len/4 的低估盲区
+        zh_crm_text = "山东重工集团有限公司智慧楼宇磁悬浮冷站改造商机台账金额2850万元" * 40
+        haier_tokens = estimate_text_tokens(zh_crm_text)
+        lc_approx = count_tokens_approximately([HumanMessage(content=zh_crm_text)])
+        assert haier_tokens > lc_approx * 2, f"中文高密度文本 Token 估算({haier_tokens})必须显著高于 len/4({lc_approx})"
+
+        # 2. 验证多轮追问 + 单轮重度工具结果在紧凑窗口（8000 tokens）下自动压缩至预算内，且不破坏原消息列表与 tool_call_id 配对
+        sys_msg = SystemMessage(content="海尔政企战略商机研判系统提示词 " + "合规准则" * 120)
+        history_and_active: list[BaseMessage] = [
+            HumanMessage(content="第一轮：请分析山东重工集团有限公司的战略商机"),
+            AIMessage(content="", tool_calls=[{"id": "hist_tc_1", "name": "opportunity_mcp_query", "args": {"customer_name": "山东重工"}}]),
+            ToolMessage(
+                content="【政企CRM-MCP 内部台账数据快照 | 日期：2026-12-15】\n" + ("历史商机明细记录行\n" * 600),
+                tool_call_id="hist_tc_1",
+                name="opportunity_mcp_query",
+            ),
+            AIMessage(content="第一轮四模块研判报告结论：" + ("战略深耕详细分析内容" * 350)),
+            HumanMessage(content="第二轮追问：请重点深挖该客户在智慧楼宇和卡奥斯工业互联网的最新招标标讯与竞争格局"),
+        ]
+        for idx in range(6):
+            history_and_active.append(
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": f"act_tc_{idx}", "name": "web_fetch", "args": {"url": f"https://www.ccgp.gov.cn/item_{idx}.html"}}],
+                )
+            )
+            history_and_active.append(
+                ToolMessage(
+                    content=f"【中国政府采购网 | 可信度：高 | 标讯#{idx}】\n" + ("招标公告技术参数与预算详情段落\n" * 450),
+                    tool_call_id=f"act_tc_{idx}",
+                    name="web_fetch",
+                )
+            )
+
+        original_snapshot = list(history_and_active)
+        fake_model = SimpleNamespace(model_name="DeepSeek-V4-Flash", max_tokens=2048, profile={"max_input_tokens": 8000})
+        req = ModelRequest(
+            model=fake_model,
+            messages=history_and_active,
+            system_message=sys_msg,
+            tool_choice=None,
+            tools=[],
+            response_format=None,
+            state={"messages": []},
+            runtime=None,
+        )
+        assert estimate_model_request_tokens(req) > 30_000
+
+        outcome = compact_model_request_to_budget(req, effective_window=8000, model_label="DeepSeek-V4-Flash")
+        assert outcome.compacted is True
+        assert outcome.final_tokens <= outcome.target_input_budget + 128
+        # 原消息实例 100% 未被原地篡改
+        assert len(history_and_active) == len(original_snapshot)
+        assert len(str(history_and_active[2].content)) > 5000
+
+        compacted_msgs = list(outcome.request.messages)
+        # 当前用户追问必须保留，且所有存活的 AIMessage.tool_calls 与 ToolMessage 必须严格一一成对
+        assert any(isinstance(m, HumanMessage) and "第二轮追问" in str(m.content) for m in compacted_msgs)
+        alive_call_ids = {
+            tc["id"]
+            for m in compacted_msgs
+            if isinstance(m, AIMessage)
+            for tc in (getattr(m, "tool_calls", None) or [])
+            if isinstance(tc, dict) and "id" in tc
+        }
+        alive_tool_ids = {m.tool_call_id for m in compacted_msgs if isinstance(m, ToolMessage)}
+        assert alive_call_ids == alive_tool_ids
+
+        # 3. 验证第 4 级极端兜底：单条十万字用户粘贴文本也能安全首尾截断塞入窗口
+        giant_user_req = ModelRequest(
+            model=fake_model,
+            messages=[HumanMessage(content="头部关键商机编号SJ20269999 " + ("超长粘贴背景资料文本" * 8000) + " 尾部核心诉求定级")],
+            system_message=SystemMessage(content="系统提示"),
+            tool_choice=None,
+            tools=[],
+            response_format=None,
+            state={"messages": []},
+            runtime=None,
+        )
+        giant_outcome = compact_model_request_to_budget(giant_user_req, effective_window=4000, model_label="DeepSeek-V4-Flash")
+        assert giant_outcome.compacted is True
+        assert giant_outcome.final_tokens <= 4000
+        shrunk_user_txt = str(giant_outcome.request.messages[0].content)
+        assert "SJ20269999" in shrunk_user_txt
+        assert "尾部核心诉求定级" in shrunk_user_txt
+
+    @pytest.mark.asyncio
+    async def test_gateway_small_window_self_learning_and_emergency_overflow_retry_in_compliance_middleware(self):
+        """证明当远端模型网关实际窗口（如 6000 tokens）小于本地配置（128000）并抛出 400/500 上下文超限错误时，HaierComplianceMiddleware 自动学习真实窗口、压缩重试成功产出完整四模块报告，且后续调用直接按自学习窗口前置压缩不再报错。"""
+        from types import SimpleNamespace
+
+        from app.haier_crm import (
+            HaierComplianceMiddleware,
+            estimate_model_request_tokens,
+            get_learned_provider_context_window,
+            reset_learned_provider_context_windows,
+        )
+
+        reset_learned_provider_context_windows()
+        try:
+            mw = HaierComplianceMiddleware()
+            fake_model = SimpleNamespace(
+                model_name="Haier-Gateway-6K-Model",
+                max_tokens=4096,
+                profile={"max_input_tokens": 128_000},
+            )
+
+            class _GatewayOverflowError(Exception):
+                def __init__(self, msg: str, status_code: int = 400) -> None:
+                    super().__init__(msg)
+                    self.status_code = status_code
+
+            def _make_bloated_messages() -> list[BaseMessage]:
+                msgs: list[BaseMessage] = [HumanMessage(content="请分析海尔战略客户全量商机并输出四模块研判报告")]
+                for i in range(4):
+                    msgs.append(
+                        AIMessage(
+                            content="",
+                            tool_calls=[{"id": f"ov_tc_{i}", "name": "web_fetch", "args": {"i": i}}],
+                        )
+                    )
+                    msgs.append(
+                        ToolMessage(
+                            content=f"【权威渠道#{i} | 可信度：高】\n" + ("战略客户公开招标与年度工作规划详情内容\n" * 260),
+                            tool_call_id=f"ov_tc_{i}",
+                            name="web_fetch",
+                        )
+                    )
+                return msgs
+
+            seen_attempts: list[int] = []
+
+            async def _strict_6k_gateway_handler(req: ModelRequest) -> ModelResponse:
+                est_toks = estimate_model_request_tokens(req)
+                seen_attempts.append(est_toks)
+                # 模拟海尔企业网关实际仅支持 7500 tokens（且首次以网关包装的 HTTP 500 中文/vLLM混合超限错误返回）
+                if est_toks > 7500:
+                    raise _GatewayOverflowError(
+                        f"Gateway Error 500: 请求失败，超出最大上下文限制，最大上下文长度为 7500，当前输入 {est_toks} tokens",
+                        status_code=500,
+                    )
+                return ModelResponse(result=[AIMessage(content=_sample_four_module_report("自愈网关测试集团"))])
+
+            req1 = ModelRequest(
+                model=fake_model,
+                messages=_make_bloated_messages(),
+                system_message=SystemMessage(content="基础系统提示"),
+                tool_choice=None,
+                tools=[],
+                response_format=None,
+                state={"messages": []},
+                runtime=None,
+            )
+
+            # 第 1 次请求：初始按 128k 窗口放行 -> 撞上网关真实 7500 上限 -> 自动捕获、学习 7500 窗口并压缩自愈重试成功！
+            res1 = await mw.awrap_model_call(req1, _strict_6k_gateway_handler)
+            assert len(seen_attempts) >= 2
+            assert seen_attempts[0] > 7500
+            assert seen_attempts[-1] <= 7500
+            assert "自愈网关测试集团" in str(res1.result[-1].content)
+            assert get_learned_provider_context_window("Haier-Gateway-6K-Model") == 7500
+
+            # 第 2 次请求：因为进程已自学习记忆 7500 真实窗口，在发往网关前即主动前置压缩至 <=7500，1 次直达零报错！
+            seen_attempts.clear()
+            req2 = ModelRequest(
+                model=fake_model,
+                messages=_make_bloated_messages(),
+                system_message=SystemMessage(content="基础系统提示"),
+                tool_choice=None,
+                tools=[],
+                response_format=None,
+                state={"messages": []},
+                runtime=None,
+            )
+            res2 = await mw.awrap_model_call(req2, _strict_6k_gateway_handler)
+            assert len(seen_attempts) == 1, f"自学习真实窗口后应前置一次命中不再撞墙，实际尝试 tokens={seen_attempts}"
+            assert seen_attempts[0] <= 7500
+            assert "### 4. 综合定级与决策建议" in str(res2.result[-1].content)
+        finally:
+            reset_learned_provider_context_windows()
+
+    def test_env_aware_chat_openai_clamps_wire_max_tokens_and_compacts_oversized_summarizer_prompt(self):
+        """证明底层 EnvAwareChatOpenAI._get_request_payload 自动钳制过大的 max_tokens 余量，并保护后台单消息摘要提示词永不挤爆上下文窗口。"""
+        from app.haier_crm import EnvAwareChatOpenAI, reset_learned_provider_context_windows
+
+        reset_learned_provider_context_windows()
+        llm = EnvAwareChatOpenAI(
+            model="DeepSeek-V4-Flash",
+            base_url="https://modelapi.haier.net/model/v1",
+            api_key="sk-unit-test-offline",
+            max_tokens=12288,
+        )
+        llm.profile = {"max_input_tokens": 16000}
+
+        # 1. 输入约 10000 tokens + 原定 max_tokens=12288 > 16000 窗口时，自动下调 payload['max_tokens'] 避免网关 400
+        medium_prompt = [
+            SystemMessage(content="系统规则"),
+            HumanMessage(content="客户商机台账核验明细" * 900),
+        ]
+        payload1 = llm._get_request_payload(medium_prompt)
+        effective_cap = payload1.get("max_completion_tokens") or payload1.get("max_tokens")
+        assert isinstance(effective_cap, int)
+        assert 256 <= effective_cap < 12288
+
+        # 2. 模拟 SummarizationMiddleware 传入单条巨型 XML 转义摘要提示词（>30000 tokens > 16000 窗口），自动首尾保留收敛
+        huge_summary_prompt = [
+            HumanMessage(content="<existing_summary>前序摘要</existing_summary>\n<new_messages>" + ("&quot;商机字段&quot;:" * 4000) + "</new_messages>")
+        ]
+        payload2 = llm._get_request_payload(huge_summary_prompt)
+        shrunk_content = payload2["messages"][0]["content"]
+        assert len(shrunk_content) < len(huge_summary_prompt[0].content)
+        assert "<existing_summary>前序摘要</existing_summary>" in shrunk_content
+        assert "</new_messages>" in shrunk_content
+
+    def test_feishu_compact_command_classification_card_and_llm_error_fallback_localization(self):
+        """证明飞书 /compact（压缩上下文）指令识别、Card 2.0 反馈卡片及上游 LLM 错误中文化与敏感凭证脱敏完整性。"""
+        from app.channels.commands import classify_haier_feishu_command
+        from app.channels.feishu_haier import build_compact_result_card, localize_feishu_system_fallback_text
+
+        assert classify_haier_feishu_command("/compact") == "compact"
+        assert classify_haier_feishu_command("@_user_1 /compact") == "compact"
+        assert classify_haier_feishu_command("压缩上下文") == "compact"
+        assert classify_haier_feishu_command("@机器人 压缩会话") == "compact"
+        # 正常包含“压缩”字样的业务提问绝不能误判为控制指令
+        assert classify_haier_feishu_command("分析海尔空气压缩机园区节能商机") is None
+
+        card_json = build_compact_result_card(
+            status="compacted",
+            thread_id="df_topic_compact_01",
+            removed_count=14,
+            preserved_count=6,
+        )
+        parsed_card = json.loads(card_json)
+        assert parsed_card["schema"] == "2.0"
+        assert "14" in card_json and "6" in card_json
+
+        sample_jwt = make_test_jwt(sub="H_LEAK_GUARD")
+        raw_overflow_fallback = (
+            f"LLM request failed: Error code: 400 - This model's maximum context length is 65536 tokens. "
+            f"Bearer {sample_jwt}"
+        )
+        zh_overflow = localize_feishu_system_fallback_text(raw_overflow_fallback)
+        assert "LLM request failed" not in zh_overflow
+        assert "/compact" in zh_overflow
+        assert sample_jwt not in zh_overflow
+
+        for eng_provider_msg in (
+            "The configured LLM provider is currently unavailable due to continuous failures. Circuit breaker is engaged to protect the system.",
+            "The configured LLM provider is temporarily throttling requests because the request rate increased too quickly (burst-rate limit).",
+            "The model's streaming response was interrupted before it could finish.",
+        ):
+            zh_msg = localize_feishu_system_fallback_text(eng_provider_msg)
+            assert zh_msg != eng_provider_msg
+            assert "The configured LLM provider" not in zh_msg
+
+    def test_stage0_reasoning_strip_durable_dedup_ai_report_digest_and_tool_call_pairing_repair(self):
+        """证明 Stage 0 历史思维链剥离与重复状态更新折叠、Stage 1b 历史长篇四模块报告骨架提炼，以及穿插隐藏消息/孤儿 ToolMessage 的严格配对自愈。"""
+        from types import SimpleNamespace
+
+        from app.haier_crm import (
+            compact_model_request_to_budget,
+            digest_ai_report_message_smart,
+        )
+
+        long_hist_report = (
+            _sample_four_module_report("青岛海尔战略测试集团")
+            + "\n"
+            + ("补充历史客户园区改造背景调研与设备清单明细段落。\n" * 180)
+        )
+        digested_ai = digest_ai_report_message_smart(AIMessage(content=long_hist_report), max_chars=1100)
+        digested_txt = str(digested_ai.content)
+        assert len(digested_txt) < len(long_hist_report) // 2
+        assert "### 1. 战略客户基本面画像" in digested_txt
+        assert "战略深耕" in digested_txt
+
+        # 构造同时包含：历史 reasoning_content 巨型思维链、多条重复 <durable_context_update>、超长 tool_calls 参数、
+        # 穿插隐藏提醒消息导致拆分 AIMessage(tool_calls) 与 ToolMessage、缺失第二个 ToolMessage、以及孤立 ToolMessage 的极端历史序列
+        interleaved_messages: list[BaseMessage] = [
+            HumanMessage(content="第一轮：全面梳理青岛海尔战略测试集团商机"),
+            ToolMessage(content="孤立残留的旧工具返回，没有任何前导 AIMessage", tool_call_id="orphan_tc_00", name="web_search"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "pair_tc_1", "name": "opportunity_mcp_query", "args": {"query": "青岛海尔" + ("冗余长参数" * 300)}},
+                    {"id": "pair_tc_2", "name": "web_search", "args": {"query": "青岛海尔 招标"}},
+                ],
+                additional_kwargs={"reasoning_content": "深度思考推理链过程文本..." * 600},
+            ),
+            HumanMessage(content="<system-reminder>框架穿插的隐藏运行提醒</system-reminder>", additional_kwargs={"hide_from_ui": True}),
+            ToolMessage(
+                content="【政企CRM-MCP 内部台账数据快照 | 日期：2026-12-15】\n商机总额 5600 万元",
+                tool_call_id="pair_tc_1",
+                name="opportunity_mcp_query",
+            ),
+            # 注意：故意缺失 pair_tc_2 的 ToolMessage，模拟历史裁剪异常遗留
+            HumanMessage(content="<durable_context_update>旧状态更新 #1</durable_context_update>", additional_kwargs={"hide_from_ui": True}),
+            HumanMessage(content="<durable_context_update>旧状态更新 #2</durable_context_update>", additional_kwargs={"hide_from_ui": True}),
+            HumanMessage(content="<durable_context_update>最新状态更新 #3</durable_context_update>", additional_kwargs={"hide_from_ui": True}),
+            AIMessage(
+                content=long_hist_report,
+                additional_kwargs={"reasoning_content": "第一轮报告生成前的长篇思维链..." * 500},
+            ),
+            HumanMessage(content="第二轮追问：结合第一轮结论给出高层拜访路线图"),
+        ]
+
+        fake_model = SimpleNamespace(model_name="DeepSeek-V4-Flash", max_tokens=2048, profile={"max_input_tokens": 9000})
+        req = ModelRequest(
+            model=fake_model,
+            messages=interleaved_messages,
+            system_message=SystemMessage(content="系统提示词"),
+            tool_choice=None,
+            tools=[],
+            response_format=None,
+            state={"messages": []},
+            runtime=None,
+        )
+        outcome = compact_model_request_to_budget(req, effective_window=9000, model_label="DeepSeek-V4-Flash")
+        assert outcome.compacted is True
+        assert "stage0_strip_stale_reasoning_and_updates" in outcome.stages_applied
+
+        out_msgs = list(outcome.request.messages)
+        # 1. 历史 reasoning_content 已被彻底剥离，早期重复 <durable_context_update> 已被折叠
+        for m in out_msgs:
+            if isinstance(m, AIMessage):
+                assert "reasoning_content" not in (m.additional_kwargs or {})
+        durable_updates = [str(m.content) for m in out_msgs if isinstance(m, HumanMessage) and "<durable_context_update>" in str(m.content)]
+        assert len(durable_updates) <= 1
+
+        # 2. 孤儿 ToolMessage (orphan_tc_00) 已被清除，且任何存活 AIMessage(tool_calls) 之后必紧跟一一对应的 ToolMessage（含自动补齐的 pair_tc_2）
+        assert all(getattr(m, "tool_call_id", None) != "orphan_tc_00" for m in out_msgs)
+        for idx, m in enumerate(out_msgs):
+            if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
+                declared_ids = [tc["id"] for tc in m.tool_calls]
+                following_tools = out_msgs[idx + 1 : idx + 1 + len(declared_ids)]
+                assert all(isinstance(tm, ToolMessage) for tm in following_tools)
+                assert [tm.tool_call_id for tm in following_tools] == declared_ids
+
+    def test_wire_payload_multi_message_compaction_for_memory_updater_and_direct_tool_history(self):
+        """证明 EnvAwareChatOpenAI._get_request_payload 对双消息后台调用（MemoryUpdater / GoalEvaluator / oneshot_llm）及多轮直调均能保护系统 Schema 指令并安全收敛至窗口内。"""
+        from app.haier_crm import EnvAwareChatOpenAI, estimate_message_tokens, reset_learned_provider_context_windows
+
+        reset_learned_provider_context_windows()
+        llm = EnvAwareChatOpenAI(
+            model="DeepSeek-V4-Flash",
+            base_url="https://modelapi.haier.net/model/v1",
+            api_key="sk-unit-test-offline",
+            max_tokens=12288,
+        )
+        llm.profile = {"max_input_tokens": 8000}
+
+        # 1. 模拟 MemoryUpdater / GoalEvaluator 的 [SystemMessage, 巨型 HumanMessage] 双消息后台调用
+        critical_sys_schema = '你必须严格输出合法 JSON：{"facts_to_add": [], "facts_to_update": []}'
+        giant_memory_user = (
+            "【待提炼会话记忆头部：客户山东重工集团】\n"
+            + ("历史事实条目与多轮长对话转写记录文本段落\n" * 2200)
+            + "\n【尾部输出约束：仅返回 JSON，禁止附带 Markdown 代码块以外的解释】"
+        )
+        two_msg_payload = llm._get_request_payload(
+            [
+                SystemMessage(content=critical_sys_schema),
+                HumanMessage(content=giant_memory_user),
+            ]
+        )
+        wire_msgs = two_msg_payload["messages"]
+        assert len(wire_msgs) == 2
+        # 系统指令 Schema 100% 完整无损，巨型 user 消息首尾核心保留且总传输 token + max_completion_tokens <= 8000
+        assert wire_msgs[0]["content"] == critical_sys_schema
+        assert "客户山东重工集团" in wire_msgs[1]["content"]
+        assert "尾部输出约束" in wire_msgs[1]["content"]
+        total_wire_in = 12 + sum(estimate_message_tokens(m) for m in wire_msgs)
+        wire_max_out = two_msg_payload.get("max_completion_tokens") or two_msg_payload.get("max_tokens") or 0
+        assert total_wire_in + wire_max_out <= 8000
+
+        # 2. 模拟绕过中间件的 5+ 条多轮带 tool_calls + reasoning_content 直调：验证不破坏 assistant/tool 成对协议
+        multi_msgs: list[BaseMessage] = [
+            SystemMessage(content="系统规则"),
+            HumanMessage(content="旧轮次提问"),
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "w_tc_1", "name": "web_fetch", "args": {"url": "https://www.gov.cn/a.html"}}],
+                additional_kwargs={"reasoning_content": "历史长推理链" * 1500},
+            ),
+            ToolMessage(content="长网页正文内容" * 2500, tool_call_id="w_tc_1", name="web_fetch"),
+            AIMessage(content="旧轮次结论"),
+            HumanMessage(content="最新轮次提问：输出定级结果"),
+        ]
+        multi_payload = llm._get_request_payload(multi_msgs)
+        m_wire = multi_payload["messages"]
+        assert sum(estimate_message_tokens(m) for m in m_wire) <= int(8000 * 0.88) + 64
+        assert m_wire[-1]["content"] == "最新轮次提问：输出定级结果"
+        called_ids = {
+            tc["id"]
+            for m in m_wire
+            if m.get("role") == "assistant"
+            for tc in (m.get("tool_calls") or [])
+            if isinstance(tc, dict) and "id" in tc
+        }
+        responded_ids = {m.get("tool_call_id") for m in m_wire if m.get("role") == "tool"}
+        assert called_ids == responded_ids
+
+    @pytest.mark.asyncio
+    async def test_slash_skill_deduplication_console_tool_pruning_and_http_413_recovery(self):
+        """证明斜杠激活 /strategic-opportunity-analysis 重复全文自动去重、Web 控制台冗余工具 Schema 自动剥离，以及 HTTP 413 网关负载过大错误自动压缩自愈。"""
+        from types import SimpleNamespace
+
+        from app.haier_crm import (
+            HaierComplianceMiddleware,
+            estimate_model_request_tokens,
+            is_haier_context_overflow_error,
+            reset_learned_provider_context_windows,
+        )
+
+        reset_learned_provider_context_windows()
+        mw = HaierComplianceMiddleware()
+
+        @tool("opportunity_mcp_query")
+        def _mcp_t(customer_name: str) -> str:
+            """查询政企CRM商机台账。"""
+            return customer_name
+
+        @tool("review_skill_package")
+        def _console_review_t(skill_dir: str) -> str:
+            """Web 控制台打包技能审查专属工具。"""
+            return skill_dir
+
+        @tool("present_shared_artifact")
+        def _console_artifact_t(artifact_path: str) -> str:
+            """Web 控制台共享产物展示工具。"""
+            return artifact_path
+
+        @tool("list_uploaded_files")
+        def _blocked_upload_t() -> str:
+            """列举上传文件。"""
+            return ""
+
+        replayed_slash_msg = HumanMessage(
+            content=(
+                '<slash_skill_activation>\n'
+                '<skill name="strategic-opportunity-analysis" category="public" path="/mnt/skills/public/strategic-opportunity-analysis/SKILL.md">\n'
+                '<skill_content encoding="xml-escaped">\n'
+                + ("《战略用户商机智能分析》重复注入的九千字技能正文段落\n" * 450)
+                + '</skill_content>\n</skill>\n'
+                '<user_request>请分析青岛海尔生物医疗战略商机并定级</user_request>\n'
+                '</slash_skill_activation>'
+            ),
+            additional_kwargs={"hide_from_ui": True, "slash_skill_activation": True},
+        )
+        user_msg = HumanMessage(content="/strategic-opportunity-analysis 请分析青岛海尔生物医疗战略商机并定级")
+
+        fake_model = SimpleNamespace(model_name="Haier-Proxy-413", max_tokens=4096, profile={"max_input_tokens": 128_000})
+        raw_req = ModelRequest(
+            model=fake_model,
+            messages=[
+                replayed_slash_msg,
+                user_msg,
+                AIMessage(content="", tool_calls=[{"id": "p413_1", "name": "opportunity_mcp_query", "args": {"customer_name": "海尔生物"}}]),
+                ToolMessage(
+                    content="【政企CRM-MCP 内部台账数据快照 | 日期：2026-12-15】\n" + ("海尔生物商机明细数据行\n" * 600),
+                    tool_call_id="p413_1",
+                    name="opportunity_mcp_query",
+                ),
+            ],
+            system_message=SystemMessage(content="基础系统提示"),
+            tool_choice=None,
+            tools=[_mcp_t, _console_review_t, _console_artifact_t, _blocked_upload_t],
+            response_format=None,
+            state={"messages": []},
+            runtime=None,
+        )
+
+        prepared = mw._prepare_model_request(raw_req)
+        bound_tool_names = [t.name for t in (prepared.tools or [])]
+        assert bound_tool_names == ["opportunity_mcp_query"]
+
+        deduped_slash_txt = str(prepared.messages[0].content)
+        assert len(deduped_slash_txt) < 800
+        assert "<user_request>请分析青岛海尔生物医疗战略商机并定级</user_request>" in deduped_slash_txt
+
+        # 模拟反向代理/企业网关直接抛出无窗口数字的纯 HTTP 413 Request Entity Too Large
+        class _Http413Error(Exception):
+            status_code = 413
+
+        err_413 = _Http413Error("413 Request Entity Too Large")
+        assert is_haier_context_overflow_error(err_413) is True
+
+        seen_tokens: list[int] = []
+
+        async def _proxy_413_handler(req: ModelRequest) -> ModelResponse:
+            toks = estimate_model_request_tokens(req)
+            seen_tokens.append(toks)
+            if len(seen_tokens) == 1:
+                raise err_413
+            return ModelResponse(result=[AIMessage(content=_sample_four_module_report("青岛海尔生物医疗"))])
+
+        res = await mw.awrap_model_call(raw_req, _proxy_413_handler)
+        assert len(seen_tokens) == 2
+        assert seen_tokens[1] < seen_tokens[0]
+        assert "青岛海尔生物医疗" in str(res.result[-1].content)
+
+    def test_tightened_config_yaml_loads_cleanly_with_bounded_sandbox_memory_and_summarization(self):
+        """验证生产 config.yaml 全部防上下文膨胀预算项（沙箱读盘、国内检索、持久摘要、记忆注入、产物句柄上限）均通过 AppConfig 严格校验。"""
+        from deerflow.config.app_config import AppConfig
+        from deerflow.config.memory_config import MemoryConfig
+
+        cfg_path = DEERFLOW_ROOT / "config.yaml"
+        raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        resolved_cfg = AppConfig.resolve_env_variables(raw_cfg)
+        # 验证 Pydantic 模型严格解析无任何字段报错
+        app_cfg = AppConfig.model_validate(
+            {
+                k: v
+                for k, v in resolved_cfg.items()
+                if k not in {"summarization", "memory", "title", "guardrails", "authorization", "tool_search", "subagents", "checkpointer"}
+            }
+        )
+        assert app_cfg.sandbox.read_file_output_max_chars <= 16000
+        assert app_cfg.sandbox.ls_output_max_chars <= 8000
+        assert app_cfg.tool_artifacts.max_entries <= 30
+
+        web_search_cfg = app_cfg.get_tool_config("web_search")
+        web_fetch_cfg = app_cfg.get_tool_config("web_fetch")
+        assert web_search_cfg is not None and web_search_cfg.model_extra.get("max_results") <= 6
+        assert web_fetch_cfg is not None and web_fetch_cfg.model_extra.get("max_chars") <= 8000
+
+        mem_cfg = MemoryConfig.model_validate(resolved_cfg["memory"])
+        assert mem_cfg.enabled is True
+        assert mem_cfg.backend_config["max_facts"] <= 60
+        assert mem_cfg.backend_config["max_injection_tokens"] <= 1200
+
+        sum_dict = resolved_cfg["summarization"]
+        assert sum_dict["enabled"] is True
+        assert sum_dict["trim_tokens_to_summarize"] <= 2500

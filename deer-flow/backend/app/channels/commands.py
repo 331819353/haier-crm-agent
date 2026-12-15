@@ -13,7 +13,7 @@ from typing import Literal
 FEISHU_TASK_COMMAND = "/task"
 FEISHU_TASK_START_SUBCOMMAND = "start"
 
-HaierFeishuCommandKind = Literal["new", "auth", "logout", "status", "help"]
+HaierFeishuCommandKind = Literal["new", "auth", "logout", "status", "compact", "help"]
 
 HAIER_FEISHU_NEW_SESSION_COMMANDS: frozenset[str] = frozenset(
     {
@@ -49,6 +49,14 @@ HAIER_FEISHU_STATUS_COMMANDS: frozenset[str] = frozenset(
     {
         "/status",
         "状态",
+    }
+)
+
+HAIER_FEISHU_COMPACT_COMMANDS: frozenset[str] = frozenset(
+    {
+        "/compact",
+        "压缩上下文",
+        "压缩会话",
     }
 )
 
@@ -173,6 +181,8 @@ def classify_haier_feishu_command(text: str) -> HaierFeishuCommandKind | None:
             return "logout"
         if head == "/status":
             return "status"
+        if head == "/compact":
+            return "compact"
         if head == "/help":
             return "help"
         return None
@@ -185,6 +195,8 @@ def classify_haier_feishu_command(text: str) -> HaierFeishuCommandKind | None:
         return "logout"
     if lowered in HAIER_FEISHU_STATUS_COMMANDS:
         return "status"
+    if lowered in HAIER_FEISHU_COMPACT_COMMANDS:
+        return "compact"
     if lowered in HAIER_FEISHU_HELP_COMMANDS:
         return "help"
     return None

@@ -36,6 +36,7 @@ from app.channels.feishu_haier import (
     HAIER_ROLLING_WORK_LOG_METADATA_KEY,
     HAIER_WORK_LOG_SUMMARY_METADATA_KEY,
     FeishuEventDeduplicator,
+    build_compact_result_card,
     build_dm_fallback_notice_card,
     build_file_shield_card,
     build_haier_auth_card_v2,
@@ -3389,6 +3390,98 @@ class FeishuChannel(Channel):
                     chat_type=parsed.chat_type,
                     topic_id=topic_id,
                 ),
+                raw_card_content=True,
+                reply_in_thread=True,
+            )
+            return
+
+        if command == "compact":
+            thread_id: str | None = None
+            owner_uid: str | None = None
+            store = self.config.get("channel_store")
+            if store is not None or self._connection_repo is not None:
+                try:
+                    routing = await self._resolve_routing(_RoutingAttempt(parsed))
+                    owner_uid = routing.owner_user_id
+                    probe = InboundMessage(
+                        channel_name=self.name,
+                        chat_id=parsed.chat_id,
+                        user_id=parsed.sender_id,
+                        text="",
+                        topic_id=routing.topic_id,
+                        connection_id=routing.connection_id,
+                        owner_user_id=routing.owner_user_id,
+                        workspace_id=routing.workspace_id,
+                    )
+                    thread_id = await lookup_thread_id(probe, repo=self._connection_repo, store=store)
+                except Exception:
+                    logger.debug("[Feishu] 上下文压缩跳过会话存储读取", exc_info=True)
+
+            if not thread_id:
+                await self._reply_card(
+                    parsed.msg_id,
+                    build_compact_result_card(status="no_thread", thread_id=None),
+                    raw_card_content=True,
+                    reply_in_thread=True,
+                )
+                return
+
+            compact_card_payload = build_compact_result_card(status="auto_active", thread_id=thread_id)
+            try:
+                import os
+                from urllib.parse import quote
+
+                import httpx
+
+                from app.gateway.csrf_middleware import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, generate_csrf_token
+                from app.gateway.internal_auth import create_internal_auth_headers
+                from deerflow.utils.http_policy import control_plane_trust_env
+
+                gw_port = os.getenv("GATEWAY_PORT", "8001").strip() or "8001"
+                gw_url = (
+                    str(self.config.get("gateway_url") or "").strip()
+                    or os.getenv("DEER_FLOW_CHANNELS_GATEWAY_URL", "").strip()
+                    or f"http://127.0.0.1:{gw_port}"
+                ).rstrip("/")
+                csrf_tok = generate_csrf_token()
+                auth_headers = (
+                    create_internal_auth_headers(owner_user_id=owner_uid)
+                    if owner_uid
+                    else create_internal_auth_headers()
+                )
+                req_headers = {
+                    **auth_headers,
+                    CSRF_HEADER_NAME: csrf_tok,
+                    "Cookie": f"{CSRF_COOKIE_NAME}={csrf_tok}",
+                }
+                async with httpx.AsyncClient(trust_env=control_plane_trust_env(gw_url), timeout=45.0) as http:
+                    resp = await http.post(
+                        f"{gw_url}/api/threads/{quote(thread_id, safe='')}/compact",
+                        json={"force": True},
+                        headers=req_headers,
+                    )
+                if resp.status_code == 200:
+                    data = resp.json() or {}
+                    if data.get("compacted"):
+                        compact_card_payload = build_compact_result_card(
+                            status="compacted",
+                            thread_id=thread_id,
+                            removed_count=int(data.get("removed_message_count") or 0),
+                            preserved_count=int(data.get("preserved_message_count") or 0),
+                        )
+                    else:
+                        compact_card_payload = build_compact_result_card(
+                            status="already_compact",
+                            thread_id=thread_id,
+                        )
+                elif resp.status_code == 409:
+                    compact_card_payload = build_compact_result_card(status="busy", thread_id=thread_id)
+            except Exception:
+                logger.warning("[Feishu] 触发网关话题手动压缩失败，降级依赖运行时四级自动压缩: thread_id=%s", thread_id, exc_info=True)
+
+            await self._reply_card(
+                parsed.msg_id,
+                compact_card_payload,
                 raw_card_content=True,
                 reply_in_thread=True,
             )

@@ -69,13 +69,13 @@ tools:
   - name: web_search
     group: web
     use: app.haier_crm.cn_web_tools:cn_web_search_tool
-    max_results: 8
+    max_results: 6
 
   - name: web_fetch
     group: web
     use: app.haier_crm.cn_web_tools:cn_web_fetch_tool
     timeout: 8
-    max_chars: 12000
+    max_chars: 8000
 
   - name: read_file
     group: file:read
@@ -88,12 +88,12 @@ tools:
   - name: glob
     group: file:read
     use: deerflow.sandbox.tools:glob_tool
-    max_results: 100
+    max_results: 50
 
   - name: grep
     group: file:read
     use: deerflow.sandbox.tools:grep_tool
-    max_results: 100
+    max_results: 50
 
 tool_search:
   enabled: false
@@ -101,17 +101,21 @@ tool_search:
 
 tool_output:
   enabled: true
-  externalize_min_chars: 16000
-  preview_head_chars: 2500
-  preview_tail_chars: 1500
-  fallback_max_chars: 30000
-  fallback_head_chars: 8000
+  externalize_min_chars: 14000
+  preview_head_chars: 3200
+  preview_tail_chars: 1400
+  fallback_max_chars: 14000
+  fallback_head_chars: 9000
   fallback_tail_chars: 3000
   storage_subdir: ".tool-results"
   exempt_tools:
     - read_file
     - read_file_tool
-    - opportunity_mcp_query
+
+tool_artifacts:
+  enabled: true
+  max_entries: 30
+  inject_model_context: true
 
 # ============================================================================
 # 本地沙箱与公共技能挂载配置
@@ -120,9 +124,9 @@ sandbox:
   use: deerflow.sandbox.local:LocalSandboxProvider
   prewarm: false
   prewarm_max_concurrent: 1
-  bash_output_max_chars: 20000
-  read_file_output_max_chars: 50000
-  ls_output_max_chars: 20000
+  bash_output_max_chars: 16000
+  read_file_output_max_chars: 16000
+  ls_output_max_chars: 8000
   bash_command_timeout: 600
 
 skills:
@@ -137,15 +141,29 @@ title:
   max_chars: 60
   model_name: null
 
+memory:
+  enabled: true
+  mode: middleware
+  injection_enabled: true
+  manager_class: deermem
+  backend_config:
+    max_facts: 60
+    max_injection_tokens: 1200
+
+# 中文与 JSON 台账在通用近似计数器（len/4）下存在约 3 倍密度差，采用双触发阈值（9000 近似 token ≈ 3万真实中文 token，或累计 14 条消息）
+# 并使用基于 token 上限（而非固定消息条数）的保留策略，同时控制单次摘要分块为 2500（预留 HTML 转义空间），配合四级实时请求压缩彻底杜绝上下文超限
 summarization:
   enabled: true
   model_name: null
   trigger:
     - type: tokens
-      value: 32000
+      value: 9000
+    - type: messages
+      value: 14
   keep:
-    type: messages
-    value: 10
+    type: tokens
+    value: 4500
+  trim_tokens_to_summarize: 2500
 
 # ============================================================================
 # 安全护栏配置 — 强制落实 SKILL.md 规则 5（禁用本地上传文件枚举与图片读取）

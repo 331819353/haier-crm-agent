@@ -3785,3 +3785,43 @@ def test_overflow_retry_still_shrinks_when_the_estimate_contradicts_the_limit(de
     assert len(seen) == 2
     assert count_tokens_approximately(seen[1]) <= estimated * 0.6
     assert seen[1][-1] == messages[-1]
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        pytest.param(
+            "You passed 2600 input tokens and requested 200 output tokens. However, the model's context length is only 2000 tokens, resulting in a maximum input length of 1800 tokens. Please reduce the length of the input prompt.",
+            id="newer-vllm-only",
+        ),
+        pytest.param(
+            "The input (2600 tokens) is longer than the model's context length (2000 tokens).",
+            id="sglang",
+        ),
+        pytest.param(
+            "Range of input length should be [1, 2000]",
+            id="dashscope-range",
+        ),
+        pytest.param(
+            "请求失败：上下文长度超限，最大上下文长度为 2000，当前输入 2600 tokens",
+            id="zh-enterprise-gateway",
+        ),
+    ],
+)
+def test_additional_gateway_overflow_phrasings_classify_and_recover_single_turn_tool_loop(detail: str) -> None:
+    from langchain_core.messages import ToolMessage
+
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages: list[Any] = [HumanMessage(content="请分析战略客户商机")]
+    for idx in range(6):
+        messages.append(AIMessage(content="", tool_calls=[{"id": f"call-{idx}", "name": "web_fetch", "args": {"i": idx}}]))
+        messages.append(ToolMessage(content="公开权威情报正文" * 350, tool_call_id=f"call-{idx}", name="web_fetch"))
+
+    seen: list[list[Any]] = []
+    error = FakeError(f"Error code: 400 - {detail}", status_code=400)
+    assert middleware._classify_error(error) == (False, "context_overflow")
+
+    result = asyncio.run(middleware.awrap_model_call(SimpleNamespace(messages=messages), _overflow_once(error, seen)))
+    assert result.content == "recovered"
+    assert len(seen) == 2
+    assert seen[1][0].content == "请分析战略客户商机"

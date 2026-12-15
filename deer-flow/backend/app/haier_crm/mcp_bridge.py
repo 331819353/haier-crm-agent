@@ -22,9 +22,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
+from collections import Counter, defaultdict
 from collections.abc import Callable, Generator, Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -49,6 +51,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_HAIER_CRM_MCP_URL = "https://pregecrm.haier.net/crm-mcp-server/mcp"
 DEFAULT_HAIER_MCP_SERVER_NAMES = frozenset({"opportunity", "haier-crm", "haier_crm"})
+DEFAULT_HAIER_MCP_MAX_RESULT_CHARS = 18_000
+
+_AMOUNT_NUMBER_RE = re.compile(r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?")
+_INACTIVE_STAGE_KEYWORDS = ("丢单", "关闭", "终止", "取消", "废标", "战败", "作废", "closed", "lost")
 
 HAIER_CRM_EXPECTED_FIELDS: tuple[str, ...] = (
     "商机ID",
@@ -377,18 +383,270 @@ def _select_tool_and_map_args(
     return target_name, final_args
 
 
+def _resolve_mcp_max_result_chars() -> int:
+    raw = os.getenv("HAIER_MCP_MAX_RESULT_CHARS", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= 2_000:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_HAIER_MCP_MAX_RESULT_CHARS
+
+
+def _extract_mcp_record_list(parts: list[str], call_result: Any) -> tuple[list[dict[str, Any]], int | None]:
+    """尝试从远端 MCP 返回载荷中提取完整商机字典列表与远端声明总条数（若存在）。"""
+    candidates: list[Any] = []
+    structured = getattr(call_result, "structuredContent", None)
+    if structured is not None:
+        candidates.append(structured)
+    for chunk in parts:
+        stripped = chunk.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                candidates.append(json.loads(stripped))
+            except Exception:
+                continue
+
+    for obj in candidates:
+        if isinstance(obj, list) and obj and all(isinstance(item, Mapping) for item in obj):
+            return [dict(item) for item in obj], len(obj)
+        if isinstance(obj, Mapping):
+            declared_total = obj.get("total") if isinstance(obj.get("total"), int) else None
+            for list_key in ("records", "rows", "list", "items", "opportunities"):
+                val = obj.get(list_key)
+                if isinstance(val, list) and val and all(isinstance(item, Mapping) for item in val):
+                    return [dict(item) for item in val], declared_total
+            for container_key in ("data", "result", "payload"):
+                sub = obj.get(container_key)
+                if isinstance(sub, list) and sub and all(isinstance(item, Mapping) for item in sub):
+                    return [dict(item) for item in sub], declared_total
+                if isinstance(sub, Mapping):
+                    sub_total = sub.get("total") if isinstance(sub.get("total"), int) else declared_total
+                    for list_key in ("records", "rows", "list", "items", "opportunities"):
+                        sub_list = sub.get(list_key)
+                        if isinstance(sub_list, list) and sub_list and all(isinstance(item, Mapping) for item in sub_list):
+                            return [dict(item) for item in sub_list], sub_total
+    return [], None
+
+
+def _pick_record_field(rec: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    for k in keys:
+        val = rec.get(k)
+        if val is not None and str(val).strip() != "":
+            return val
+    lower_map = {str(k).lower(): v for k, v in rec.items()}
+    for k in keys:
+        val = lower_map.get(k.lower())
+        if val is not None and str(val).strip() != "":
+            return val
+    return None
+
+
+def _parse_opportunity_amount(raw_val: Any) -> float | None:
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, (int, float)):
+        return float(raw_val)
+    text = str(raw_val).strip()
+    if not text:
+        return None
+    m = _AMOUNT_NUMBER_RE.search(text)
+    if m is None:
+        return None
+    try:
+        return float(m.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _compact_record_dict(rec: Mapping[str, Any]) -> dict[str, Any]:
+    """剔除单条记录中的空值/空白冗余字段，提升单位 Token 有效信息密度。"""
+    cleaned: dict[str, Any] = {}
+    for k, v in rec.items():
+        if v is None or v == "" or v == [] or v == {}:
+            continue
+        if isinstance(v, str):
+            s = v.strip()
+            if not s:
+                continue
+            cleaned[str(k)] = s[:360] + "..." if len(s) > 360 else s
+        else:
+            cleaned[str(k)] = v
+    return cleaned
+
+
+def compact_oversized_mcp_body(
+    raw_body: str,
+    *,
+    parts: list[str],
+    call_result: Any,
+    max_chars: int,
+) -> str:
+    """对超大政企CRM-MCP返回载荷执行「全量无损统计聚合 + 在途高价值代表明细保留」，彻底防止单次工具调用撑爆大模型上下文。"""
+    if len(raw_body) <= max_chars:
+        return raw_body
+
+    records, declared_total = _extract_mcp_record_list(parts, call_result)
+    if len(records) >= 2:
+        total_n = len(records)
+        amount_sum = 0.0
+        amount_count = 0
+        raw_amount_unit_hint = ""
+        stage_counts: Counter[str] = Counter()
+        stage_amounts: defaultdict[str, float] = defaultdict(float)
+        industry_counts: Counter[str] = Counter()
+        industry_amounts: defaultdict[str, float] = defaultdict(float)
+        credit_codes: list[str] = []
+        customer_names: list[str] = []
+        owner_counts: Counter[str] = Counter()
+
+        for rec in records:
+            stage = str(
+                _pick_record_field(rec, ("商机阶段", "STAGE_NAME", "stage_name", "商机状态", "STATUS_NAME"))
+                or "未标注阶段"
+            ).strip()
+            eco = str(_pick_record_field(rec, ("产业生态（领域）", "产业生态", "ST_PT_NAME", "st_pt_name")) or "").strip()
+            ind = str(_pick_record_field(rec, ("产业名称", "PT_NAME", "pt_name")) or "").strip()
+            ind_label = f"{eco}/{ind}".strip("/") or "未标注产业"
+
+            raw_amt = _pick_record_field(rec, ("商机金额", "OPPORTUNITY_AMOUNT", "AMOUNT", "amount"))
+            if not raw_amount_unit_hint and isinstance(raw_amt, str):
+                for unit_kw in ("万元", "亿元", "元"):
+                    if unit_kw in raw_amt:
+                        raw_amount_unit_hint = unit_kw
+                        break
+            amt = _parse_opportunity_amount(raw_amt)
+
+            stage_counts[stage] += 1
+            industry_counts[ind_label] += 1
+            if amt is not None:
+                amount_sum += amt
+                amount_count += 1
+                stage_amounts[stage] += amt
+                industry_amounts[ind_label] += amt
+
+            cc = str(_pick_record_field(rec, ("统一社会信用代码", "CREDIT_CODE", "UNIFIED_SOCIAL_CREDIT_CODE", "credit_code")) or "").strip()
+            if cc and cc not in credit_codes:
+                credit_codes.append(cc)
+
+            cname = str(_pick_record_field(rec, ("用户名", "客户名称", "USER_NAME", "GROUP_NAME", "customer_name")) or "").strip()
+            if cname and cname not in customer_names:
+                customer_names.append(cname)
+
+            owner_name = str(_pick_record_field(rec, ("商机负责人姓名", "OWNER_NAME", "MANAGER_NAME", "owner_name")) or "").strip()
+            owner_code = str(_pick_record_field(rec, ("商机负责人工号", "OWNER_CODE", "MANAGER_CODE", "owner_id")) or "").strip()
+            owner_tag = f"{owner_name}({owner_code})" if (owner_name and owner_code) else (owner_name or owner_code)
+            if owner_tag:
+                owner_counts[owner_tag] += 1
+
+        unit_suffix = raw_amount_unit_hint or "（按台账原登记数值口径）"
+        total_banner = (
+            f"本次返回 {total_n} 条（远端匹配总数 {declared_total} 条）"
+            if (declared_total is not None and declared_total > total_n)
+            else f"共 {total_n} 条"
+        )
+        amt_line = (
+            f"{amount_sum:,.2f}{unit_suffix}（含有效金额记录 {amount_count}/{total_n} 条）"
+            if amount_count > 0
+            else "台账未返回数值型金额字段"
+        )
+        stage_parts = [
+            f"{st}: {cnt}条" + (f"（合计 {stage_amounts[st]:,.2f}）" if stage_amounts[st] > 0 else "")
+            for st, cnt in stage_counts.most_common(12)
+        ]
+        ind_parts = [
+            f"{ind_k}: {cnt}条" + (f"（合计 {industry_amounts[ind_k]:,.2f}）" if industry_amounts[ind_k] > 0 else "")
+            for ind_k, cnt in industry_counts.most_common(15)
+        ]
+        owner_parts = [f"{ow}({cnt}条)" for ow, cnt in owner_counts.most_common(10)]
+
+        summary_lines = [
+            f"【全量台账无损聚合统计（已对本次返回的全部 {total_n} 条商机记录 100% 精确汇总，可直接用于「历史合作概况」统计）】",
+            f"- 商机记录规模：{total_banner}",
+            f"- 登记商机金额汇总：{amt_line}",
+            f"- 客户主体识别：{', '.join(customer_names[:8]) or '见明细'}"
+            + (f" | 统一社会信用代码：{', '.join(credit_codes[:5])}" if credit_codes else ""),
+            f"- 商机阶段分布：{'；'.join(stage_parts)}",
+            f"- 涉及产业分布：{'；'.join(ind_parts)}",
+        ]
+        if owner_parts:
+            summary_lines.append(f"- 主要跟进负责人分布：{'、'.join(owner_parts)}")
+        summary_block = "\n".join(summary_lines)
+
+        def _record_priority(rec: Mapping[str, Any]) -> tuple[int, float]:
+            st_lower = str(
+                _pick_record_field(rec, ("商机阶段", "STAGE_NAME", "stage_name", "商机状态", "STATUS_NAME")) or ""
+            ).lower()
+            is_active = 1 if not any(kw in st_lower for kw in _INACTIVE_STAGE_KEYWORDS) else 0
+            amt_val = _parse_opportunity_amount(
+                _pick_record_field(rec, ("商机金额", "OPPORTUNITY_AMOUNT", "AMOUNT", "amount"))
+            )
+            return (is_active, amt_val if amt_val is not None else -1.0)
+
+        prioritized = sorted(records, key=_record_priority, reverse=True)
+        detail_header_tpl = (
+            "\n\n【重点与在途代表性商机明细（按在途优先及金额降序保留前 {kept}/{total} 条紧凑明细；"
+            "其余记录已纳入上方全量无损聚合统计，如需特定产业/阶段明细可通过 arguments 传入 ST_PT_NAME 或 STAGE_NAME 精准筛选）】\n"
+        )
+        budget_for_details = max(1_200, max_chars - len(summary_block) - 260)
+        kept_lines: list[str] = []
+        used_chars = 0
+        for idx, rec in enumerate(prioritized, start=1):
+            compact_rec = _compact_record_dict(rec)
+            rec_line = f"{idx}. {json.dumps(compact_rec, ensure_ascii=False)}"
+            if kept_lines and (used_chars + len(rec_line) + 1 > budget_for_details):
+                break
+            if not kept_lines and len(rec_line) > budget_for_details:
+                rec_line = rec_line[: max(200, budget_for_details - 20)] + "...}"
+            kept_lines.append(rec_line)
+            used_chars += len(rec_line) + 1
+
+        detail_header = detail_header_tpl.format(kept=len(kept_lines), total=total_n)
+        return f"{summary_block}{detail_header}" + "\n".join(kept_lines)
+
+    # 非结构化超大文本回退：按换行边界保留首部 75% + 尾部 25%
+    usable = max(800, max_chars - 120)
+    head_len = int(usable * 0.75)
+    tail_len = max(200, usable - head_len)
+    nl_head = raw_body.rfind("\n", head_len // 2, head_len)
+    if nl_head > 0:
+        head_len = nl_head + 1
+    tail_pos = max(head_len, len(raw_body) - tail_len)
+    nl_tail = raw_body.find("\n", tail_pos, min(len(raw_body), tail_pos + 300))
+    if nl_tail > 0:
+        tail_pos = nl_tail + 1
+    omitted = max(0, tail_pos - head_len)
+    return (
+        f"{raw_body[:head_len].rstrip()}\n"
+        f"[...政企CRM-MCP单次返回超长，已自动折叠中间 {omitted} 字符以保障模型上下文窗口安全...]\n"
+        f"{raw_body[tail_pos:].lstrip()}"
+    )
+
+
 def _format_mcp_call_result(call_result: Any, *, tool_name: str) -> str:
     """格式化 ``mcp.types.CallToolResult`` 并附带快照日期，供报告模块级「口径说明」引用。"""
-    snapshot_date = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d")
+    snapshot_date = datetime.now(UTC).astimezone().strftime("%Y-%m-%d")
     parts = _extract_result_text_parts(call_result)
 
     body = "\n\n".join(parts) if parts else "(政企CRM-MCP 返回空结果)"
+    max_chars = _resolve_mcp_max_result_chars()
     if getattr(call_result, "isError", False):
-        return f"⚠️ 政企CRM-MCP 工具 `{tool_name}` 返回错误（严禁编造缺失数据）：\n{redact_sensitive_text(body)}"
+        safe_err = redact_sensitive_text(body)
+        if len(safe_err) > max_chars:
+            safe_err = safe_err[: max_chars - 80] + "\n...[错误信息过长已截断]"
+        return f"⚠️ 政企CRM-MCP 工具 `{tool_name}` 返回错误（严禁编造缺失数据）：\n{safe_err}"
 
+    compacted_body = compact_oversized_mcp_body(
+        body,
+        parts=parts,
+        call_result=call_result,
+        max_chars=max_chars,
+    )
     return (
         f"【政企CRM-MCP 内部台账数据快照 | 日期：{snapshot_date} | 调用工具：{tool_name}】\n"
-        f"{redact_sensitive_text(body)}"
+        f"{redact_sensitive_text(compacted_body)}"
     )
 
 

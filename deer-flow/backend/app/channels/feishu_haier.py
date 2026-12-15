@@ -1045,12 +1045,77 @@ def build_help_card(
                         "- `/auth`（或 `绑定凭证`、`更新Token`）：弹出仅本人可见的专属加密认证卡片\n"
                         "- `/logout`（或 `注销凭证`、`退出登录`）：立即从运行内存中擦除个人凭证\n"
                         "- `/status`（或 `状态`）：查看个人凭证有效状态（脱敏）与当前话题会话信息\n"
+                        "- `/compact`（或 `压缩上下文`、`压缩会话`）：主动将当前话题早期历史消息压缩为摘要（系统亦已内置全自动四级上下文压缩护栏）\n"
                         "- `/help`（或 `帮助`）：查看本帮助指南\n\n"
                         "**3. 安全与数据口径红线**\n"
                         "- **零落盘凭证与仅本人可见**：个人单点登录凭证仅驻留内存（默认有效 20 小时），群聊认证卡片严格仅本人可见，绝不写入磁盘、日志或大模型提示词；严禁在聊天框直接粘贴明文凭证。\n"
                         "- **本地附件屏蔽**：自动忽略会话中本地上传的文件与图片，研判事实仅源自 **政企CRM-MCP** 与 **五维公开网络情报**，各模块均附独立「口径说明」标注面板。"
                     ),
                 },
+            ]
+        },
+    }
+    return json.dumps(card, ensure_ascii=False)
+
+
+def build_compact_result_card(
+    *,
+    status: str,
+    thread_id: str | None = None,
+    removed_count: int = 0,
+    preserved_count: int = 0,
+) -> str:
+    """构建飞书话题上下文压缩结果反馈卡片（Card Schema 2.0）。"""
+    safe_tid = f"`{haier_redact_sensitive_text(thread_id)}`" if thread_id else "尚未初始化"
+    if status == "compacted":
+        template = "green"
+        title = "✅ 当前话题历史上下文压缩完成"
+        body_md = (
+            f"- **当前话题会话 ID**：{safe_tid}\n"
+            f"- **压缩效果**：已将 **{removed_count}** 条早期历史消息提炼为结构化记忆摘要，并完整保留最近 **{preserved_count}** 条活跃上下文。\n"
+            "- **继续追问**：您与团队成员可在当前话题内继续 `@机器人` 深入追问，核心商机结论不会丢失。"
+        )
+    elif status == "already_compact":
+        template = "blue"
+        title = "ℹ️ 当前话题上下文已处于精简状态"
+        body_md = (
+            f"- **当前话题会话 ID**：{safe_tid}\n"
+            "- **状态说明**：当前话题历史消息体量较小，无需额外压缩（系统已在每次模型调用边界自动守护上下文窗口余量）。"
+        )
+    elif status == "busy":
+        template = "orange"
+        title = "⏳ 当前话题正在执行研判任务"
+        body_md = (
+            f"- **当前话题会话 ID**：{safe_tid}\n"
+            "- **状态说明**：当前话题有正在运行中的分析任务（运行期间四级自动上下文压缩已实时生效）；如需手动归档压缩，请待本轮报告输出完成后再执行 `/compact`。"
+        )
+    elif status == "no_thread":
+        template = "blue"
+        title = "ℹ️ 当前话题暂无历史对话记录"
+        body_md = (
+            "- **状态说明**：当前话题尚未积累多轮历史记录，无需手动压缩；直接发送 **商机ID** 或 **客户名称** 即可开始研判（全流程已内置自动上下文压缩护栏）。"
+        )
+    else:
+        template = "blue"
+        title = "🛡️ 自动上下文压缩护栏已就绪"
+        body_md = (
+            f"- **当前话题会话 ID**：{safe_tid}\n"
+            "- **状态说明**：暂未执行离线检查点归档，但运行时四级自动上下文压缩与窗口自愈重试图层已全程开启，可直接继续提问。"
+        )
+
+    card = {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": {
+            "template": template,
+            "title": {"tag": "plain_text", "content": title},
+        },
+        "body": {
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": body_md,
+                }
             ]
         },
     }
@@ -3049,5 +3114,44 @@ def localize_feishu_system_fallback_text(text: str) -> str:
             "请在当前话题内回复 **「请基于已采集数据生成完整四模块研判报告」**（群聊请 `@机器人`）或稍后重试。"
         )
         return f"{prefix}\n\n{zh_empty}" if prefix else zh_empty
+
+    if stripped.startswith("LLM request failed:"):
+        raw_detail = haier_redact_sensitive_text(stripped[len("LLM request failed:") :].strip())
+        lowered_detail = raw_detail.casefold()
+        if any(
+            kw in lowered_detail
+            for kw in (
+                "context length",
+                "context_length",
+                "context window",
+                "too many tokens",
+                "prompt is too long",
+                "input length",
+                "上下文",
+                "最大token",
+            )
+        ):
+            return (
+                "⚠️ **提示：当前话题单次请求上下文超出模型网关窗口限制。**\n"
+                "请在当前话题发送 `/compact`（或 `压缩上下文`）归档历史消息后重试，或创建新飞书话题开启全新商机研判。"
+            )
+        safe_snippet = _sanitize_terminal_line(raw_detail, max_chars=160)
+        return (
+            "⚠️ **提示：调用海尔大模型网关时返回异常**，请稍后在当前话题内重试。"
+            + (f"\n（网关摘要：`{safe_snippet}`）" if safe_snippet else "")
+        )
+
+    if stripped.startswith("The configured LLM provider "):
+        if "circuit breaker" in stripped.casefold() or "unavailable" in stripped.casefold():
+            return "⚠️ **提示：大模型网关暂时繁忙或连接波动**，系统保护机制已触发，请稍候片刻后在当前话题重试。"
+        if "throttling" in stripped.casefold() or "burst-rate" in stripped.casefold():
+            return "⚠️ **提示：大模型网关触发并发速率限制**，请稍候数秒后在当前话题重试。"
+        if "empty response" in stripped.casefold():
+            return "⚠️ **提示：大模型网关本轮返回空响应**，请在当前话题内重新发送请求继续研判。"
+        if "authentication" in stripped.casefold() or "quota" in stripped.casefold():
+            return "⚠️ **提示：大模型网关密钥鉴权或配额受限**，请联系管理员检查服务端模型网关配置（`AI_API_KEY`）。"
+
+    if stripped.startswith("The model's streaming response was interrupted"):
+        return "⚠️ **提示：大模型流式生成响应中途发生网络中断**，请在当前话题内重试。"
 
     return text

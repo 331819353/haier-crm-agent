@@ -205,3 +205,47 @@ def test_exact_fit_keeps_active_turn_and_drops_older_history() -> None:
     assert seen[0].messages == [current]
     assert seen[0].system_message == system
     assert [m.model_dump() for m in request.messages] == original
+
+
+def test_single_turn_tool_loop_digests_and_drops_oldest_active_tool_batches() -> None:
+    middleware = ContextBudgetMiddleware(900, output_reserve_tokens=100)
+    messages: list = [
+        SystemMessage(content="system prompt"),
+        HumanMessage(content="analyze strategic customer"),
+    ]
+    for idx in range(5):
+        messages.append(AIMessage(content="", tool_calls=[{"id": f"tc-{idx}", "name": "web_fetch", "args": {"i": idx}}]))
+        messages.append(ToolMessage(content=f"batch-{idx}-" + ("x" * 2400), tool_call_id=f"tc-{idx}", name="web_fetch"))
+
+    seen, _ = _run(middleware, messages)
+
+    delivered = seen[0]
+    assert count_tokens_approximately(delivered) <= 800
+    assert delivered[0].content == "system prompt"
+    assert delivered[1].content == "analyze strategic customer"
+    tool_ids = {m.tool_call_id for m in delivered if isinstance(m, ToolMessage)}
+    call_ids = {tc["id"] for m in delivered if isinstance(m, AIMessage) for tc in (m.tool_calls or [])}
+    assert tool_ids == call_ids
+
+
+def test_hidden_framework_human_message_does_not_displace_genuine_user_turn() -> None:
+    middleware = ContextBudgetMiddleware(700, output_reserve_tokens=100)
+    user_msg = HumanMessage(content="real user question")
+    hidden_update = HumanMessage(
+        content="<durable_context_update>artifact</durable_context_update>",
+        additional_kwargs={"hide_from_ui": True},
+    )
+    messages: list = [
+        HumanMessage(content="older turn " + "a" * 3000),
+        AIMessage(content="older reply " + "b" * 3000),
+        user_msg,
+        AIMessage(content="", tool_calls=[{"id": "tc-now", "name": "web_search", "args": {}}]),
+        ToolMessage(content="result " + "c" * 400, tool_call_id="tc-now", name="web_search"),
+        hidden_update,
+    ]
+
+    seen, _ = _run(middleware, messages)
+
+    delivered = seen[0]
+    assert any(isinstance(m, HumanMessage) and m.content == "real user question" for m in delivered)
+    assert count_tokens_approximately(delivered) <= 600

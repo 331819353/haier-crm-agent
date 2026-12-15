@@ -13,6 +13,8 @@
 # DeerFlow 运行期状态、数据库、进程标识与日志文件（全层级忽略，保护在线守护进程数据）
 .deer-flow/
 **/.deer-flow/
+**/.extensions_config.json.lock
+**/.extensions_config.json.skills-cache-reset.json
 *.log
 *.pid
 *.db

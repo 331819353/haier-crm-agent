@@ -15,6 +15,12 @@ from typing import Any
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage
 
+from app.haier_crm.context_guard import (
+    estimate_message_tokens,
+    estimate_text_tokens,
+    estimate_tools_tokens,
+    resolve_effective_context_window,
+)
 from deerflow.models.assistant_payload_replay import restore_assistant_payloads, restore_reasoning_content
 from deerflow.models.patched_openai import PatchedChatOpenAI
 
@@ -101,6 +107,174 @@ class EnvAwareChatOpenAI(PatchedChatOpenAI):
 
         super().__init__(**kwargs)
 
+    @staticmethod
+    def _truncate_wire_text_to_tokens(text: str, target_tokens: int) -> str:
+        """在传输层通过二分搜索对超长字符串执行首尾保留收敛（头部 65% + 尾部 35%），确保指令头与尾部格式约束均不丢失。"""
+        if not text or estimate_text_tokens(text) <= target_tokens:
+            return text
+        notice = "\n[...输入片段超出模型窗口，已自动收敛中间冗余明细...]\n"
+        low, high = 48, len(text) - 1
+        best = text[:160] + notice if len(text) > 160 else text[: max(1, target_tokens // 2)]
+        while low <= high:
+            mid = (low + high) // 2
+            head_len = int(mid * 0.65)
+            tail_len = max(0, mid - head_len)
+            cand = text[:head_len] + notice + (text[-tail_len:] if tail_len else "")
+            if estimate_text_tokens(cand) <= target_tokens:
+                best = cand
+                low = mid + 1
+            else:
+                high = mid - 1
+        return best
+
+    @staticmethod
+    def _group_wire_atomic_units(msgs: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+        """将携带 ``tool_calls`` 的 ``assistant`` 消息与紧随其后的 ``tool`` 消息绑定为不可拆分的原子组。"""
+        units: list[list[dict[str, Any]]] = []
+        idx = 0
+        n = len(msgs)
+        while idx < n:
+            m = msgs[idx]
+            unit = [m]
+            idx += 1
+            if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls"):
+                while idx < n and isinstance(msgs[idx], dict) and msgs[idx].get("role") == "tool":
+                    unit.append(msgs[idx])
+                    idx += 1
+            units.append(unit)
+        return units
+
+    def _compact_wire_messages_in_place(self, raw_msgs: list[Any], *, target_msg_tokens: int) -> None:
+        """在 HTTP 传输序列化前对任意消息数的请求执行无损协议结构收敛（覆盖单消息摘要、双消息记忆更新/目标评估及多轮直调）。"""
+
+        def _total_tokens(items: list[Any]) -> int:
+            return sum(estimate_message_tokens(m) for m in items)
+
+        if _total_tokens(raw_msgs) <= target_msg_tokens:
+            return
+
+        # 1) 剥离历史 assistant 消息上的 reasoning_content 思维链，释放无效重放开销
+        for idx in range(len(raw_msgs) - 1):
+            m = raw_msgs[idx]
+            if isinstance(m, dict) and m.get("role") == "assistant" and m.get("reasoning_content"):
+                cleaned = dict(m)
+                cleaned.pop("reasoning_content", None)
+                raw_msgs[idx] = cleaned
+                if _total_tokens(raw_msgs) <= target_msg_tokens:
+                    return
+
+        # 2) 从旧到新分档收敛 role=="tool" 的超长返回文本（保留首部 72% + 尾部 28%）
+        for cap_chars in (1200, 420):
+            for idx, m in enumerate(raw_msgs):
+                if _total_tokens(raw_msgs) <= target_msg_tokens:
+                    return
+                if isinstance(m, dict) and m.get("role") == "tool" and isinstance(m.get("content"), str):
+                    txt = m["content"]
+                    if len(txt) > cap_chars:
+                        head_c = int(cap_chars * 0.72)
+                        tail_c = max(24, cap_chars - head_c)
+                        raw_msgs[idx] = {
+                            **m,
+                            "content": f"{txt[:head_c]}\n[...工具明细已自动收敛...]\n{txt[-tail_c:]}",
+                        }
+
+        # 3) 多消息序列（len > 2）按原子配对淘汰旧历史单元，严守 assistant(tool_calls) <-> tool 成对协议
+        if len(raw_msgs) > 2 and _total_tokens(raw_msgs) > target_msg_tokens and all(isinstance(m, dict) for m in raw_msgs):
+            dict_msgs: list[dict[str, Any]] = list(raw_msgs)
+            sys_end = 0
+            while sys_end < len(dict_msgs) and dict_msgs[sys_end].get("role") in {"system", "developer"}:
+                sys_end += 1
+            sys_prefix = dict_msgs[:sys_end]
+
+            last_user_idx = -1
+            for idx in range(len(dict_msgs) - 1, sys_end - 1, -1):
+                if dict_msgs[idx].get("role") == "user":
+                    last_user_idx = idx
+                    break
+
+            if last_user_idx > sys_end:
+                hist_units = self._group_wire_atomic_units(dict_msgs[sys_end:last_user_idx])
+                active_tail = dict_msgs[last_user_idx:]
+                while hist_units and _total_tokens([*sys_prefix, *[x for u in hist_units for x in u], *active_tail]) > target_msg_tokens:
+                    hist_units.pop(0)
+                dict_msgs = [*sys_prefix, *[x for u in hist_units for x in u], *active_tail]
+                last_user_idx = len(sys_prefix) + sum(len(u) for u in hist_units)
+
+            if 0 <= last_user_idx < len(dict_msgs) - 1 and _total_tokens(dict_msgs) > target_msg_tokens:
+                head_keep = dict_msgs[: last_user_idx + 1]
+                tail_units = self._group_wire_atomic_units(dict_msgs[last_user_idx + 1 :])
+                while tail_units and _total_tokens([*head_keep, *[x for u in tail_units for x in u]]) > target_msg_tokens:
+                    tail_units.pop(0)
+                dict_msgs = [*head_keep, *[x for u in tail_units for x in u]]
+
+            raw_msgs[:] = dict_msgs
+            if _total_tokens(raw_msgs) <= target_msg_tokens:
+                return
+
+        # 4) 单消息 / 双消息（如 [system, giant_user] 的 MemoryUpdater、GoalEvaluator、oneshot_llm）或极端单条巨型消息二分首尾收敛
+        #    优先裁剪非 system/developer 消息，完整保护系统提示词与 JSON 输出 Schema 约束
+        candidate_indices = sorted(
+            [
+                idx
+                for idx, m in enumerate(raw_msgs)
+                if isinstance(m, dict) and isinstance(m.get("content"), str) and len(m["content"]) > 128
+            ],
+            key=lambda i: (
+                1 if raw_msgs[i].get("role") in {"system", "developer"} else 0,
+                -estimate_message_tokens(raw_msgs[i]),
+            ),
+        )
+        for idx in candidate_indices:
+            current_total = _total_tokens(raw_msgs)
+            if current_total <= target_msg_tokens:
+                break
+            msg_dict = raw_msgs[idx]
+            this_msg_tokens = estimate_message_tokens(msg_dict)
+            others_tokens = current_total - this_msg_tokens
+            allowed_for_this_text = max(64, target_msg_tokens - others_tokens - 12)
+            if allowed_for_this_text < estimate_text_tokens(msg_dict["content"]):
+                raw_msgs[idx] = {
+                    **msg_dict,
+                    "content": self._truncate_wire_text_to_tokens(msg_dict["content"], allowed_for_this_text),
+                }
+
+    def _enforce_wire_payload_headroom(self, payload: dict[str, Any]) -> None:
+        """在底层传输序列化边界守护 ``prompt_tokens + max_tokens <= context_window``。
+
+        同时覆盖主/子智能体调用与绕过业务中间件的一切后台内部模型调用（例如 ``DeerFlowSummarizationMiddleware``
+        单消息摘要、``MemoryUpdater`` 双消息记忆提炼、``GoalEvaluator`` 目标评估、``TitleMiddleware`` 与 ``run_oneshot_llm``）：
+        1. 若单条或多条传输消息（含经 HTML/XML 转义膨胀或附带大量历史记忆的 `[system, user]`）超出安全输入上限，
+           自动在不破坏协议配对与系统 Schema 指令的前提下收敛冗余内容；
+        2. 若 ``wire_input_tokens + max_tokens`` 超过有效窗口安全上限，自动下调本次请求 ``max_tokens`` / ``max_completion_tokens``，
+           彻底杜绝因固定 ``max_tokens: 12288`` 输出预留挤爆网关总窗口。
+        """
+        raw_msgs = payload.get("messages")
+        if not isinstance(raw_msgs, list) or not raw_msgs:
+            return
+
+        model_label = str(getattr(self, "model_name", None) or getattr(self, "model", None) or DEFAULT_HAIER_AI_MODEL)
+        window = resolve_effective_context_window(self, model_label=model_label)
+        tools = payload.get("tools")
+        tools_tokens = estimate_tools_tokens(tools) if isinstance(tools, list) else 0
+        msg_tokens = sum(estimate_message_tokens(m) for m in raw_msgs)
+        wire_input_tokens = 12 + tools_tokens + msg_tokens
+
+        max_safe_input = max(256, int(window * 0.88))
+        if wire_input_tokens > max_safe_input:
+            target_msg_tokens = max(128, max_safe_input - tools_tokens - 16)
+            self._compact_wire_messages_in_place(raw_msgs, target_msg_tokens=target_msg_tokens)
+            wire_input_tokens = 12 + tools_tokens + sum(estimate_message_tokens(m) for m in raw_msgs)
+
+        for max_key in ("max_tokens", "max_completion_tokens"):
+            declared_cap = payload.get(max_key)
+            if isinstance(declared_cap, int) and not isinstance(declared_cap, bool) and declared_cap > 0:
+                safe_total_ceiling = max(384, int(window * 0.96))
+                if wire_input_tokens + declared_cap > safe_total_ceiling:
+                    remaining = max(128, window - wire_input_tokens - 48)
+                    clamped = max(128, min(declared_cap, max(256, safe_total_ceiling - wire_input_tokens), remaining))
+                    if clamped < declared_cap:
+                        payload[max_key] = clamped
+
     def _get_request_payload(
         self,
         input_: LanguageModelInput,
@@ -115,4 +289,5 @@ class EnvAwareChatOpenAI(PatchedChatOpenAI):
             original_messages,
             _normalize_deepseek_tool_turn,
         )
+        self._enforce_wire_payload_headroom(payload)
         return payload

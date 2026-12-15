@@ -39,6 +39,11 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
+from app.haier_crm.context_guard import (
+    build_emergency_overflow_retry_request,
+    compact_model_request_to_budget,
+    is_haier_context_overflow_error,
+)
 from app.haier_crm.live_log import (
     bind_haier_thread_id,
     emit_live_log,
@@ -46,6 +51,8 @@ from app.haier_crm.live_log import (
     resolve_active_haier_thread_id,
     sanitize_live_log_message,
 )
+
+MAX_EMERGENCY_OVERFLOW_RETRIES = 3
 
 BLOCKED_UPLOAD_TOOLS: frozenset[str] = frozenset(
     {
@@ -55,6 +62,16 @@ BLOCKED_UPLOAD_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+# 飞书政企商机研判场景无需向模型暴露的 Web 控制台专属大体积内置工具 Schema（每次调用节省约 1800+ 输入 Token）
+PRUNED_CONSOLE_ONLY_TOOLS: frozenset[str] = frozenset(
+    {
+        "review_skill_package",
+        "present_shared_artifact",
+    }
+)
+
+_HIDDEN_REQUEST_TOOLS: frozenset[str] = BLOCKED_UPLOAD_TOOLS | PRUNED_CONSOLE_ONLY_TOOLS
+
 DEFAULT_SOFT_TOOL_ROUNDS_PER_TURN = 5
 DEFAULT_SOFT_TOOL_CALLS_PER_TURN = 10
 DEFAULT_MAX_TOOL_ROUNDS_PER_TURN = 8
@@ -63,6 +80,21 @@ DEFAULT_MAX_TOOL_CALLS_PER_TURN = 15
 _CURRENT_UPLOADS_BLOCK_RE = re.compile(
     r"<current_uploads>[\s\S]*?</current_uploads>\s*",
     re.IGNORECASE,
+)
+
+# 匹配 SkillActivationMiddleware 斜杠激活注入的 <skill name="strategic-opportunity-analysis">...<skill_content>...</skill_content></skill>
+# 或直接携带 name 属性的 <skill_content name="strategic-opportunity-analysis">...</skill_content>（避免与预注入系统规范重复占用约 8000+ Token）
+_STRATEGIC_SKILL_WRAPPER_RE = re.compile(
+    r'(<skill\b[^>]*\bname=["\']strategic-opportunity-analysis["\'][^>]*>[\s\S]*?<skill_content\b[^>]*>)([\s\S]*?)(</skill_content>\s*</skill>)',
+    re.IGNORECASE,
+)
+_STRATEGIC_SKILL_DIRECT_RE = re.compile(
+    r'(<skill_content\b[^>]*\bname=["\']strategic-opportunity-analysis["\'][^>]*>)([\s\S]*?)(</skill_content>)',
+    re.IGNORECASE,
+)
+_COMPACT_STRATEGIC_SKILL_NOTICE = (
+    "\n《战略用户商机智能分析》(v1.3.0) 完整业务规范、四大标准输出模块与五维检索词库已内嵌于系统提示词 "
+    "<haier_crm_compliance_rules> 中，请直接执行数据采集与研判，无需重复读取技能文件。\n"
 )
 
 _UPLOADS_VIRTUAL_ROOT = "/mnt/user-data/uploads"
@@ -78,7 +110,9 @@ HAIER_COMPLIANCE_SYSTEM_REMINDER = """
 一、免读盘高效三步收敛执行准则（无需再调用 `read_file` 读取 `SKILL.md` 或 `search-keywords.md`）
 本提示词已完整内嵌《战略用户商机智能分析》(v1.3.0) 全部业务规则、四大输出模块框架与五维检索词库，请直接进入数据采集，**无需再调用 `read_file` / `ls` / `glob` 读取技能说明文件**：
 - **第 1 步：拉取内部商机底数（1～2 次 `opportunity_mcp_query`）**
-  先按用户提供的「商机ID」或「客户名称」调用 `opportunity_mcp_query`（远端返回字段：商机ID、商机名称、统一社会信用代码、用户名、产业生态（领域）、产业名称、商机阶段、商机负责人工号、商机负责人姓名、商机金额）；若首轮获取到 18 位「统一社会信用代码」或标准集团/客户全称，最多再补查 1 次聚合该客户名下全部在途与历史商机，形成内部合作底数。若返回需登录认证（401）或无访问权限（403），立即按返回提示如实告知用户，严禁盲目重复调用或编造台账。
+  先按用户提供的「商机ID」或「客户名称」调用 `opportunity_mcp_query`（远端返回字段：商机ID、商机名称、统一社会信用代码、用户名、产业生态（领域）、产业名称、商机阶段、商机负责人工号、商机负责人姓名、商机金额）；
+  若首轮获取到 18 位「统一社会信用代码」或标准集团/客户全称，最多再补查 1 次聚合该客户名下全部在途与历史商机，形成内部合作底数。
+  若返回需登录认证（401）或无访问权限（403），立即按返回提示如实告知用户，严禁盲目重复调用或编造台账。
 - **第 2 步：并行检索中国大陆五维公开情报（1～2 个并行批次内完成，严禁空词死循环）**
   以「统一社会信用代码 / 客户全称 / 客户简称 + 省份城市 + 五维情报词」在同一轮中**并行发起 3～5 个 `web_search` 调用**，覆盖以下五类：
   1. 政策动态：「XX省 十四五/十五五/专项规划」「XX行业 政策 设备更新 发布」
@@ -92,7 +126,8 @@ HAIER_COMPLIANCE_SYSTEM_REMINDER = """
 
 二、数据源与合规硬红线
 1. **唯一合法数据源（物理屏蔽本地上传文件，严禁访问海外网站）**：
-   - 事实依据仅限两类：① 政企CRM `opportunity` MCP（唯一内部事实源）；② **中国大陆境内公开权威情报**（如政府官网 `.gov.cn`、中国政府采购网、中国招标投标公共服务平台、全国公共资源交易平台、巨潮资讯网、沪深北交易所、新华网、人民网、客户官网及国内主流财经行业媒体），**严禁检索、抓取或引用任何海外网站**。
+   - 事实依据仅限两类：① 政企CRM `opportunity` MCP（唯一内部事实源）；
+     ② **中国大陆境内公开权威情报**（如政府官网 `.gov.cn`、中国政府采购网、中国招标投标公共服务平台、全国公共资源交易平台、巨潮资讯网、沪深北交易所、新华网、人民网、客户官网及国内主流财经行业媒体），**严禁检索、抓取或引用任何海外网站**。
    - 一律屏蔽并忽略用户在会话中本地上传过的任何文件、图片或附件（`/mnt/user-data/uploads` 已封锁）。
 2. **零凭证泄露与严禁编造**：
    - 严禁向用户索要、回显、记录或猜测任何海尔单点登录 Token。
@@ -284,6 +319,56 @@ def _strip_uploads_block_from_content(content: Any) -> tuple[Any, bool]:
             new_blocks.append(block)
         return (new_blocks, True) if changed else (content, False)
     return content, False
+
+
+def _deduplicate_strategic_skill_text(text: str) -> tuple[str, bool]:
+    changed = False
+
+    def _replace_body(match: re.Match[str]) -> str:
+        nonlocal changed
+        body = match.group(2)
+        if len(body.strip()) <= 360:
+            return match.group(0)
+        changed = True
+        return f"{match.group(1)}{_COMPACT_STRATEGIC_SKILL_NOTICE}{match.group(3)}"
+
+    updated = _STRATEGIC_SKILL_WRAPPER_RE.sub(_replace_body, text)
+    updated = _STRATEGIC_SKILL_DIRECT_RE.sub(_replace_body, updated)
+    return updated, changed
+
+
+def _deduplicate_replayed_skill_content_in_messages(messages: list[BaseMessage]) -> tuple[list[BaseMessage], bool]:
+    """在发往模型的请求副本中折叠与系统提示词完全重复的 ``strategic-opportunity-analysis`` 技能全文重放。"""
+    changed = False
+    deduped: list[BaseMessage] = []
+    for msg in messages:
+        if not isinstance(msg, HumanMessage):
+            deduped.append(msg)
+            continue
+        content = msg.content
+        if isinstance(content, str):
+            new_txt, hit = _deduplicate_strategic_skill_text(content)
+            if hit:
+                changed = True
+                deduped.append(msg.model_copy(update={"content": new_txt}))
+                continue
+        elif isinstance(content, list):
+            list_hit = False
+            new_blocks: list[Any] = []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                    new_txt, hit = _deduplicate_strategic_skill_text(block["text"])
+                    if hit:
+                        list_hit = True
+                        new_blocks.append({**block, "text": new_txt})
+                        continue
+                new_blocks.append(block)
+            if list_hit:
+                changed = True
+                deduped.append(msg.model_copy(update={"content": new_blocks}))
+                continue
+        deduped.append(msg)
+    return deduped, changed
 
 
 def _sanitize_human_messages(messages: list[BaseMessage]) -> tuple[list[BaseMessage], bool]:
@@ -499,9 +584,10 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         effective_messages = list(request.messages or ())
         if effective_messages:
             cleaned_messages, msg_changed = _sanitize_human_messages(effective_messages)
-            if msg_changed:
-                overrides["messages"] = cleaned_messages
-                effective_messages = cleaned_messages
+            deduped_messages, skill_deduped = _deduplicate_replayed_skill_content_in_messages(cleaned_messages)
+            if msg_changed or skill_deduped:
+                overrides["messages"] = deduped_messages
+                effective_messages = deduped_messages
 
         turn_rounds, turn_calls = count_current_turn_tool_activity(effective_messages)
         soft_rounds, soft_calls, max_rounds, max_calls = resolve_tool_budget_thresholds()
@@ -516,7 +602,7 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
             filtered_tools = [
                 tool
                 for tool in request.tools
-                if getattr(tool, "name", None) not in BLOCKED_UPLOAD_TOOLS
+                if getattr(tool, "name", None) not in _HIDDEN_REQUEST_TOOLS
             ]
             if len(filtered_tools) != len(request.tools):
                 overrides["tools"] = filtered_tools
@@ -581,6 +667,109 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
             )
         return None
 
+    def _apply_proactive_context_guard(
+        self,
+        prepared: ModelRequest,
+        *,
+        model_label: str,
+        thread_id: str | None,
+    ) -> ModelRequest:
+        outcome = compact_model_request_to_budget(prepared, model_label=model_label)
+        if outcome.compacted:
+            emit_live_log(
+                "agent",
+                (
+                    f"已触发自动上下文压缩 ({outcome.original_tokens}->{outcome.final_tokens} tokens, "
+                    f"有效窗口={outcome.effective_window}, 阶段={','.join(outcome.stages_applied)})"
+                ),
+                thread_id=thread_id,
+            )
+        return outcome.request
+
+    def _invoke_with_overflow_healing_sync(
+        self,
+        initial_req: ModelRequest,
+        handler: Callable[[ModelRequest], ModelResponse],
+        *,
+        model_label: str,
+        thread_id: str | None,
+    ) -> tuple[ModelCallResult, ModelRequest]:
+        current_req = initial_req
+        retry_step = 0
+        while True:
+            t0 = time.perf_counter()
+            try:
+                return handler(current_req), current_req
+            except BaseException as exc:
+                elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+                if retry_step < MAX_EMERGENCY_OVERFLOW_RETRIES and is_haier_context_overflow_error(exc):
+                    retry_step += 1
+                    retry_outcome = build_emergency_overflow_retry_request(
+                        current_req,
+                        exc,
+                        retry_step=retry_step,
+                        model_label=model_label,
+                    )
+                    emit_live_log(
+                        "agent",
+                        (
+                            f"检测到模型上下文超限，已自动校准窗口({retry_outcome.effective_window})并执行第 "
+                            f"{retry_step}/{MAX_EMERGENCY_OVERFLOW_RETRIES} 次应急压缩重试 "
+                            f"({retry_outcome.original_tokens}->{retry_outcome.final_tokens} tokens, {elapsed_ms}ms)"
+                        ),
+                        thread_id=thread_id,
+                    )
+                    current_req = retry_outcome.request
+                    continue
+                emit_live_log(
+                    "llm",
+                    f"模型调用异常 {model_label} -> {type(exc).__name__}: {sanitize_live_log_message(exc, max_chars=140)} ({elapsed_ms}ms)",
+                    thread_id=thread_id,
+                )
+                raise
+
+    async def _ainvoke_with_overflow_healing(
+        self,
+        initial_req: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+        *,
+        model_label: str,
+        thread_id: str | None,
+    ) -> tuple[ModelCallResult, ModelRequest]:
+        current_req = initial_req
+        retry_step = 0
+        while True:
+            t0 = time.perf_counter()
+            try:
+                return await handler(current_req), current_req
+            except BaseException as exc:
+                elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+                if retry_step < MAX_EMERGENCY_OVERFLOW_RETRIES and is_haier_context_overflow_error(exc):
+                    retry_step += 1
+                    retry_outcome = build_emergency_overflow_retry_request(
+                        current_req,
+                        exc,
+                        retry_step=retry_step,
+                        model_label=model_label,
+                    )
+                    emit_live_log(
+                        "agent",
+                        (
+                            f"检测到模型上下文超限，已自动校准窗口({retry_outcome.effective_window})并执行第 "
+                            f"{retry_step}/{MAX_EMERGENCY_OVERFLOW_RETRIES} 次应急压缩重试 "
+                            f"({retry_outcome.original_tokens}->{retry_outcome.final_tokens} tokens, {elapsed_ms}ms)"
+                        ),
+                        thread_id=thread_id,
+                    )
+                    current_req = retry_outcome.request
+                    continue
+                emit_live_log(
+                    "llm",
+                    f"模型调用异常 {model_label} -> {type(exc).__name__}: {sanitize_live_log_message(exc, max_chars=140)} ({elapsed_ms}ms)",
+                    thread_id=thread_id,
+                )
+                raise
+
     @override
     def wrap_model_call(
         self,
@@ -593,8 +782,9 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
             prepared = self._prepare_model_request(request, thread_id=tid)
             _, turn_calls = count_current_turn_tool_activity(list(prepared.messages or ()))
             model_label = _extract_model_label(prepared.model)
-            msg_count = len(prepared.messages or ())
-            tool_count = len(prepared.tools or ())
+            outbound_req = self._apply_proactive_context_guard(prepared, model_label=model_label, thread_id=tid)
+            msg_count = len(outbound_req.messages or ())
+            tool_count = len(outbound_req.tools or ())
             emit_live_log(
                 "llm",
                 f"请求模型 {model_label} (消息={msg_count}条, 可用工具={tool_count}个)",
@@ -602,16 +792,12 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                 meta={"tools_locked": tool_count == 0, "msg_count": msg_count},
             )
             t0 = time.perf_counter()
-            try:
-                res = handler(prepared)
-            except BaseException as exc:
-                elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
-                emit_live_log(
-                    "llm",
-                    f"模型调用异常 {model_label} -> {type(exc).__name__}: {sanitize_live_log_message(exc, max_chars=140)} ({elapsed_ms}ms)",
-                    thread_id=tid,
-                )
-                raise
+            res, effective_req = self._invoke_with_overflow_healing_sync(
+                outbound_req,
+                handler,
+                model_label=model_label,
+                thread_id=tid,
+            )
             elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
             emit_live_log(
                 "llm",
@@ -625,9 +811,18 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                     "检测到工具执行后模型返回空响应，自动锁定工具集并触发最终四模块报告合成重试",
                     thread_id=tid,
                 )
-                recovery_req = _build_empty_response_recovery_request(prepared)
+                recovery_req = self._apply_proactive_context_guard(
+                    _build_empty_response_recovery_request(effective_req),
+                    model_label=model_label,
+                    thread_id=tid,
+                )
                 t_retry = time.perf_counter()
-                res = handler(recovery_req)
+                res, _ = self._invoke_with_overflow_healing_sync(
+                    recovery_req,
+                    handler,
+                    model_label=model_label,
+                    thread_id=tid,
+                )
                 retry_ms = int(round((time.perf_counter() - t_retry) * 1000))
                 emit_live_log(
                     "llm",
@@ -648,8 +843,9 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
             prepared = self._prepare_model_request(request, thread_id=tid)
             _, turn_calls = count_current_turn_tool_activity(list(prepared.messages or ()))
             model_label = _extract_model_label(prepared.model)
-            msg_count = len(prepared.messages or ())
-            tool_count = len(prepared.tools or ())
+            outbound_req = self._apply_proactive_context_guard(prepared, model_label=model_label, thread_id=tid)
+            msg_count = len(outbound_req.messages or ())
+            tool_count = len(outbound_req.tools or ())
             emit_live_log(
                 "llm",
                 f"请求模型 {model_label} (消息={msg_count}条, 可用工具={tool_count}个)",
@@ -657,16 +853,12 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                 meta={"tools_locked": tool_count == 0, "msg_count": msg_count},
             )
             t0 = time.perf_counter()
-            try:
-                res = await handler(prepared)
-            except BaseException as exc:
-                elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
-                emit_live_log(
-                    "llm",
-                    f"模型调用异常 {model_label} -> {type(exc).__name__}: {sanitize_live_log_message(exc, max_chars=140)} ({elapsed_ms}ms)",
-                    thread_id=tid,
-                )
-                raise
+            res, effective_req = await self._ainvoke_with_overflow_healing(
+                outbound_req,
+                handler,
+                model_label=model_label,
+                thread_id=tid,
+            )
             elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
             emit_live_log(
                 "llm",
@@ -680,9 +872,18 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                     "检测到工具执行后模型返回空响应，自动锁定工具集并触发最终四模块报告合成重试",
                     thread_id=tid,
                 )
-                recovery_req = _build_empty_response_recovery_request(prepared)
+                recovery_req = self._apply_proactive_context_guard(
+                    _build_empty_response_recovery_request(effective_req),
+                    model_label=model_label,
+                    thread_id=tid,
+                )
                 t_retry = time.perf_counter()
-                res = await handler(recovery_req)
+                res, _ = await self._ainvoke_with_overflow_healing(
+                    recovery_req,
+                    handler,
+                    model_label=model_label,
+                    thread_id=tid,
+                )
                 retry_ms = int(round((time.perf_counter() - t_retry) * 1000))
                 emit_live_log(
                     "llm",

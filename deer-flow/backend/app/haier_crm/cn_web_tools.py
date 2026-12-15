@@ -19,7 +19,6 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextvars
 import ipaddress
 import json
@@ -29,11 +28,12 @@ import re
 import socket
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
 
-from bs4 import BeautifulSoup
 import httpx
+from bs4 import BeautifulSoup
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
@@ -45,7 +45,7 @@ DEFAULT_CN_SEARCH_MAX_RESULTS = 8
 DEFAULT_CN_SEARCH_TIMEOUT_SECONDS = 5.0
 DEFAULT_CN_FETCH_TIMEOUT_SECONDS = 8.0
 DEFAULT_CN_FETCH_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB 响应体上限
-DEFAULT_CN_FETCH_MAX_CHARS = 12000
+DEFAULT_CN_FETCH_MAX_CHARS = 8000
 MAX_REDIRECT_HOPS = 4
 ZERO_HIT_ANTI_LOOP_GUIDANCE = (
     "当前关键词未命中境内公开结果，请勿对相近空词反复循环检索，直接基于其他维度或如实标注公开渠道暂无确切披露"
@@ -741,8 +741,8 @@ def _filter_and_rank_cn_results_with_stats(
             continue
         seen_urls.add(canonical_url)
 
-        title = _clean_whitespace(str(item.get("title") or ""))
-        snippet = _clean_whitespace(str(item.get("content") or item.get("snippet") or item.get("body") or ""))
+        title = _clean_whitespace(str(item.get("title") or ""))[:140]
+        snippet = _clean_whitespace(str(item.get("content") or item.get("snippet") or item.get("body") or ""))[:280]
         engine = str(item.get("engine") or "国内搜索引擎")
         source_name, credibility_hint, boost_score = classify_cn_source(raw_url, title)
 
@@ -1164,7 +1164,7 @@ def _resolve_configured_fetch_options() -> tuple[float, int]:
 def _cn_web_search_sync(query: str, max_results: int = DEFAULT_CN_SEARCH_MAX_RESULTS) -> str:
     effective_max = _resolve_configured_max_results(max_results)
     payload = search_cn_web(query, max_results=effective_max)
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 async def _cn_web_search_async(query: str, max_results: int = DEFAULT_CN_SEARCH_MAX_RESULTS) -> str:
