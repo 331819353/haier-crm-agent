@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
+import os
 import re
 import stat
 import threading
@@ -12,7 +14,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Coroutine
 from concurrent.futures import CancelledError as FutureCancelledError
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import PurePosixPath
@@ -33,6 +35,7 @@ from app.channels.feishu_card_interaction import (
     build_button_card,
 )
 from app.channels.feishu_haier import (
+    CLARIFICATION_CUSTOM_INPUT_FIELD_NAMES,
     HAIER_ROLLING_WORK_LOG_METADATA_KEY,
     HAIER_WORK_LOG_SUMMARY_METADATA_KEY,
     FeishuEventDeduplicator,
@@ -41,6 +44,8 @@ from app.channels.feishu_haier import (
     build_file_shield_card,
     build_haier_auth_card_v2,
     build_haier_auth_success_card_v2,
+    build_haier_clarification_card_v2,
+    build_haier_clarification_resolved_card_v2,
     build_haier_final_card_content,
     build_haier_streaming_card_v2,
     build_help_card,
@@ -49,9 +54,10 @@ from app.channels.feishu_haier import (
     build_new_session_started_card,
     build_plaintext_token_warning_card,
     build_status_card,
-    build_topic_per_session_guidance_card,
     choose_koujing_safe_split_end,
+    compute_feishu_rate_limit_backoff,
     downgrade_card_v2_to_safe_markdown_card,
+    extract_submitted_clarification_from_form,
     extract_submitted_token_from_form,
     haier_contains_plaintext_token,
     haier_ensure_valid_token,
@@ -63,7 +69,9 @@ from app.channels.feishu_haier import (
     haier_unregister_auth_resume_handler,
     has_high_risk_signal,
     inspect_and_sanitize_feishu_content,
+    install_lark_pooled_http_transport,
     is_bot_mentioned_in_group,
+    is_feishu_rate_limit_response,
     localize_feishu_system_fallback_text,
     parse_callback_mapping,
     split_haier_final_cards_v2,
@@ -485,9 +493,15 @@ class FeishuChannel(Channel):
         self._message_chat_types: OrderedDict[str, str] = OrderedDict()
         self._message_chat_ids: OrderedDict[str, str] = OrderedDict()
         self._reply_thread_anchors: OrderedDict[tuple[str, str], tuple[str, tuple[str, ...]]] = OrderedDict()
+        self._feishu_api_executor: ThreadPoolExecutor | None = None
+        self._feishu_api_max_workers: int = max(
+            24,
+            min(int(os.getenv("HAIER_FEISHU_API_WORKERS", "32") or "32"), 96),
+        )
         self._haier_auth_resume_cb = self._on_external_haier_auth_completed
         if self._haier_crm_enabled:
             haier_install_log_redaction()
+            install_lark_pooled_http_transport()
             haier_register_auth_resume_handler(self._haier_auth_resume_cb)
 
     @staticmethod
@@ -911,6 +925,8 @@ class FeishuChannel(Channel):
             return
 
         self._api_client = lark.Client.builder().app_id(app_id).app_secret(app_secret).domain(domain).build()
+        if self._haier_crm_enabled:
+            install_lark_pooled_http_transport()
         logger.info("[Feishu] using domain: %s", domain)
         self._main_loop = asyncio.get_event_loop()
         if self._haier_crm_enabled and not self._bot_open_id:
@@ -1094,6 +1110,11 @@ class FeishuChannel(Channel):
         with self._ws_lock:
             self._ws_loop = None
             self._ws_client = None
+        with self._thread_lock:
+            api_executor = self._feishu_api_executor
+            self._feishu_api_executor = None
+        if api_executor is not None:
+            api_executor.shutdown(wait=False)
         logger.info("Feishu channel stopped")
 
     async def send(self, msg: OutboundMessage, *, _max_retries: int = 3) -> None:
@@ -1532,7 +1553,52 @@ class FeishuChannel(Channel):
             )
         return self._build_card_content(text)
 
-    # -- reaction helpers --------------------------------------------------
+    # -- reaction & OpenAPI concurrency helpers ----------------------------
+
+    def _get_feishu_api_executor(self) -> ThreadPoolExecutor:
+        with self._thread_lock:
+            if self._feishu_api_executor is None:
+                self._feishu_api_executor = ThreadPoolExecutor(
+                    max_workers=self._feishu_api_max_workers,
+                    thread_name_prefix="feishu-api",
+                )
+            return self._feishu_api_executor
+
+    async def _run_feishu_api(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """在飞书专用 API 线程池执行同步 SDK 请求，彻底隔离智能体检索工具线程饥饿影响。"""
+        if not self._haier_crm_enabled:
+            return await asyncio.to_thread(fn, *args)
+        loop = asyncio.get_running_loop()
+        ctx = contextvars.copy_context()
+        return await loop.run_in_executor(self._get_feishu_api_executor(), ctx.run, fn, *args)
+
+    async def _call_feishu_api_with_rate_limit_retry(
+        self,
+        call_fn: Callable[[], Any],
+        *,
+        max_attempts: int = 4,
+        op_label: str = "openapi",
+    ) -> Any:
+        """对飞书 OpenAPI 频率限制（HTTP 429 / 99991400 / 99991429 / 11232）执行带抖动指数退避自动重试。"""
+        attempts = max(1, int(max_attempts)) if self._haier_crm_enabled else 1
+        response = None
+        for attempt in range(attempts):
+            response = await self._run_feishu_api(call_fn)
+            if not self._haier_crm_enabled or not is_feishu_rate_limit_response(response):
+                return response
+            if attempt >= attempts - 1:
+                return response
+            wait_sec = compute_feishu_rate_limit_backoff(response, attempt)
+            logger.warning(
+                "[Feishu] %s 触发飞书平台瞬时限流 (code=%s, attempt=%d/%d)，%.2fs 后自动重试",
+                op_label,
+                getattr(response, "code", None),
+                attempt + 1,
+                attempts,
+                wait_sec,
+            )
+            await asyncio.sleep(wait_sec)
+        return response
 
     async def _add_reaction(self, message_id: str, emoji_type: str = "THUMBSUP") -> None:
         """Add an emoji reaction to a message."""
@@ -1540,7 +1606,11 @@ class FeishuChannel(Channel):
             return
         try:
             request = self._CreateMessageReactionRequest.builder().message_id(message_id).request_body(self._CreateMessageReactionRequestBody.builder().reaction_type(self._Emoji.builder().emoji_type(emoji_type).build()).build()).build()
-            response = await asyncio.to_thread(self._api_client.im.v1.message_reaction.create, request)
+            response = await self._call_feishu_api_with_rate_limit_retry(
+                lambda: self._api_client.im.v1.message_reaction.create(request),
+                max_attempts=2,
+                op_label="reaction.create",
+            )
             if not response.success():
                 logger.warning(
                     "[Feishu] reaction '%s' add failed for message %s: code=%s, msg=%s, log_id=%s",
@@ -1579,14 +1649,24 @@ class FeishuChannel(Channel):
                 body_builder = body_builder.reply_in_thread(True)
             return self._ReplyMessageRequest.builder().message_id(message_id).request_body(body_builder.build()).build()
 
-        response = await asyncio.to_thread(self._api_client.im.v1.message.reply, _build_reply_request(content))
+        req_initial = _build_reply_request(content)
+        response = await self._call_feishu_api_with_rate_limit_retry(
+            lambda: self._api_client.im.v1.message.reply(req_initial),
+            max_attempts=4,
+            op_label="message.reply",
+        )
         if not response.success() and self._haier_crm_enabled and getattr(response, "code", None) == 230099:
             logger.warning(
                 "[Feishu] 卡片回复触发 230099 编译错误 (msg=%s)，自动降级为简化版 Card 2.0 安全卡片重试一次",
                 getattr(response, "msg", None),
             )
             safe_content = downgrade_card_v2_to_safe_markdown_card(content, is_streaming=not raw_card_content)
-            response = await asyncio.to_thread(self._api_client.im.v1.message.reply, _build_reply_request(safe_content))
+            req_safe = _build_reply_request(safe_content)
+            response = await self._call_feishu_api_with_rate_limit_retry(
+                lambda: self._api_client.im.v1.message.reply(req_safe),
+                max_attempts=3,
+                op_label="message.reply.downgrade",
+            )
         if not response.success():
             raise RuntimeError(f"Feishu card reply failed: code={response.code}, msg={response.msg}, log_id={response.get_log_id()}")
         response_data = getattr(response, "data", None)
@@ -1622,21 +1702,41 @@ class FeishuChannel(Channel):
                 .build()
             )
 
-        response = await asyncio.to_thread(self._api_client.im.v1.message.create, _build_create_request(content))
+        req_initial = _build_create_request(content)
+        response = await self._call_feishu_api_with_rate_limit_retry(
+            lambda: self._api_client.im.v1.message.create(req_initial),
+            max_attempts=4,
+            op_label="message.create",
+        )
         if not response.success() and self._haier_crm_enabled and getattr(response, "code", None) == 230099:
             logger.warning(
                 "[Feishu] 卡片创建触发 230099 编译错误 (msg=%s)，自动降级为简化版 Card 2.0 安全卡片重试一次",
                 getattr(response, "msg", None),
             )
             safe_content = downgrade_card_v2_to_safe_markdown_card(content, is_streaming=False)
-            response = await asyncio.to_thread(self._api_client.im.v1.message.create, _build_create_request(safe_content))
+            req_safe = _build_create_request(safe_content)
+            response = await self._call_feishu_api_with_rate_limit_retry(
+                lambda: self._api_client.im.v1.message.create(req_safe),
+                max_attempts=3,
+                op_label="message.create.downgrade",
+            )
         if not response.success():
             raise RuntimeError(f"Feishu card creation failed: code={response.code}, msg={response.msg}, log_id={response.get_log_id()}")
 
-    async def _update_card(self, message_id: str, text: str, *, raw_card_content: bool = False) -> None:
+    async def _update_card(
+        self,
+        message_id: str,
+        text: str,
+        *,
+        raw_card_content: bool = False,
+        allow_rate_limit_drop: bool = False,
+    ) -> None:
         """Patch an existing card message in place.
 
         ``raw_card_content=True`` means *text* is already a serialized card JSON.
+        ``allow_rate_limit_drop=True`` allows intermediate streaming progress frames to coalesce
+        gracefully when Feishu OpenAPI returns a transient rate-limit error, while final report cards
+        always retry to completion.
         """
         self._ensure_sdk_models()
         if not self._api_client or not self._PatchMessageRequest:
@@ -1652,15 +1752,33 @@ class FeishuChannel(Channel):
                 .build()
             )
 
-        response = await asyncio.to_thread(self._api_client.im.v1.message.patch, _build_patch_request(content))
+        req_initial = _build_patch_request(content)
+        patch_attempts = 2 if (self._haier_crm_enabled and allow_rate_limit_drop) else 4
+        response = await self._call_feishu_api_with_rate_limit_retry(
+            lambda: self._api_client.im.v1.message.patch(req_initial),
+            max_attempts=patch_attempts,
+            op_label="message.patch",
+        )
         if not response.success() and self._haier_crm_enabled and getattr(response, "code", None) == 230099:
             logger.warning(
                 "[Feishu] 卡片原地更新触发 230099 编译错误 (msg=%s)，自动降级为简化版 Card 2.0 安全卡片重试一次",
                 getattr(response, "msg", None),
             )
             safe_content = downgrade_card_v2_to_safe_markdown_card(content, is_streaming=not raw_card_content)
-            response = await asyncio.to_thread(self._api_client.im.v1.message.patch, _build_patch_request(safe_content))
+            req_safe = _build_patch_request(safe_content)
+            response = await self._call_feishu_api_with_rate_limit_retry(
+                lambda: self._api_client.im.v1.message.patch(req_safe),
+                max_attempts=patch_attempts,
+                op_label="message.patch.downgrade",
+            )
         if not response.success():
+            if self._haier_crm_enabled and allow_rate_limit_drop and is_feishu_rate_limit_response(response):
+                logger.info(
+                    "[Feishu] 中间流式进度帧触发飞书瞬时限流 (code=%s)，自动合并至下一帧刷新: card=%s",
+                    getattr(response, "code", None),
+                    message_id,
+                )
+                return
             raise RuntimeError(f"Feishu card update failed: code={response.code}, msg={response.msg}, log_id={response.get_log_id()}")
 
     async def _send_ephemeral_card(self, *, chat_id: str, open_id: str, card_dict: dict[str, Any]) -> str:
@@ -1686,7 +1804,11 @@ class FeishuChannel(Channel):
             .body(req_body)
             .build()
         )
-        response = await asyncio.to_thread(self._api_client.request, req)
+        response = await self._call_feishu_api_with_rate_limit_retry(
+            lambda: self._api_client.request(req),
+            max_attempts=4,
+            op_label="ephemeral.send",
+        )
         if hasattr(response, "success") and not response.success():
             raise RuntimeError(
                 f"Feishu ephemeral/v1/send rejected: code={getattr(response, 'code', None)}, msg={getattr(response, 'msg', None)}"
@@ -1740,7 +1862,11 @@ class FeishuChannel(Channel):
                 .body({"message_id": message_id})
                 .build()
             )
-            response = await asyncio.to_thread(self._api_client.request, req)
+            response = await self._call_feishu_api_with_rate_limit_retry(
+                lambda: self._api_client.request(req),
+                max_attempts=2,
+                op_label="ephemeral.delete",
+            )
             if hasattr(response, "success") and not response.success():
                 logger.warning(
                     "[Feishu] ephemeral/v1/delete returned code=%s msg=%s for message_id=%s",
@@ -1771,7 +1897,11 @@ class FeishuChannel(Channel):
             )
             .build()
         )
-        response = await asyncio.to_thread(self._api_client.im.v1.message.create, request)
+        response = await self._call_feishu_api_with_rate_limit_retry(
+            lambda: self._api_client.im.v1.message.create(request),
+            max_attempts=4,
+            op_label="message.create.dm",
+        )
         if not response.success():
             raise RuntimeError(f"Feishu P2P DM card creation failed: code={response.code}, msg={response.msg}")
         return getattr(getattr(response, "data", None), "message_id", None)
@@ -1957,6 +2087,8 @@ class FeishuChannel(Channel):
         # Provider message IDs cannot address this namespace, and the alias
         # is reused across a thread's cards without exposing callback tokens.
         topic_id = f"feishu-card:{msg.thread_id}"
+        if self._haier_crm_enabled and not msg.connection_id and self.config.get("channel_store") is None:
+            return topic_id
         try:
             await self._record_thread_alias(msg.chat_id, topic_id, msg.thread_id, user_id, msg.connection_id, msg.owner_user_id)
         except Exception:
@@ -1965,7 +2097,7 @@ class FeishuChannel(Channel):
         return topic_id
 
     def _register_pending_card(self, msg: OutboundMessage, request: ClarificationCardRequest, card_message_id: str | None, *, topic_id: str) -> None:
-        """Register a delivered button card so its clicks can be validated later."""
+        """Register a delivered button/form card so its callbacks can be validated later."""
         user_id = self._non_empty_str(msg.metadata.get("user_id"))
         if not (user_id and msg.thread_id and card_message_id):
             logger.warning("[Feishu] button card delivered without full binding context, clicks will fail closed: request_id=%s", request.request_id)
@@ -1983,6 +2115,9 @@ class FeishuChannel(Channel):
             topic_id=topic_id,
             connection_id=msg.connection_id,
             owner_user_id=msg.owner_user_id,
+            allow_custom_input=bool(getattr(request, "allow_custom_input", False)),
+            question=request.question,
+            chat_type=self._lookup_message_chat_type(msg.thread_ts, msg.metadata),
         )
 
     async def _remember_card_delivery(self, msg: OutboundMessage, request: ClarificationCardRequest | None, card_message_id: str | None, *, topic_id: str | None) -> None:
@@ -2032,8 +2167,12 @@ class FeishuChannel(Channel):
         delivered = [] if delivered is None else delivered
         source_message_id = msg.thread_ts
         reply_in_thread = self._should_reply_in_thread(source_message_id, msg.metadata)
-        # 澄清选项在最终出站消息上渲染为按钮卡片；其余最终回复渲染为海尔标准研判报告卡片
-        card_request = ClarificationCardRequest.from_metadata(msg.metadata) if (self._card_interaction_enabled and msg.is_final) else None
+        # 澄清请求在最终出站消息上渲染为交互式卡片（海尔模式下统一渲染支持「候选选项 + 自定义输入框」的 Card 2.0 澄清卡）
+        card_request = (
+            ClarificationCardRequest.from_metadata(msg.metadata, haier_mode=self._haier_crm_enabled)
+            if (self._card_interaction_enabled and msg.is_final)
+            else None
+        )
         card_topic_id = await self._bind_card_thread(msg) if card_request else None
         if card_topic_id is None:
             card_request = None
@@ -2062,7 +2201,16 @@ class FeishuChannel(Channel):
         )
         if source_message_id:
             if card_request:
-                cards = [build_button_card(card_request)]
+                if self._haier_crm_enabled:
+                    cards = [
+                        build_haier_clarification_card_v2(
+                            card_request,
+                            chat_id=msg.chat_id,
+                            chat_type=self._lookup_message_chat_type(source_message_id, msg.metadata),
+                        )
+                    ]
+                else:
+                    cards = [build_button_card(card_request)]
             elif is_haier_new_session_ack:
                 cards = [
                     build_new_session_started_card(
@@ -2135,8 +2283,11 @@ class FeishuChannel(Channel):
                 running_card_id = await running_card_task
 
         if running_card_id:
+            update_kw: dict[str, Any] = dict(raw_card_kw)
+            if self._haier_crm_enabled and not msg.is_final:
+                update_kw["allow_rate_limit_drop"] = True
             try:
-                await self._update_card(running_card_id, card_text, **raw_card_kw)
+                await self._update_card(running_card_id, card_text, **update_kw)
             except Exception:
                 if not msg.is_final:
                     raise
@@ -2724,8 +2875,13 @@ class FeishuChannel(Channel):
                 action_name = "logout_haier_token"
             elif not action_name and getattr(action_obj, "name", None) == "start_new_discussion_btn":
                 action_name = "new_opportunity_session"
-            if not action_name and form_value and extract_submitted_token_from_form(form_value, value):
-                action_name = "submit_haier_token"
+            elif not action_name and getattr(action_obj, "name", None) == "submit_clarification_btn":
+                action_name = "submit_haier_clarification_custom"
+            if not action_name and form_value:
+                if any(k in form_value for k in CLARIFICATION_CUSTOM_INPUT_FIELD_NAMES):
+                    action_name = "submit_haier_clarification_custom"
+                elif extract_submitted_token_from_form(form_value, value):
+                    action_name = "submit_haier_token"
             if action_name in {
                 "submit_haier_token",
                 "logout_haier_token",
@@ -2743,6 +2899,12 @@ class FeishuChannel(Channel):
                 )
                 if haier_resp is not None:
                     return haier_resp
+            if action_name == "submit_haier_clarification_custom":
+                return self._handle_haier_custom_clarification_submit(
+                    value=value,
+                    form_value=form_value,
+                    operator_open_id=operator_open_id,
+                )
 
         callback_token = value.get("callback_token")
         option_id = value.get("option_id")
@@ -2774,12 +2936,68 @@ class FeishuChannel(Channel):
             return self._card_action_toast("处理失败，请改用文字回复", toast_type="warning")
         return self._card_action_toast(f"已选择：{option_value}", toast_type="success")
 
+    def _handle_haier_custom_clarification_submit(
+        self,
+        *,
+        value: dict[str, Any],
+        form_value: dict[str, Any],
+        operator_open_id: str | None,
+    ):
+        """校验并处理海尔 Card Schema 2.0 主动澄清卡片中的自定义文本表单提交。"""
+        if not (isinstance(operator_open_id, str) and operator_open_id.strip()):
+            return self._card_action_toast("无法识别当前操作人身份", toast_type="error")
+        callback_token = self._non_empty_str(value.get("callback_token"))
+        if not callback_token:
+            return self._card_action_toast("无法处理的卡片操作", toast_type="warning")
+
+        custom_text = extract_submitted_clarification_from_form(form_value, value)
+        if custom_text and haier_contains_plaintext_token(custom_text):
+            return self._card_action_toast(
+                "🛡️ 检测到疑似明文凭证，严禁在澄清框粘贴 Token！请发送 /auth 使用专属认证卡",
+                toast_type="warning",
+            )
+
+        entry, reason = self._card_registry.consume_custom_if_originator(
+            callback_token,
+            operator_open_id,
+            custom_value=custom_text,
+        )
+        if reason == "not_originator":
+            return self._card_action_toast("仅提问发起人可操作", toast_type="warning")
+        if reason == "empty_input":
+            return self._card_action_toast("请先输入客户名称、商机ID或补充说明，或直接点击上方候选项", toast_type="warning")
+        if entry is None:
+            return self._card_action_toast("此卡片已失效或已处理", toast_type="warning")
+
+        scheduled = False
+        loop = self._resolve_main_loop()
+        if loop is not None:
+            scheduled = bool(
+                self._submit_threadsafe_coroutine(
+                    self._resolve_card_custom_input(
+                        entry,
+                        custom_value=custom_text,
+                        operator_open_id=operator_open_id,
+                    ),
+                    loop,
+                    name="resolve_card_custom_input",
+                    msg_id=entry.get("card_message_id") or entry["request_id"],
+                )
+            )
+        if not scheduled:
+            logger.warning(
+                "[Feishu] custom clarification could not be dispatched (no running loop): request_id=%s",
+                entry["request_id"],
+            )
+            return self._card_action_toast("处理失败，请改用文字回复", toast_type="warning")
+        preview = custom_text if len(custom_text) <= 32 else custom_text[:31] + "…"
+        return self._card_action_toast(f"已提交：{preview}", toast_type="success")
+
     async def _resolve_card_click(self, entry: PendingCardEntry, *, option_id: str, option_value: str, operator_open_id: str) -> None:
         """Apply a validated click: inject the hidden human-input response first
         (carrying the routing identity the ChannelManager keys on), then flip the
         card to its terminal state only after the answer is admitted to the bus —
         a dropped inbound must never leave a card claiming a choice was recorded."""
-        card_message_id = entry.get("card_message_id")
         response = {
             "version": 1,
             "kind": "human_input_response",
@@ -2789,18 +3007,66 @@ class FeishuChannel(Channel):
             "option_id": option_id,
             "value": option_value,
         }
+        await self._dispatch_resolved_clarification_card(
+            entry,
+            answer_value=option_value,
+            response=response,
+            operator_open_id=operator_open_id,
+            via_mode="option",
+        )
+
+    async def _resolve_card_custom_input(
+        self,
+        entry: PendingCardEntry,
+        *,
+        custom_value: str,
+        operator_open_id: str,
+    ) -> None:
+        """分发卡片自定义澄清表单提交结果（`response_kind='text'`），恢复原会话研判。"""
+        response = {
+            "version": 1,
+            "kind": "human_input_response",
+            "source": entry["source"],
+            "request_id": entry["request_id"],
+            "response_kind": "text",
+            "value": custom_value,
+        }
+        await self._dispatch_resolved_clarification_card(
+            entry,
+            answer_value=custom_value,
+            response=response,
+            operator_open_id=operator_open_id,
+            via_mode="custom",
+        )
+
+    async def _dispatch_resolved_clarification_card(
+        self,
+        entry: PendingCardEntry,
+        *,
+        answer_value: str,
+        response: dict[str, Any],
+        operator_open_id: str,
+        via_mode: str,
+    ) -> None:
+        card_message_id = entry.get("card_message_id")
+        inbound_meta: dict[str, Any] = {
+            "message_id": card_message_id,
+            "user_id": operator_open_id,
+            "topic_id": entry.get("topic_id"),
+            "hide_from_ui": True,
+            HUMAN_INPUT_RESPONSE_METADATA_KEY: response,
+        }
+        if self._haier_crm_enabled:
+            inbound_meta[HAIER_ROLLING_WORK_LOG_METADATA_KEY] = True
+            if entry.get("chat_type"):
+                inbound_meta["chat_type"] = entry.get("chat_type")
+
         inbound = self._make_inbound(
             chat_id=entry["chat_id"],
             user_id=operator_open_id,
-            text=option_value,
+            text=answer_value,
             thread_ts=card_message_id,
-            metadata={
-                "message_id": card_message_id,
-                "user_id": operator_open_id,
-                "topic_id": entry.get("topic_id"),
-                "hide_from_ui": True,
-                HUMAN_INPUT_RESPONSE_METADATA_KEY: response,
-            },
+            metadata=inbound_meta,
         )
         inbound.topic_id = entry.get("topic_id")
         inbound.connection_id = entry.get("connection_id")
@@ -2816,12 +3082,31 @@ class FeishuChannel(Channel):
             logger.error("[Feishu] card answer dropped by intake queue; card left clickable but the entry is consumed (request_id=%s)", entry["request_id"])
             return
 
+        if self._haier_crm_enabled and card_message_id:
+            # 原子预启动后续研判的实时核验进度卡片（回复在澄清卡下方），避免与原澄清卡状态更新互相覆盖
+            self._ensure_running_card_started(card_message_id, metadata=inbound_meta)
+
         self._forget_pending_card_clarification(entry)
         if card_message_id:
             try:
-                await self._update_card(card_message_id, f"✅ 已选择：{option_value}")
+                if self._haier_crm_enabled:
+                    resolved_card = build_haier_clarification_resolved_card_v2(
+                        answer_text=answer_value,
+                        question=str(entry.get("question") or ""),
+                        via_mode=via_mode,
+                    )
+                    await self._update_card(card_message_id, resolved_card, raw_card_content=True)
+                else:
+                    await self._update_card(card_message_id, f"✅ 已选择：{answer_value}")
             except Exception:
                 logger.exception("[Feishu] failed to mark card resolved: %s", card_message_id)
+
+    async def _safe_retire_clarification_card_ui(self, card_message_id: str, resolved_card_json: str) -> None:
+        """当用户直接通过会话文字回复完成澄清时，后台静默收起旧澄清卡按钮与输入框。"""
+        try:
+            await self._update_card(card_message_id, resolved_card_json, raw_card_content=True)
+        except Exception:
+            logger.debug("[Feishu] failed to retire answered clarification card %s", card_message_id, exc_info=True)
 
     def _forget_pending_card_clarification(self, entry: PendingCardEntry) -> None:
         """Retire only this accepted card's plain-text continuation hint."""
@@ -3447,6 +3732,15 @@ class FeishuChannel(Channel):
                 published = self._commit_reserved_inbound(reservation, inbound)
             if published and clarification_card_id:
                 self._card_registry.discard_card(inbound.chat_id, inbound.user_id, clarification_card_id)
+                if self._haier_crm_enabled:
+                    resolved_via_chat = build_haier_clarification_resolved_card_v2(
+                        answer_text=inbound.text,
+                        via_mode="chat_reply",
+                    )
+                    retire_task = asyncio.create_task(
+                        self._safe_retire_clarification_card_ui(clarification_card_id, resolved_via_chat)
+                    )
+                    self._track_background_task(retire_task, name="retire_clarification_card", msg_id=clarification_card_id)
         finally:
             if reservation is not None:
                 reservation.release()

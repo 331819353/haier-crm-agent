@@ -57,6 +57,7 @@ from app.haier_crm.compliance_middleware import (
     HaierComplianceState,
     count_current_run_tool_activity,
     count_current_turn_tool_activity,
+    detect_new_session_clarification_need,
     resolve_run_tool_budget_thresholds,
     resolve_tool_budget_thresholds,
 )
@@ -226,6 +227,7 @@ __all__ = [
     "derive_request_public_base_url",
     "describe_crm_query_target",
     "detect_deployment_host_ip",
+    "detect_new_session_clarification_need",
     "deterministic_compact_thread_checkpoint",
     "digest_ai_report_message_smart",
     "digest_tool_message_smart",

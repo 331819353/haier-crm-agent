@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import os
 from collections.abc import AsyncGenerator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, suppress
 from typing import Any
 
@@ -680,9 +682,35 @@ async def _runtime_with_mcp_pool_shutdown(app: FastAPI, startup_config: AppConfi
                 signal_handlers.close()
 
 
+def _ensure_event_loop_io_executor() -> None:
+    """Ensure the running asyncio loop has enough worker threads for concurrent I/O bursts.
+
+    On 2-4 core hosts, Python's default ThreadPoolExecutor creates only 6-8 threads,
+    causing severe thread-pool starvation when 10+ concurrent users trigger parallel
+    tool calls and channel callbacks simultaneously.
+    """
+    raw_override = (os.environ.get("DEERFLOW_IO_THREAD_WORKERS") or "").strip()
+    target_workers = max(64, (os.cpu_count() or 4) * 10)
+    if raw_override.isdigit() and int(raw_override) >= 16:
+        target_workers = min(int(raw_override), 256)
+    try:
+        loop = asyncio.get_running_loop()
+        if getattr(loop, "_default_executor", None) is None:
+            loop.set_default_executor(
+                ThreadPoolExecutor(
+                    max_workers=target_workers,
+                    thread_name_prefix="deerflow-io",
+                )
+            )
+            logger.info("Configured asyncio default ThreadPoolExecutor (max_workers=%d)", target_workers)
+    except Exception:
+        logger.debug("Skipped custom asyncio default executor installation", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan handler."""
+    _ensure_event_loop_io_executor()
     # Claim sandbox shutdown before any startup step can build a provider: a
     # provider built on the event-loop thread would otherwise install SIGTERM/
     # SIGINT handlers that destroy every sandbox before uvicorn starts the run

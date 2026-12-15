@@ -21,10 +21,12 @@
 
 from __future__ import annotations
 
+import http.cookiejar
 import inspect
 import json
 import logging
 import os
+import random
 import re
 import threading
 import time
@@ -84,6 +86,13 @@ TOKEN_FORM_FIELD_NAMES: tuple[str, ...] = (
     "haier_bearer_token",
     "token",
     "bearer_token",
+)
+
+# 卡片 2.0 意图/主体澄清表单自定义输入字段名列表（与凭证表单严格物理隔离）
+CLARIFICATION_CUSTOM_INPUT_FIELD_NAMES: tuple[str, ...] = (
+    "clarification_custom_input",
+    "custom_clarification",
+    "custom_input",
 )
 
 
@@ -567,21 +576,39 @@ def parse_callback_mapping(raw: Any) -> dict[str, Any]:
 
 
 def extract_submitted_token_from_form(form_value: dict[str, Any], action_value: dict[str, Any] | None = None) -> str:
-    """从卡片 2.0 `form_value` 表单数据中提取用户提交的单点登录凭证（绝不打印日志）。"""
+    """从卡片 2.0 `form_value` 表单数据中提取用户提交的单点登录凭证（绝不打印日志，严格排除澄清输入框字段）。"""
     if isinstance(form_value, dict):
         for field_name in TOKEN_FORM_FIELD_NAMES:
             candidate = form_value.get(field_name)
             if isinstance(candidate, str):
                 return candidate
         if len(form_value) == 1:
-            only_val = next(iter(form_value.values()))
-            if isinstance(only_val, str):
+            only_key, only_val = next(iter(form_value.items()))
+            if only_key not in CLARIFICATION_CUSTOM_INPUT_FIELD_NAMES and isinstance(only_val, str):
                 return only_val
     if isinstance(action_value, dict):
         for field_name in TOKEN_FORM_FIELD_NAMES:
             candidate = action_value.get(field_name)
             if isinstance(candidate, str):
                 return candidate
+    return ""
+
+
+def extract_submitted_clarification_from_form(
+    form_value: dict[str, Any],
+    action_value: dict[str, Any] | None = None,
+) -> str:
+    """从卡片 2.0 澄清表单 `form_value` 中提取用户填写的自定义补充说明（如客户全称、商机ID或具体分析诉求）。"""
+    if isinstance(form_value, dict):
+        for field_name in CLARIFICATION_CUSTOM_INPUT_FIELD_NAMES:
+            candidate = form_value.get(field_name)
+            if isinstance(candidate, str):
+                return candidate.strip()
+    if isinstance(action_value, dict):
+        for field_name in CLARIFICATION_CUSTOM_INPUT_FIELD_NAMES:
+            candidate = action_value.get(field_name)
+            if isinstance(candidate, str):
+                return candidate.strip()
     return ""
 
 
@@ -982,6 +1009,210 @@ def build_new_session_started_card(*, chat_type: str | None = None) -> str:
 def build_topic_per_session_guidance_card() -> str:
     """向后兼容别名：返回开启新探讨会话确认卡（Card Schema 2.0）。"""
     return build_new_session_started_card()
+
+
+def _clip_v2_button_label(label: str, *, max_chars: int = 54) -> str:
+    cleaned = " ".join(str(label or "").split()).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 1].rstrip() + "…"
+
+
+def build_haier_clarification_card_v2(
+    request: Any,
+    *,
+    chat_id: str = "",
+    chat_type: str | None = None,
+) -> str:
+    """构建飞书 Card Schema 2.0 主动澄清交互卡片（同时提供候选选项一键点选按钮与自定义输入框）。"""
+    clarification_type = str(getattr(request, "clarification_type", "missing_info") or "missing_info")
+    header_meta: dict[str, tuple[str, str, str]] = {
+        "missing_info": ("wathet", "❓ 请补充研判目标信息", "待补充信息"),
+        "ambiguous_requirement": ("blue", "🤔 请确认具体研判对象或范围", "待确认意图"),
+        "approach_choice": ("blue", "🔀 请选择战略分析切入方向", "待选择方案"),
+        "risk_confirmation": ("orange", "⚠️ 请确认关键操作事项", "需确认"),
+        "suggestion": ("wathet", "💡 分析建议与方向确认", "待确认"),
+    }
+    template, title_text, tag_label = header_meta.get(
+        clarification_type,
+        ("blue", "🤔 请确认具体研判对象或诉求", "待澄清"),
+    )
+
+    body_elements: list[dict[str, Any]] = []
+    raw_context = getattr(request, "context", None)
+    if isinstance(raw_context, str) and raw_context.strip():
+        body_elements.append(
+            build_v2_callout_panel(
+                f"**背景说明：**{raw_context.strip()}",
+                tone="orange" if clarification_type == "risk_confirmation" else "blue",
+            )
+        )
+
+    question_text = str(getattr(request, "question", "") or "").strip() or "请明确您希望分析的客户名称、商机ID或具体研判方向："
+    question_md = question_text if ("\n" in question_text or "**" in question_text) else f"**{question_text}**"
+    field_hints = tuple(getattr(request, "form_field_hints", ()) or ())
+    if field_hints:
+        hints_md = "\n".join(f"- {item}" for item in field_hints)
+        question_md = f"{question_md}\n\n{hints_md}"
+    body_elements.append({"tag": "markdown", "content": question_md})
+
+    options = tuple(getattr(request, "options", ()) or ())
+    option_ids = tuple(getattr(request, "option_ids", ()) or ())
+    overflow_options = tuple(getattr(request, "overflow_options", ()) or ())
+    callback_token = str(getattr(request, "callback_token", "") or "")
+
+    if options:
+        has_long_option = any(len(opt) > 54 for opt in options)
+        option_intro = "👇 **方式一：点击下方候选选项快速确认**"
+        if has_long_option or overflow_options:
+            numbered_lines = [f"{idx}. {opt}" for idx, opt in enumerate((*options, *overflow_options), start=1)]
+            option_intro = f"{option_intro}\n" + "\n".join(numbered_lines)
+        body_elements.append({"tag": "markdown", "content": option_intro})
+
+        option_buttons: list[dict[str, Any]] = []
+        for idx, (opt_id, opt_label) in enumerate(zip(option_ids, options), start=1):
+            display_label = f"{idx}. {_clip_v2_button_label(opt_label, max_chars=48)}" if has_long_option else _clip_v2_button_label(opt_label)
+            opt_payload = {
+                "action": "select_haier_clarification_option",
+                "callback_token": callback_token,
+                "option_id": opt_id,
+                "option_value": opt_label,
+            }
+            option_buttons.append(
+                _build_v2_callback_button(
+                    text=display_label,
+                    payload=opt_payload,
+                    button_type="primary" if idx == 1 else "default",
+                    name=f"clarify_opt_btn_{idx}",
+                )
+            )
+
+        if len(option_buttons) <= 3 and all(len(opt) <= 14 for opt in options):
+            body_elements.append(build_v2_action_buttons_row(option_buttons))
+        else:
+            body_elements.extend(option_buttons)
+
+        body_elements.append({"tag": "hr"})
+        custom_heading = "✍️ **方式二：自定义输入（填写具体客户全称 / 商机ID / 个性化分析要求）**"
+    else:
+        body_elements.append({"tag": "hr"})
+        custom_heading = "✍️ **请在下方输入具体客户全称、商机ID或补充说明**"
+
+    body_elements.append({"tag": "markdown", "content": custom_heading})
+
+    placeholder_text = (
+        str(getattr(request, "placeholder", "") or "").strip()
+        or "例如：山东重工集团有限公司 / 商机ID / 具体关注的产业与风险维度..."
+    )
+    submit_custom_payload = {
+        "action": "submit_haier_clarification_custom",
+        "callback_token": callback_token,
+        "chat_id": chat_id,
+        "chat_type": chat_type or "p2p",
+    }
+    body_elements.append(
+        {
+            "tag": "form",
+            "name": "haier_clarification_form",
+            "elements": [
+                {
+                    "tag": "input",
+                    "name": "clarification_custom_input",
+                    "required": True,
+                    "placeholder": {
+                        "tag": "plain_text",
+                        "content": _clip_v2_button_label(placeholder_text, max_chars=90),
+                    },
+                },
+                {
+                    "tag": "button",
+                    "name": "submit_clarification_btn",
+                    "type": "primary" if not options else "default",
+                    "form_action_type": "submit",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": "确认提交",
+                    },
+                    "value": submit_custom_payload,
+                    "behaviors": [
+                        {
+                            "type": "callback",
+                            "value": submit_custom_payload,
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+
+    is_p2p = isinstance(chat_type, str) and chat_type.strip().lower() == "p2p"
+    reply_tip = "直接发送文字消息" if is_p2p else "在群内 `@机器人` 发送文字消息"
+    body_elements.append(
+        {
+            "tag": "markdown",
+            "content": f"💡 *提示：仅本次提问发起人可提交卡片；您也可{reply_tip}直接补充说明。*",
+        }
+    )
+
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": {
+            "template": template,
+            "title": {"tag": "plain_text", "content": title_text},
+            "text_tag_list": [
+                {
+                    "tag": "text_tag",
+                    "text": {"tag": "plain_text", "content": tag_label},
+                    "color": "orange" if template == "orange" else "blue",
+                }
+            ],
+        },
+        "body": {
+            "elements": body_elements,
+        },
+    }
+    return json.dumps(card, ensure_ascii=False)
+
+
+def build_haier_clarification_resolved_card_v2(
+    *,
+    answer_text: str,
+    question: str = "",
+    via_mode: str = "option",
+) -> str:
+    """澄清完成后原地替换原澄清卡片的脱敏确认状态卡（移除按钮与输入框，防止重复点击）。"""
+    safe_answer = haier_redact_sensitive_text(str(answer_text or "").strip())
+    if len(safe_answer) > 300:
+        safe_answer = safe_answer[:297].rstrip() + "..."
+    mode_label = {
+        "option": "已选择候选项",
+        "custom": "已提交自定义输入",
+        "chat_reply": "已通过会话消息补充",
+    }.get(via_mode, "已确认澄清内容")
+
+    lines: list[str] = []
+    clean_q = haier_redact_sensitive_text(str(question or "").strip())
+    if clean_q:
+        short_q = clean_q if len(clean_q) <= 160 else clean_q[:157].rstrip() + "..."
+        lines.append(f"- **澄清问题**：{short_q}")
+    lines.append(f"- **{mode_label}**：**{safe_answer or '（已补充）'}**")
+    lines.append("- 🚀 正在基于您确认的信息继续执行战略商机核验与研判，请查看下方最新回复。")
+
+    card = {
+        "schema": "2.0",
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": {
+            "template": "green",
+            "title": {"tag": "plain_text", "content": "✅ 澄清信息已确认"},
+        },
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": "\n".join(lines)},
+            ]
+        },
+    }
+    return json.dumps(card, ensure_ascii=False)
 
 
 def build_status_card(
@@ -2407,6 +2638,9 @@ def downgrade_card_v2_to_safe_markdown_card(
                         for sub in c.get("elements") or []:
                             _flatten_element(sub)
             return
+        if tag in {"button", "form"}:
+            flattened.append(el)
+            return
         if tag == "action" and isinstance(el.get("actions"), list):
             btns = [b for b in el["actions"] if isinstance(b, dict) and b.get("tag") == "button"]
             if btns:
@@ -3194,3 +3428,174 @@ def localize_feishu_system_fallback_text(text: str) -> str:
         return "⚠️ **提示：大模型流式生成响应中途发生网络中断**，请在当前会话内重试。"
 
     return text
+
+
+# ---------------------------------------------------------------------------
+# 飞书 OpenAPI 高并发连接池适配、租户凭证刷新互斥锁与瞬时限流（429 / 99991400）退避辅助
+# ---------------------------------------------------------------------------
+
+FEISHU_RATE_LIMIT_CODES: frozenset[int] = frozenset({99991400, 99991429, 11232, 230020})
+
+_LARK_TRANSPORT_PATCH_LOCK = threading.Lock()
+_LARK_TOKEN_REFRESH_LOCK = threading.RLock()
+_LARK_POOLED_SESSION_LOCK = threading.Lock()
+_LARK_POOLED_SESSION: Any = None
+
+
+def _get_lark_pooled_requests_session() -> Any:
+    """获取专用于飞书 OpenAPI 的线程安全无状态 requests.Session 长连接池。"""
+    global _LARK_POOLED_SESSION
+    session = _LARK_POOLED_SESSION
+    if session is not None:
+        return session
+    with _LARK_POOLED_SESSION_LOCK:
+        if _LARK_POOLED_SESSION is None:
+            import requests
+            from requests.adapters import HTTPAdapter
+
+            sess = requests.Session()
+            sess.cookies = http.cookiejar.CookieJar(
+                policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
+            )
+            adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64, max_retries=0, pool_block=True)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _LARK_POOLED_SESSION = sess
+        return _LARK_POOLED_SESSION
+
+
+def install_lark_pooled_http_transport() -> bool:
+    """幂等升级 ``lark_oapi`` 同步 HTTP 传输层为连接池复用，并为冷启动租户 Token 刷新加互斥锁。
+
+    ``lark_oapi`` 原生 ``Transport.execute`` 每次请求均调用裸 ``requests.request`` 新建并销毁 TLS 连接，
+    在 10+ 用户瞬时并发流式更新卡片时会产生近两百次冷握手。本补丁在保持测试钩子兼容的前提下启用长连接复用。
+    """
+    try:
+        import lark_oapi.core.http as lark_http_mod
+        from lark_oapi.core.const import UTF_8
+        from lark_oapi.core.http import Transport, _build_header, _build_url
+        from lark_oapi.core.json import JSON
+        from lark_oapi.core.model import RawResponse, RequestOption
+        from lark_oapi.core.token.manager import TokenManager
+        from requests_toolbelt import MultipartEncoder
+    except Exception:
+        logger.debug("跳过 lark_oapi 连接池传输层挂载（SDK 未就绪）", exc_info=True)
+        return False
+
+    with _LARK_TRANSPORT_PATCH_LOCK:
+        if getattr(Transport, "_haier_pooled_installed", False):
+            return True
+
+        orig_requests_request = getattr(lark_http_mod.requests, "request", None)
+
+        def _pooled_execute(conf, req, option=None):
+            if option is None:
+                option = RequestOption()
+            url = _build_url(conf.domain, req.uri, req.paths)
+            _build_header(req, option, conf)
+            data = req.body
+            if data is not None and not isinstance(data, MultipartEncoder):
+                data = JSON.marshal(req.body).encode(UTF_8)
+
+            current_req_fn = getattr(lark_http_mod.requests, "request", None)
+            if current_req_fn is not None and current_req_fn is not orig_requests_request:
+                # 若单元测试通过 monkeypatch 替换了 requests.request，优先尊重测试桩函数
+                response = current_req_fn(
+                    str(req.http_method.name),
+                    url,
+                    headers=req.headers,
+                    params=req.queries,
+                    data=data,
+                    timeout=conf.timeout,
+                )
+            else:
+                session = _get_lark_pooled_requests_session()
+                response = session.request(
+                    str(req.http_method.name),
+                    url,
+                    headers=req.headers,
+                    params=req.queries,
+                    data=data,
+                    timeout=conf.timeout,
+                )
+
+            raw_resp = RawResponse()
+            raw_resp.status_code = response.status_code
+            raw_resp.headers = dict(response.headers)
+            raw_resp.content = response.content
+            return raw_resp
+
+        orig_get_tenant_token = TokenManager.get_self_tenant_token
+        orig_get_app_token = TokenManager.get_self_app_token
+
+        def _locked_get_self_tenant_token(config):
+            if getattr(config, "client_assertion_provider", None) is None:
+                cached = TokenManager.cache.get(f"self_tenant_token:{config.app_id}")
+                if isinstance(cached, str) and cached:
+                    return cached
+            with _LARK_TOKEN_REFRESH_LOCK:
+                return orig_get_tenant_token(config)
+
+        def _locked_get_self_app_token(conf):
+            if getattr(conf, "client_assertion_provider", None) is None:
+                cached = TokenManager.cache.get(f"self_app_token:{conf.app_id}")
+                if isinstance(cached, str) and cached:
+                    return cached
+            with _LARK_TOKEN_REFRESH_LOCK:
+                return orig_get_app_token(conf)
+
+        Transport.execute = staticmethod(_pooled_execute)
+        Transport._haier_pooled_installed = True  # type: ignore[attr-defined]
+        TokenManager.get_self_tenant_token = staticmethod(_locked_get_self_tenant_token)
+        TokenManager.get_self_app_token = staticmethod(_locked_get_self_app_token)
+        return True
+
+
+def is_feishu_rate_limit_response(response: Any) -> bool:
+    """判断飞书 OpenAPI 响应是否属于平台频率限制（HTTP 429 或错误码 99991400 / 99991429 / 11232）。"""
+    if response is None:
+        return False
+    code = getattr(response, "code", None)
+    if isinstance(code, int) and code in FEISHU_RATE_LIMIT_CODES:
+        return True
+
+    raw = getattr(response, "raw", None)
+    status_code = getattr(raw, "status_code", None)
+    if status_code == 429:
+        return True
+
+    raw_bytes = getattr(raw, "content", None)
+    if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes.lstrip().startswith(b"{"):
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
+            if isinstance(parsed, dict) and parsed.get("code") in FEISHU_RATE_LIMIT_CODES:
+                return True
+        except Exception:
+            pass
+
+    success_fn = getattr(response, "success", None)
+    is_failed = callable(success_fn) and not bool(success_fn())
+    if is_failed:
+        msg = str(getattr(response, "msg", "") or "").lower()
+        if any(kw in msg for kw in ("frequency limit", "rate limit", "too many requests", "qps")):
+            return True
+    return False
+
+
+def compute_feishu_rate_limit_backoff(response: Any, attempt: int) -> float:
+    """根据飞书响应头（``x-ogw-ratelimit-reset`` / ``Retry-After``）或指数退避带随机抖动计算等待秒数。"""
+    raw = getattr(response, "raw", None)
+    headers = getattr(raw, "headers", None)
+    if isinstance(headers, Mapping):
+        lowered_headers = {str(k).lower(): str(v).strip() for k, v in headers.items() if v is not None}
+        for hdr_name in ("x-ogw-ratelimit-reset", "retry-after"):
+            raw_val = lowered_headers.get(hdr_name, "")
+            if raw_val:
+                try:
+                    hint = float(raw_val)
+                    if 0.0 < hint <= 3.0:
+                        return max(0.12, hint + random.uniform(0.02, 0.12))
+                except ValueError:
+                    pass
+    base = min(1.8, 0.25 * (2 ** max(0, int(attempt))))
+    return base + random.uniform(0.03, 0.15)

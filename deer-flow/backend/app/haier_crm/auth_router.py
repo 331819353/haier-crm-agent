@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -697,7 +698,9 @@ async def haier_auth_oauth_callback(
 
     secret = None
     if code.strip():
-        secret = provider.exchange_authorization_code(
+        # 将同步 OAuth2 授权码换票卸载至工作线程池，避免 10+ 用户同时回调时阻塞主事件循环
+        secret = await asyncio.to_thread(
+            provider.exchange_authorization_code,
             code.strip(),
             open_id=claims.open_id,
             redirect_uri=pinned_redirect or None,

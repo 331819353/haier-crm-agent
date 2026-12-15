@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import http.cookiejar
 import ipaddress
 import logging
 import os
@@ -83,6 +84,33 @@ _LOOPBACK_HOSTNAMES: frozenset[str] = frozenset(
         "[::1]",
     }
 )
+
+_OAUTH_HTTP_LIMITS = httpx.Limits(
+    max_connections=32,
+    max_keepalive_connections=16,
+    keepalive_expiry=30.0,
+)
+_OAUTH_HTTP_CLIENT_LOCK = threading.Lock()
+_OAUTH_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _get_shared_oauth_http_client() -> httpx.Client:
+    """获取进程级线程安全无状态 OAuth2 换票长连接客户端（拒绝响应 Cookie 驻留，杜绝跨用户状态共享）。"""
+    global _OAUTH_HTTP_CLIENT
+    client = _OAUTH_HTTP_CLIENT
+    if client is not None and not client.is_closed:
+        return client
+    with _OAUTH_HTTP_CLIENT_LOCK:
+        if _OAUTH_HTTP_CLIENT is None or _OAUTH_HTTP_CLIENT.is_closed:
+            jar = http.cookiejar.CookieJar(policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+            _OAUTH_HTTP_CLIENT = httpx.Client(
+                timeout=httpx.Timeout(connect=5.0, read=8.0, write=5.0, pool=10.0),
+                trust_env=False,
+                follow_redirects=False,
+                limits=_OAUTH_HTTP_LIMITS,
+                cookies=jar,
+            )
+        return _OAUTH_HTTP_CLIENT
 
 
 def _clean_non_placeholder(value: str | None) -> str:
@@ -662,6 +690,17 @@ class HaierTokenProvider:
         updated = parsed._replace(query=f"{existing_query}{urlencode(params)}")
         return urlunparse(updated)
 
+    def has_silent_exchange_capability(self) -> bool:
+        """判断当前是否配置了可发起外部静默换票的钩子或端点（供异步快速路径判断是否需切换工作线程）。"""
+        if self.auth_mode != "sso":
+            return False
+        if self._exchange_fn is not None:
+            return True
+        exchange_url = _clean_non_placeholder(self._exchange_url) or _clean_non_placeholder(
+            os.getenv("HAIER_SSO_TOKEN_EXCHANGE_URL")
+        )
+        return bool(exchange_url)
+
     def try_silent_exchange(self, open_id: str) -> SecretToken | None:
         """优先读取内存已有凭证；若未命中且处于 ``sso`` 模式且配置了静默换票端点，则尝试静默换票。"""
         if not isinstance(open_id, str) or not open_id.strip():
@@ -714,13 +753,19 @@ class HaierTokenProvider:
             headers["Application-Key"] = cid
 
         try:
-            with httpx.Client(timeout=5.0, trust_env=False) as client:
-                response = client.post(exchange_url, data=form_payload, headers=headers)
-                if response.status_code == 401 and cid and csecret:
-                    basic_payload = {k: v for k, v in form_payload.items() if k not in {"client_id", "client_secret"}}
-                    response = client.post(exchange_url, data=basic_payload, headers=headers, auth=(cid, csecret))
-                response.raise_for_status()
-                body = response.json()
+            client = _get_shared_oauth_http_client()
+            response = client.post(exchange_url, data=form_payload, headers=headers, timeout=5.0)
+            if response.status_code == 401 and cid and csecret:
+                basic_payload = {k: v for k, v in form_payload.items() if k not in {"client_id", "client_secret"}}
+                response = client.post(
+                    exchange_url,
+                    data=basic_payload,
+                    headers=headers,
+                    auth=(cid, csecret),
+                    timeout=5.0,
+                )
+            response.raise_for_status()
+            body = response.json()
         except Exception as exc:
             logger.warning("海尔企业 SSO 静默换票失败 open_id=%s (%s)", normalized_open_id, type(exc).__name__)
             return None
@@ -834,24 +879,36 @@ class HaierTokenProvider:
         is_haier_iama_code_api = token_endpoint.rstrip("/").endswith("/oauth/token/code")
 
         try:
-            with httpx.Client(timeout=8.0, trust_env=False) as client:
-                if is_haier_iama_code_api:
-                    response = client.post(token_endpoint, json=payload, headers=headers)
-                    if response.status_code in {401, 415} and cid and csecret:
-                        basic_form = {k: v for k, v in payload.items() if k not in {"client_id", "client_secret"}}
-                        response = client.post(token_endpoint, data=basic_form, headers=headers, auth=(cid, csecret))
-                    elif response.status_code >= 400:
-                        response = client.post(token_endpoint, data=payload, headers=headers)
-                else:
-                    response = client.post(token_endpoint, data=payload, headers=headers)
-                    if response.status_code == 401 and cid and csecret:
-                        basic_form = {k: v for k, v in payload.items() if k not in {"client_id", "client_secret"}}
-                        response = client.post(token_endpoint, data=basic_form, headers=headers, auth=(cid, csecret))
-                    elif response.status_code in {415, 500}:
-                        response = client.post(token_endpoint, json=payload, headers=headers)
+            client = _get_shared_oauth_http_client()
+            if is_haier_iama_code_api:
+                response = client.post(token_endpoint, json=payload, headers=headers, timeout=8.0)
+                if response.status_code in {401, 415} and cid and csecret:
+                    basic_form = {k: v for k, v in payload.items() if k not in {"client_id", "client_secret"}}
+                    response = client.post(
+                        token_endpoint,
+                        data=basic_form,
+                        headers=headers,
+                        auth=(cid, csecret),
+                        timeout=8.0,
+                    )
+                elif response.status_code >= 400:
+                    response = client.post(token_endpoint, data=payload, headers=headers, timeout=8.0)
+            else:
+                response = client.post(token_endpoint, data=payload, headers=headers, timeout=8.0)
+                if response.status_code == 401 and cid and csecret:
+                    basic_form = {k: v for k, v in payload.items() if k not in {"client_id", "client_secret"}}
+                    response = client.post(
+                        token_endpoint,
+                        data=basic_form,
+                        headers=headers,
+                        auth=(cid, csecret),
+                        timeout=8.0,
+                    )
+                elif response.status_code in {415, 500}:
+                    response = client.post(token_endpoint, json=payload, headers=headers, timeout=8.0)
 
-                response.raise_for_status()
-                body = response.json()
+            response.raise_for_status()
+            body = response.json()
         except Exception as exc:
             logger.warning("海尔企业 IAM/SSO 授权码换票失败 open_id=%s (%s)", normalized_open_id, type(exc).__name__)
             return None

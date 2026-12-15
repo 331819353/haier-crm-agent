@@ -1197,7 +1197,8 @@ class TestReportConvergenceAndE2EStability:
         assert web_fetch_cfg is not None and web_fetch_cfg.model_extra.get("max_chars") <= 8000
 
         mem_cfg = MemoryConfig.model_validate(resolved_cfg["memory"])
-        assert mem_cfg.enabled is True
+        assert mem_cfg.enabled is False
+        assert mem_cfg.injection_enabled is False
         assert mem_cfg.backend_config["max_facts"] <= 60
         assert mem_cfg.backend_config["max_injection_tokens"] <= 1200
 
@@ -1614,3 +1615,137 @@ class TestReportConvergenceAndE2EStability:
         )
         wire_tokens = 12 + sum(estimate_message_tokens(m) for m in wire_payload["messages"])
         assert wire_tokens <= 9000 + 64
+
+
+class TestCrossSessionMemoryIsolationAndProactiveClarification:
+    """回归验证：彻底消除跨会话 <memory> 残留（如上一会话问过“山东高速”污染新会话）并在缺少主体或意图模糊时主动触发 ask_clarification。"""
+
+    def test_detect_new_session_clarification_need_distinguishes_missing_ambiguous_clear_and_followup(self):
+        from app.haier_crm import detect_new_session_clarification_need
+
+        # 1. 全新会话未指定任何主体（或仅含无指代代词/泛化指令） -> missing_subject
+        for vague_prompt in (
+            "帮我分析一下商机",
+            "看看最近有什么招标动态",
+            "它的合作风险和定级怎么样？",
+            "--- BEGIN USER INPUT ---\n[Input encoding: HTML entities (&amp; &lt; &gt;)]\n分析一下这家公司的高管和决策链\n--- END USER INPUT ---",
+            "你好，帮我做一份战略客户商机研判报告",
+        ):
+            reason, residual = detect_new_session_clarification_need([HumanMessage(id="u_new", content=vague_prompt)])
+            assert reason == "missing_subject", f"未指定主体提问应触发 missing_subject: {vague_prompt!r} -> {(reason, residual)}"
+
+        # 2. 全新会话仅给出宽泛行业泛称（无法唯一锁定法人主体） -> ambiguous_subject
+        reason_hw, res_hw = detect_new_session_clarification_need([HumanMessage(id="u_ind_1", content="分析一下高速的商机")])
+        assert reason_hw == "ambiguous_subject" and res_hw == "高速"
+
+        reason_hosp, res_hosp = detect_new_session_clarification_need([HumanMessage(id="u_ind_2", content="帮我看看医院的采购项目")])
+        assert reason_hosp == "ambiguous_subject" and res_hosp == "医院"
+
+        # 3. 明确客户名、常用企业简称或商机编号/信用代码 -> 直接放行，绝不过度反问
+        for clear_prompt in (
+            "分析一下山东高速",
+            "帮我研判青岛大学附属医院的商机",
+            "国家电网近期有哪些招投标机会",
+            "华为",
+            "查询商机 SJ20260088",
+            "91370000729248862X",
+        ):
+            reason_ok, _ = detect_new_session_clarification_need([HumanMessage(id="u_clear", content=clear_prompt)])
+            assert reason_ok is None, f"明确主体提问不应触发强制澄清提示: {clear_prompt!r}"
+
+        # 4. 同一活跃会话内的第 2 轮代词追问（前序轮次已确立“山东高速”） -> 正常沿用同会话上下文，绝不误判为无主体
+        same_session_msgs: list[BaseMessage] = [
+            HumanMessage(id="u_t1", content="分析一下山东高速"),
+            AIMessage(id="ai_t1", content=_sample_four_module_report("山东高速集团有限公司")),
+            HumanMessage(id="u_t2", content="它的竞争对手和高管变动再详细说说"),
+        ]
+        assert detect_new_session_clarification_need(same_session_msgs) == (None, "")
+
+    @pytest.mark.asyncio
+    async def test_new_session_strips_stale_shandong_hispeed_memory_and_injects_proactive_clarification_hint(self):
+        from types import SimpleNamespace
+
+        from app.haier_crm import HaierComplianceMiddleware
+        from deerflow.tools.builtins.clarification_tool import ask_clarification_tool
+
+        mw = HaierComplianceMiddleware()
+        fake_model = SimpleNamespace(model_name="DeepSeek-V4-Flash", max_tokens=12_288)
+
+        # 模拟新会话中被历史遗留 DeerMem 注入了上一会话的“山东高速” <memory> 块，而用户本轮提问未指定主体
+        polluted_new_session_msgs: list[BaseMessage] = [
+            SystemMessage(
+                id="turn1",
+                content="<system-reminder>\n<current_date>2026-12-15, Tuesday</current_date>\n</system-reminder>",
+                additional_kwargs={"hide_from_ui": True, "dynamic_context_reminder": True},
+            ),
+            HumanMessage(
+                id="turn1__memory",
+                content=(
+                    "<memory>\n"
+                    "User Context:\n- Current Focus: 用户当前重点关注山东高速集团有限公司的战略商机研判与招投标进展。\n"
+                    "History:\n- Recent: 查询并分析了山东高速的政企CRM台账与五维公开情报。\n"
+                    "</memory>"
+                ),
+                additional_kwargs={"hide_from_ui": True, "dynamic_context_reminder": True},
+            ),
+            HumanMessage(
+                id="turn1__user",
+                content="--- BEGIN USER INPUT ---\n帮我分析一下最近的招投标动态和合作风险\n--- END USER INPUT ---",
+            ),
+        ]
+
+        req = ModelRequest(
+            model=fake_model,
+            messages=polluted_new_session_msgs,
+            system_message=SystemMessage(content="基础系统提示"),
+            tool_choice=None,
+            tools=[ask_clarification_tool],
+            response_format=None,
+            state={"messages": polluted_new_session_msgs},
+            runtime=SimpleNamespace(context={"thread_id": "new_clean_thread_001"}),
+        )
+
+        captured_outbound: list[ModelRequest] = []
+
+        async def _inspect_handler(outbound: ModelRequest) -> ModelResponse:
+            captured_outbound.append(outbound)
+            return ModelResponse(
+                result=[
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "tc_clarify_1",
+                                "name": "ask_clarification",
+                                "args": {
+                                    "question": "当前新会话尚未指定目标客户或商机ID，请问您希望分析哪家客户？",
+                                    "clarification_type": "missing_info",
+                                    "options": [
+                                        "按客户名称开展完整四大模块商机研判",
+                                        "按商机ID核查政企CRM在途台账与定级",
+                                        "仅核查特定客户近期招投标与人事动态",
+                                    ],
+                                },
+                                "type": "tool_call",
+                            }
+                        ],
+                    )
+                ]
+            )
+
+        await mw.awrap_model_call(req, _inspect_handler)
+        assert len(captured_outbound) == 1
+        sent_req = captured_outbound[0]
+
+        # 1. 验证发往大模型的消息列表中已彻底物理剥离跨会话“山东高速” <memory> 块，但当前日期与真实用户提问完好保留
+        serialized_msgs = "\n".join(str(m.content) for m in (sent_req.messages or ()))
+        assert "<memory>" not in serialized_msgs
+        assert "山东高速" not in serialized_msgs
+        assert "2026-12-15" in serialized_msgs
+        assert "帮我分析一下最近的招投标动态和合作风险" in serialized_msgs
+
+        # 2. 验证系统提示词已注入前置主动澄清强提示 <haier_clarification_hint> 与禁止跨会话脑补主体的第零章规范
+        sys_text = str(sent_req.system_message.content)
+        assert "<haier_clarification_hint>" in sys_text
+        assert "ask_clarification" in sys_text
+        assert "严禁跨会话脑补或默认沿用历史客户主体" in sys_text

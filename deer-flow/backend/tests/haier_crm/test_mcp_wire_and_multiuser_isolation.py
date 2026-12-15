@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
+import time
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,9 +20,13 @@ from langchain_core.tools import BaseTool, ToolException
 
 from deerflow.mcp.interceptors import compose_tool_interceptors
 from deerflow.reflection import resolve_variable
+
 from .conftest import (
     HAIER_CRM_REQUIRED_10_FIELDS,
+    FakeLarkResponse,
     MockHaierMCPServer,
+    create_feishu_harness,
+    make_feishu_message_event,
     make_test_jwt,
 )
 
@@ -477,3 +484,395 @@ class TestHaierCRMMCPInterceptor:
         )
         res_other = await chain(req_other)
         assert all(jwt_a not in v for v in res_other["headers"].values())
+
+
+class TestTenUserInstantaneousHighConcurrency:
+    """验证 10 人瞬时高并发全链路吞吐、共享 MCP 连接池严格个人凭证隔离、Singleflight 同词合并与飞书限流退避自愈。"""
+
+    @pytest.mark.asyncio
+    async def test_ten_simultaneous_users_shared_mcp_pool_strict_token_isolation_and_schema_cache(
+        self,
+        mock_haier_mcp_server: MockHaierMCPServer,
+    ):
+        """证明 10 名不同用户瞬时复用同一个共享 httpx.AsyncClient 连接池时，100% 按 ContextVar 注入各自 Bearer Token 且命中 Schema 缓存。"""
+        import httpx
+
+        from app.haier_crm import get_token_vault
+        from app.haier_crm.mcp_bridge import (
+            _get_shared_mcp_http_client,
+            call_haier_crm_mcp,
+            set_haier_mcp_http_client_factory,
+            set_haier_mcp_shared_pool_transport,
+        )
+
+        # 临时关闭单测独立客户端工厂，直接启用生产级共享 httpx.AsyncClient + _ContextScopedBearerAuth 连接池真实 TCP 连接
+        set_haier_mcp_http_client_factory(None)
+        set_haier_mcp_shared_pool_transport(None)
+        try:
+            vault = get_token_vault()
+            users: list[tuple[str, str, str]] = []
+            for i in range(10):
+                open_id = f"ou_burst_mcp_user_{i:02d}"
+                jwt_i = make_test_jwt(sub=f"H_BURST_{i:02d}", canary=f"BURST_CANARY_{i:02d}", exp_offset_seconds=3600)
+                opp_id = f"SJ-BURST10-{i:02d}"
+                vault.put(open_id, jwt_i)
+                mock_haier_mcp_server.register_user_token(open_id, jwt_i)
+                users.append((open_id, jwt_i, opp_id))
+
+            shared_client = _get_shared_mcp_http_client(httpx.Timeout(30.0, read=120.0))
+            assert _get_shared_mcp_http_client(httpx.Timeout(30.0, read=120.0)) is shared_client
+
+            # 首通预热远端工具 Schema 缓存（同时验证首次请求正常拉取 tools/list）
+            u0_open_id, _, u0_opp = users[0]
+            warm_out = await call_haier_crm_mcp(
+                opportunity_id=u0_opp,
+                runtime=SimpleNamespace(context={"channel_user_id": u0_open_id, "thread_id": "thread_warm_0"}),
+                mcp_url=mock_haier_mcp_server.url,
+            )
+            assert u0_opp in warm_out
+
+            before_burst_idx = len(mock_haier_mcp_server.recorded_requests)
+
+            async def _burst_call(idx: int) -> tuple[str, str, str]:
+                open_id, _jwt_val, opp_id = users[idx]
+                rt = SimpleNamespace(
+                    context={
+                        "channel_user_id": open_id,
+                        "thread_id": f"thread_burst_mcp_{idx:02d}",
+                    }
+                )
+                res = await call_haier_crm_mcp(
+                    opportunity_id=opp_id,
+                    runtime=rt,
+                    mcp_url=mock_haier_mcp_server.url,
+                )
+                return open_id, opp_id, res
+
+            # 10 名用户在同一事件循环内瞬时并发发起 MCP 查询
+            burst_results = await asyncio.gather(*(_burst_call(i) for i in range(10)))
+            assert len(burst_results) == 10
+
+            for idx, (open_id, opp_id, out_text) in enumerate(burst_results):
+                assert opp_id in out_text
+                assert f'"_authorized_viewer": "{open_id}"' in out_text or f'"authorized_viewer": "{open_id}"' in out_text
+                # 确保任何用户的明文 JWT 绝不出现在任意返回结果中
+                for _, any_jwt, _ in users:
+                    assert any_jwt not in out_text
+
+            burst_wire_reqs = mock_haier_mcp_server.recorded_requests[before_burst_idx:]
+            burst_tool_calls = [r for r in burst_wire_reqs if r.jsonrpc_method == "tools/call"]
+            burst_list_calls = [r for r in burst_wire_reqs if r.jsonrpc_method == "tools/list"]
+
+            assert len(burst_tool_calls) == 10
+            # 命中 300s 工具 Schema 缓存后，10 人瞬时并发不再产生冗余 tools/list 往返
+            assert len(burst_list_calls) == 0
+
+            expected_by_opp = {opp_id: (open_id, jwt_i) for open_id, jwt_i, opp_id in users}
+            for call_rec in burst_tool_calls:
+                opp_arg = str((call_rec.tool_arguments or {}).get("opportunity_id") or "")
+                assert opp_arg in expected_by_opp
+                exp_open_id, exp_jwt = expected_by_opp[opp_arg]
+                assert call_rec.auth_header == f"Bearer {exp_jwt}", f"共享连接池发生凭证串用: {opp_arg}"
+                assert call_rec.resolved_user == exp_open_id
+        finally:
+            set_haier_mcp_shared_pool_transport(None)
+
+    @pytest.mark.asyncio
+    async def test_ten_simultaneous_users_end_to_end_feishu_channel_manager_parallel_execution_and_live_log_isolation(
+        self,
+        tmp_path,
+        monkeypatch,
+        mock_haier_mcp_server: MockHaierMCPServer,
+    ):
+        """端到端证明：10 名飞书用户同一瞬间发消息时，ChannelManager 全量并行处理（峰值并发=10，绝不被旧版 5 并发卡死），且各自卡片与日志 100% 隔离。"""
+        import yaml
+
+        import app.channels.manager as mgr_mod
+        from app.channels.manager import DEFAULT_CHANNEL_MAX_CONCURRENCY, ChannelManager
+        from app.haier_crm import get_live_log_bus, get_token_vault
+        from app.haier_crm.cn_web_tools import cn_web_search_tool, set_cn_search_provider_override
+        from app.haier_crm.live_log import current_haier_thread_id
+        from app.haier_crm.mcp_bridge import call_haier_crm_mcp
+        from app.haier_crm.vault import current_feishu_open_id
+
+        # 1. 校验 config.yaml 与默认并发上限均已扩容至 >= 20（足以支撑 10+ 人瞬时并发及同群等待裕量）
+        config_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../config.yaml"))
+        with open(config_path, encoding="utf-8") as f:
+            parsed_cfg = yaml.safe_load(f)
+        assert int(parsed_cfg["channels"]["max_concurrency"]) >= 20
+        assert DEFAULT_CHANNEL_MAX_CONCURRENCY >= 20
+
+        monkeypatch.setattr(mgr_mod, "STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.03)
+
+        def _fake_cn_provider(q: str, cap: int) -> list[dict[str, Any]]:
+            return [
+                {
+                    "title": f"{q} 数字化转型招标公告",
+                    "url": "https://www.ccgp.gov.cn/cggg/zygg/gkzb/202604/t20260415_01.htm",
+                    "content": f"{q} 政企园区与智算中心招标采购公示。",
+                    "engine": "必应中国",
+                }
+            ]
+
+        set_cn_search_provider_override(_fake_cn_provider)
+
+        vault = get_token_vault()
+        users: list[dict[str, str]] = []
+        for i in range(10):
+            open_id = f"ou_e2e_ten_{i:02d}"
+            chat_id = f"oc_p2p_ten_{i:02d}"
+            msg_id = f"om_src_ten_{i:02d}"
+            opp_id = f"SJ-E2E10-{i:02d}"
+            customer = f"海尔政企并发验证客户{i:02d}集团"
+            jwt_i = make_test_jwt(sub=f"H_E2E10_{i:02d}", canary=f"E2E10_SECRET_{i:02d}", exp_offset_seconds=3600)
+            vault.put(open_id, jwt_i)
+            mock_haier_mcp_server.register_user_token(open_id, jwt_i)
+            users.append(
+                {
+                    "idx": str(i),
+                    "open_id": open_id,
+                    "chat_id": chat_id,
+                    "msg_id": msg_id,
+                    "opp_id": opp_id,
+                    "customer": customer,
+                    "jwt": jwt_i,
+                }
+            )
+
+        all_ten_entered = asyncio.Event()
+        in_flight_lock = asyncio.Lock()
+        active_runs = 0
+        peak_concurrent_runs = 0
+        user_by_open_id = {u["open_id"]: u for u in users}
+
+        class _TenWayConcurrentRuns:
+            async def stream(self, thread_id: str, assistant_id: str, **kwargs: Any):
+                nonlocal active_runs, peak_concurrent_runs
+                run_ctx = kwargs.get("context") or {}
+                sender_open_id = str(run_ctx.get("channel_user_id") or "")
+                u_info = user_by_open_id[sender_open_id]
+
+                async with in_flight_lock:
+                    active_runs += 1
+                    if active_runs > peak_concurrent_runs:
+                        peak_concurrent_runs = active_runs
+                    if active_runs >= 10:
+                        all_ten_entered.set()
+
+                tok_tid = current_haier_thread_id.set(thread_id)
+                tok_uid = current_feishu_open_id.set(sender_open_id)
+                try:
+                    # 关键栅栏：若 ChannelManager 仍被旧版 max_concurrency=5 限制，此处将在 3s 内超时失败！
+                    await asyncio.wait_for(all_ten_entered.wait(), timeout=4.0)
+
+                    mcp_text, search_text = await asyncio.gather(
+                        call_haier_crm_mcp(
+                            opportunity_id=u_info["opp_id"],
+                            customer_name=u_info["customer"],
+                            runtime=SimpleNamespace(context={"channel_user_id": sender_open_id, "thread_id": thread_id}),
+                            mcp_url=mock_haier_mcp_server.url,
+                        ),
+                        cn_web_search_tool.ainvoke({"query": f"{u_info['customer']} 招标公告", "max_results": 4}),
+                    )
+                    assert u_info["opp_id"] in mcp_text
+                    assert u_info["customer"] in search_text
+                    await asyncio.sleep(0.05)
+
+                    final_report = (
+                        f"## 1. 战略客户基本面画像\n"
+                        f"- 客户主体：**{u_info['customer']}**（内部编号 `{u_info['opp_id']}`）\n\n"
+                        f"> **口径说明：** 海尔政企CRM-MCP 内部台账与中国政府采购网公开标讯交叉核验。"
+                    )
+                    yield SimpleNamespace(
+                        event="messages-tuple",
+                        data=(
+                            {"type": "AIMessageChunk", "id": f"ai_{thread_id}", "content": final_report},
+                            {"langgraph_node": "model"},
+                        ),
+                    )
+                    yield SimpleNamespace(
+                        event="values",
+                        data={"messages": [{"type": "ai", "id": f"ai_{thread_id}", "content": final_report}]},
+                    )
+                finally:
+                    current_feishu_open_id.reset(tok_uid)
+                    current_haier_thread_id.reset(tok_tid)
+                    async with in_flight_lock:
+                        active_runs -= 1
+
+        class _TenWayLangGraphClient:
+            def __init__(self) -> None:
+                self.runs = _TenWayConcurrentRuns()
+                self.threads = SimpleNamespace(
+                    create=self._create_thread,
+                    update=self._update_thread,
+                    get=self._get_thread,
+                    get_state=self._get_state,
+                )
+
+            async def _create_thread(self, **kwargs: Any) -> dict[str, Any]:
+                return {"thread_id": f"tid_ten_{uuid.uuid4().hex[:10]}"}
+
+            async def _update_thread(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                return {}
+
+            async def _get_thread(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                return {"metadata": {}}
+
+            async def _get_state(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                return {"values": {"messages": []}}
+
+        try:
+            async with create_feishu_harness(tmp_path, monkeypatch) as harness:
+                manager = ChannelManager(
+                    bus=harness.bus,
+                    store=harness.store,
+                    max_concurrency=int(parsed_cfg["channels"]["max_concurrency"]),
+                )
+                manager._client = _TenWayLangGraphClient()
+                await manager.start()
+                try:
+                    inbound_events = [
+                        make_feishu_message_event(
+                            chat_id=u["chat_id"],
+                            chat_type="p2p",
+                            sender_open_id=u["open_id"],
+                            msg_id=u["msg_id"],
+                            message_type="text",
+                            content={"text": f"请全面研判 {u['customer']}（商机 {u['opp_id']}）的战略商机定级"},
+                            event_id=f"ev_ten_burst_{u['idx']}",
+                        )
+                        for u in users
+                    ]
+                    # 10 名用户同一时刻并发涌入飞书消息回调线程
+                    await asyncio.gather(*(asyncio.to_thread(harness.channel._on_message, ev) for ev in inbound_events))
+                    await harness.drain()
+                    await asyncio.wait_for(harness.bus.join_inbound(), timeout=8.0)
+                    await harness.drain()
+                finally:
+                    await manager.stop()
+
+            # 证明 10 个商机研判任务真正做到了 10 路同时在途并发执行
+            assert peak_concurrent_runs == 10
+            assert get_live_log_bus().subscriber_count() == 0
+
+            # 核验每位用户的终版报告卡片内容严格对应自己的客户与商机，零串台、零明文 Token 泄露
+            all_final_raw_by_source: dict[str, list[str]] = {}
+            running_card_to_source: dict[str, str] = {}
+            for rep in harness.client.replied_messages:
+                src = str(rep.get("target_message_id") or "")
+                cid = str(rep.get("message_id") or "")
+                if src and cid:
+                    running_card_to_source[cid] = src
+                all_final_raw_by_source.setdefault(src, []).append(str(rep.get("content_raw") or ""))
+            for pat in harness.client.patched_messages:
+                target_cid = str(pat.get("target_message_id") or "")
+                src = running_card_to_source.get(target_cid, "")
+                if src:
+                    all_final_raw_by_source.setdefault(src, []).append(str(pat.get("content_raw") or ""))
+
+            for u in users:
+                frames = all_final_raw_by_source.get(u["msg_id"], [])
+                assert frames, f"用户 {u['open_id']} 未收到任何飞书卡片响应"
+                final_frame = frames[-1]
+                assert u["customer"] in final_frame
+                assert u["opp_id"] in final_frame
+                for other in users:
+                    assert other["jwt"] not in final_frame
+                    if other["open_id"] != u["open_id"]:
+                        assert other["customer"] not in final_frame
+                        assert other["opp_id"] not in final_frame
+        finally:
+            set_cn_search_provider_override(None)
+
+    @pytest.mark.asyncio
+    async def test_cn_web_search_ten_way_singleflight_coalescing_and_feishu_rate_limit_auto_retry(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        """验证 10 线程同词检索 Singleflight 合并（上游仅触发 1 波检索）及飞书 OpenAPI 99991400 瞬时限流自动退避重试与流式帧优雅合并。"""
+        import threading as std_threading
+
+        import app.haier_crm.cn_web_tools as cn_mod
+        from app.haier_crm.cn_web_tools import clear_cn_search_cache, search_cn_web, set_cn_search_provider_override
+
+        set_cn_search_provider_override(None)
+        clear_cn_search_cache()
+
+        upstream_call_lock = std_threading.Lock()
+        upstream_360_calls = 0
+
+        def _slow_360(query: str, max_items: int, *, timeout: float) -> list[dict[str, Any]]:
+            nonlocal upstream_360_calls
+            with upstream_call_lock:
+                upstream_360_calls += 1
+            time.sleep(0.08)
+            return [
+                {
+                    "title": f"{query} 招标采购公告",
+                    "url": "https://www.ccgp.gov.cn/cggg/dfgg/gkzb/202604/t20260415_99.htm",
+                    "content": "中国政府采购网权威标讯披露",
+                    "engine": "360搜索",
+                }
+            ]
+
+        monkeypatch.setattr(cn_mod, "_search_360_so", _slow_360)
+        monkeypatch.setattr(cn_mod, "_search_bing_cn", lambda *_a, **_kw: [])
+        monkeypatch.setattr(cn_mod, "_search_baidu_cn", lambda *_a, **_kw: [])
+        monkeypatch.delenv("BOCHA_API_KEY", raising=False)
+
+        try:
+            ten_search_outputs = await asyncio.gather(
+                *(asyncio.to_thread(search_cn_web, "山东高速 智慧交通招标", max_results=6) for _ in range(10))
+            )
+            assert len(ten_search_outputs) == 10
+            # 10 个并发同词检索通过 Singleflight 合并为仅 1 次上游搜索引擎请求
+            assert upstream_360_calls == 1
+            for payload in ten_search_outputs:
+                assert payload["total_results"] == 1
+                assert payload["results"][0]["source_name"] == "中国政府采购网"
+        finally:
+            clear_cn_search_cache()
+
+        # 验证飞书 OpenAPI 99991400 限流自动退避重试与中间流式帧优雅降频丢弃
+        async with create_feishu_harness(tmp_path, monkeypatch) as harness:
+            orig_reply = harness.client._message_reply
+            orig_patch = harness.client._message_patch
+            reply_attempts = 0
+            streaming_patch_attempts = 0
+            final_patch_attempts = 0
+
+            def _flaky_rate_limited_reply(req: Any, option: Any = None) -> FakeLarkResponse:
+                nonlocal reply_attempts
+                reply_attempts += 1
+                if reply_attempts <= 2:
+                    return FakeLarkResponse(code=99991400, msg="request trigger frequency limit")
+                return orig_reply(req, option)
+
+            monkeypatch.setattr(harness.client.im.v1.message, "reply", _flaky_rate_limited_reply)
+            card_id = await harness.channel._reply_card("om_rate_src_1", "首帧进度卡片")
+            assert card_id is not None
+            assert reply_attempts == 3
+
+            # 中间流式帧（allow_rate_limit_drop=True）持续遇到 99991400 时最多重试 1 次即安静跳过，绝不抛异常中断流式任务
+            def _always_limited_patch(req: Any, option: Any = None) -> FakeLarkResponse:
+                nonlocal streaming_patch_attempts
+                streaming_patch_attempts += 1
+                return FakeLarkResponse(code=99991400, msg="frequency limit exceeded")
+
+            monkeypatch.setattr(harness.client.im.v1.message, "patch", _always_limited_patch)
+            await harness.channel._update_card(card_id, "流式中间进度帧", allow_rate_limit_drop=True)
+            assert streaming_patch_attempts == 2
+
+            # 终版报告帧（allow_rate_limit_drop=False）遇到 99991400 时自动退避重试直至成功送达
+            def _recovering_final_patch(req: Any, option: Any = None) -> FakeLarkResponse:
+                nonlocal final_patch_attempts
+                final_patch_attempts += 1
+                if final_patch_attempts <= 2:
+                    return FakeLarkResponse(code=99991400, msg="frequency limit exceeded")
+                return orig_patch(req, option)
+
+            monkeypatch.setattr(harness.client.im.v1.message, "patch", _recovering_final_patch)
+            await harness.channel._update_card(card_id, "终版四模块商机研判报告", allow_rate_limit_drop=False)
+            assert final_patch_attempts == 3

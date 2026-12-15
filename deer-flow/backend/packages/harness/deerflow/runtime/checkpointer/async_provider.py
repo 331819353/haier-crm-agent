@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 from collections.abc import AsyncIterator
 
@@ -47,6 +48,22 @@ def _prepare_database_sqlite_checkpointer_path(db_config) -> str:
     conn_str = db_config.checkpointer_sqlite_path
     ensure_sqlite_parent_dir(conn_str)
     return conn_str
+
+
+async def _configure_aiosqlite_concurrency(saver: object) -> None:
+    """Apply WAL and 30s busy_timeout on AsyncSqliteSaver's underlying connection."""
+    conn = getattr(saver, "conn", None)
+    execute = getattr(conn, "execute", None)
+    if not callable(execute):
+        return
+    for pragma in (
+        "PRAGMA journal_mode=WAL;",
+        "PRAGMA synchronous=NORMAL;",
+        "PRAGMA busy_timeout=30000;",
+    ):
+        maybe_coro = execute(pragma)
+        if inspect.isawaitable(maybe_coro):
+            await maybe_coro
 
 
 def _build_postgres_pool(conn_string: str, schema: str = ""):
@@ -126,6 +143,7 @@ async def _async_checkpointer(config) -> AsyncIterator[Checkpointer]:
 
         conn_str = await asyncio.to_thread(_prepare_sqlite_checkpointer_path, config.connection_string or "store.db")
         async with drained_async_context(AsyncSqliteSaver.from_conn_string(conn_str)) as saver:
+            await _configure_aiosqlite_concurrency(saver)
             await saver.setup()
             yield saver
         return
@@ -168,6 +186,7 @@ async def _async_checkpointer_from_database(db_config) -> AsyncIterator[Checkpoi
 
         conn_str = await asyncio.to_thread(_prepare_database_sqlite_checkpointer_path, db_config)
         async with drained_async_context(AsyncSqliteSaver.from_conn_string(conn_str)) as saver:
+            await _configure_aiosqlite_concurrency(saver)
             await saver.setup()
             yield saver
         return

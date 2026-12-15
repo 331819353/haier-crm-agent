@@ -9,11 +9,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import http.cookiejar
 import os
+import threading
+import weakref
 from typing import Any
 
+import httpx
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage
+from openai import DefaultAsyncHttpxClient, DefaultHttpxClient
 
 from app.haier_crm.context_guard import (
     estimate_message_tokens,
@@ -30,6 +36,61 @@ from deerflow.models.patched_openai import PatchedChatOpenAI
 
 DEFAULT_HAIER_AI_MODEL = "DeepSeek-V4-Flash"
 OFFLINE_API_KEY_PLACEHOLDER = "sk-offline-placeholder-set-AI_API_KEY"
+
+# 跨会话复用海尔大模型网关（modelapi.haier.net）TCP/TLS 长连接池：
+# DeerFlow 每次会话轮次、自动生成标题与摘要均会实例化新的 ChatOpenAI，复用连接池可消除 10+ 人瞬时并发时的重复 TLS 握手与连接句柄泄漏
+_LLM_HTTP_POOL_LIMITS = httpx.Limits(
+    max_connections=128,
+    max_keepalive_connections=32,
+    keepalive_expiry=60.0,
+)
+_LLM_DEFAULT_POOL_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=30.0)
+_LLM_POOL_LOCK = threading.Lock()
+_SHARED_LLM_SYNC_CLIENT: httpx.Client | None = None
+_SHARED_LLM_ASYNC_CLIENTS_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_shared_llm_sync_client() -> httpx.Client:
+    """获取进程级线程安全同步大模型 HTTP 长连接池。"""
+    global _SHARED_LLM_SYNC_CLIENT
+    client = _SHARED_LLM_SYNC_CLIENT
+    if client is not None and not client.is_closed:
+        return client
+    with _LLM_POOL_LOCK:
+        if _SHARED_LLM_SYNC_CLIENT is None or _SHARED_LLM_SYNC_CLIENT.is_closed:
+            jar = http.cookiejar.CookieJar(policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+            _SHARED_LLM_SYNC_CLIENT = DefaultHttpxClient(
+                limits=_LLM_HTTP_POOL_LIMITS,
+                timeout=_LLM_DEFAULT_POOL_TIMEOUT,
+                cookies=jar,
+            )
+        return _SHARED_LLM_SYNC_CLIENT
+
+
+def _get_shared_llm_async_client_if_loop_active() -> httpx.AsyncClient | None:
+    """在存在活跃事件循环时返回绑定该事件循环的共享异步大模型 HTTP 长连接池。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    if loop.is_closed():
+        return None
+    client = _SHARED_LLM_ASYNC_CLIENTS_BY_LOOP.get(loop)
+    if client is not None and not client.is_closed:
+        return client
+    with _LLM_POOL_LOCK:
+        client = _SHARED_LLM_ASYNC_CLIENTS_BY_LOOP.get(loop)
+        if client is None or client.is_closed:
+            jar = http.cookiejar.CookieJar(policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+            client = DefaultAsyncHttpxClient(
+                limits=_LLM_HTTP_POOL_LIMITS,
+                timeout=_LLM_DEFAULT_POOL_TIMEOUT,
+                cookies=jar,
+            )
+            _SHARED_LLM_ASYNC_CLIENTS_BY_LOOP[loop] = client
+        return client
 
 
 def _clean_env_value(name: str) -> str:
@@ -108,6 +169,13 @@ class EnvAwareChatOpenAI(PatchedChatOpenAI):
         else:
             # 离线构建智能体与单元测试时使用的无害占位符，在真正发起模型网络调用前不会触发外部请求。
             kwargs["api_key"] = OFFLINE_API_KEY_PLACEHOLDER
+
+        if kwargs.get("http_client") is None and kwargs.get("client") is None:
+            kwargs["http_client"] = _get_shared_llm_sync_client()
+        if kwargs.get("http_async_client") is None and kwargs.get("async_client") is None:
+            shared_async = _get_shared_llm_async_client_if_loop_active()
+            if shared_async is not None:
+                kwargs["http_async_client"] = shared_async
 
         super().__init__(**kwargs)
 

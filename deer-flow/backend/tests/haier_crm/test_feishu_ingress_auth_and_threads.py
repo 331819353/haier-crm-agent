@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -15,6 +16,7 @@ import pytest
 
 from app.channels.connection_identity import lookup_thread_id
 from app.channels.message_bus import InboundMessageType, OutboundMessage
+
 from .conftest import (
     create_feishu_harness,
     make_feishu_card_action_event,
@@ -1110,7 +1112,7 @@ class TestHaierIAMNativeIntegration:
 
         synthetic_cid = "iam_basic_cid_01"
         synthetic_secret = f"iam_basic_secret_{uuid.uuid4().hex}"
-        expected_basic = "Basic " + base64.b64encode(f"{synthetic_cid}:{synthetic_secret}".encode("utf-8")).decode("ascii")
+        expected_basic = "Basic " + base64.b64encode(f"{synthetic_cid}:{synthetic_secret}".encode()).decode("ascii")
         code_jwt = make_test_jwt(sub="H_BASIC_CODE_01", exp_offset_seconds=3600)
         silent_jwt = make_test_jwt(sub="H_BASIC_SILENT_01", exp_offset_seconds=3600)
         attempts: list[tuple[str, str | None, dict[str, list[str]]]] = []
@@ -1982,3 +1984,317 @@ en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
             with contextlib.suppress(Exception):
                 server.shutdown()
                 server.server_close()
+
+
+class TestHaierFeishuCardV2ClarificationWithOptionsAndCustomInput:
+    """验证飞书 Card Schema 2.0 主动澄清卡片（同时提供候选选项按钮 + 自定义输入框 + 会话文字回复自动收起旧卡）。"""
+
+    @pytest.mark.asyncio
+    async def test_card_v2_renders_options_and_custom_input_across_choice_freetext_and_form_modes(self, tmp_path):
+        from unittest.mock import AsyncMock
+
+        from app.channels.feishu import FeishuChannel
+        from app.channels.message_bus import (
+            HUMAN_INPUT_REQUEST_METADATA_KEY,
+            PENDING_CLARIFICATION_METADATA_KEY,
+            MessageBus,
+            OutboundMessage,
+        )
+        from app.channels.store import JsonChannelStore
+
+        store = JsonChannelStore(path=tmp_path / "clarify_routes.json")
+        channel = FeishuChannel(
+            MessageBus(),
+            {
+                "app_id": "cli_haier_prod_app",
+                "app_secret": "sec_prod",
+                "card_interaction_enabled": True,
+                "channel_store": store,
+            },
+        )
+        assert channel._haier_crm_enabled is True
+        channel._reply_card = AsyncMock(return_value="om_clarify_card_01")
+        channel._update_card = AsyncMock()
+        channel._add_reaction = AsyncMock()
+
+        # 1. choice_with_other 模式（支持超过 4 个候选项，如 6 个候选客户/方向 + 自定义输入表单）
+        six_options = [
+            {"id": f"option-{i}", "label": label, "value": label}
+            for i, label in enumerate(
+                [
+                    "按客户名称开展完整四大模块商机研判",
+                    "按商机ID精准核查在途台账与风险定级",
+                    "聚焦核查近期招投标标讯与中标公示",
+                    "聚焦核查核心高管与关键决策链变动",
+                    "聚焦核查十四五/十五五政策与专项预算",
+                    "聚焦核查竞品合作态势与海尔协同切入点",
+                ],
+                start=1,
+            )
+        ]
+        outbound_choice = OutboundMessage(
+            channel_name="feishu",
+            chat_id="oc_group_clarify",
+            thread_id="thread_clarify_01",
+            text="请确认分析方向或输入目标客户",
+            is_final=True,
+            thread_ts="om_user_src_01",
+            metadata={
+                PENDING_CLARIFICATION_METADATA_KEY: True,
+                "user_id": "ou_asker_01",
+                "chat_type": "group",
+                "message_id": "om_user_src_01",
+                HUMAN_INPUT_REQUEST_METADATA_KEY: {
+                    "version": 1,
+                    "kind": "human_input_request",
+                    "source": "ask_clarification",
+                    "request_id": "clarification:req_choice_6",
+                    "clarification_type": "missing_info",
+                    "context": "当前新会话尚未指定目标客户名称或商机ID。",
+                    "question": "请选择研判方向，或直接在下方输入目标客户全称 / 商机ID：",
+                    "input_mode": "choice_with_other",
+                    "options": six_options,
+                },
+            },
+        )
+        await channel._send_card_message(outbound_choice)
+        raw_card_str = channel._reply_card.call_args.args[1]
+        card_v2 = json.loads(raw_card_str)
+        assert card_v2["schema"] == "2.0"
+        body_els = card_v2["body"]["elements"]
+        opt_btns = [el for el in body_els if el.get("tag") == "button"]
+        assert len(opt_btns) == 6
+        forms = [el for el in body_els if el.get("tag") == "form"]
+        assert len(forms) == 1
+        form_tags = [sub.get("tag") for sub in forms[0]["elements"]]
+        assert "input" in form_tags and "button" in form_tags
+
+        # 2. free_text 模式（无预置选项时同样渲染带自定义输入框的 Card 2.0 澄清卡）
+        outbound_free = OutboundMessage(
+            channel_name="feishu",
+            chat_id="oc_group_clarify",
+            thread_id="thread_clarify_02",
+            text="请输入目标客户全称",
+            is_final=True,
+            thread_ts="om_user_src_02",
+            metadata={
+                PENDING_CLARIFICATION_METADATA_KEY: True,
+                "user_id": "ou_asker_01",
+                "chat_type": "p2p",
+                "message_id": "om_user_src_02",
+                HUMAN_INPUT_REQUEST_METADATA_KEY: {
+                    "version": 1,
+                    "kind": "human_input_request",
+                    "source": "ask_clarification",
+                    "request_id": "clarification:req_free",
+                    "clarification_type": "missing_info",
+                    "question": "请提供您要分析的战略客户全称或商机ID：",
+                    "input_mode": "free_text",
+                },
+            },
+        )
+        await channel._send_card_message(outbound_free)
+        free_card_v2 = json.loads(channel._reply_card.call_args.args[1])
+        assert free_card_v2["schema"] == "2.0"
+        assert any(el.get("tag") == "form" for el in free_card_v2["body"]["elements"])
+
+    @pytest.mark.asyncio
+    async def test_custom_input_submit_option_click_and_chat_reply_end_to_end(self, tmp_path):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from app.channels.feishu import FeishuChannel
+        from app.channels.message_bus import (
+            HUMAN_INPUT_REQUEST_METADATA_KEY,
+            HUMAN_INPUT_RESPONSE_METADATA_KEY,
+            PENDING_CLARIFICATION_METADATA_KEY,
+            InboundMessage,
+            MessageBus,
+            OutboundMessage,
+        )
+        from app.channels.store import JsonChannelStore
+
+        bus = MessageBus()
+        store = JsonChannelStore(path=tmp_path / "clarify_e2e_routes.json")
+        await store.set_thread_id("feishu", "oc_chat_e2e", "thread_active_01", topic_id=None, user_id="ou_originator")
+
+        channel = FeishuChannel(
+            bus,
+            {
+                "app_id": "cli_haier_prod_e2e",
+                "app_secret": "sec_prod_e2e",
+                "card_interaction_enabled": True,
+                "channel_store": store,
+            },
+        )
+        channel._reply_card = AsyncMock(return_value="om_clarify_card_custom")
+        channel._update_card = AsyncMock()
+        channel._add_reaction = AsyncMock()
+        channel._ensure_running_card_started = MagicMock(return_value=None)
+
+        class _Toast:
+            pass
+
+        class _Resp:
+            pass
+
+        channel._CallBackToast = _Toast
+        channel._P2CardActionTriggerResponse = _Resp
+
+        dispatched_coros: list[Any] = []
+        channel._main_loop = MagicMock()
+        channel._main_loop.is_running.return_value = True
+        channel._submit_threadsafe_coroutine = MagicMock(
+            side_effect=lambda coro, *args, **kwargs: (dispatched_coros.append(coro), True)[1]
+        )
+
+        # 发送澄清卡（模拟新会话未指定主体时弹出的澄清卡）
+        outbound = OutboundMessage(
+            channel_name="feishu",
+            chat_id="oc_chat_e2e",
+            thread_id="thread_active_01",
+            text="请问您想分析哪家客户？",
+            is_final=True,
+            thread_ts="om_src_custom",
+            metadata={
+                PENDING_CLARIFICATION_METADATA_KEY: True,
+                "user_id": "ou_originator",
+                "chat_type": "group",
+                "message_id": "om_src_custom",
+                HUMAN_INPUT_REQUEST_METADATA_KEY: {
+                    "version": 1,
+                    "kind": "human_input_request",
+                    "source": "ask_clarification",
+                    "request_id": "clarification:req_custom_1",
+                    "clarification_type": "missing_info",
+                    "question": "请问您想分析哪家政企战略客户？",
+                    "input_mode": "choice_with_other",
+                    "options": [
+                        {"id": "option-1", "label": "青岛大学附属医院", "value": "青岛大学附属医院"},
+                        {"id": "option-2", "label": "国家电网有限公司", "value": "国家电网有限公司"},
+                    ],
+                },
+            },
+        )
+        await channel._send_card_message(outbound)
+        delivered_card = json.loads(channel._reply_card.call_args.args[1])
+        form_el = next(el for el in delivered_card["body"]["elements"] if el.get("tag") == "form")
+        submit_btn = next(el for el in form_el["elements"] if el.get("tag") == "button")
+        cb_token = submit_btn["value"]["callback_token"]
+
+        def _make_custom_form_event(*, text: str, operator: str = "ou_originator", event_id: str = ""):
+            return SimpleNamespace(
+                header=SimpleNamespace(event_id=event_id),
+                event=SimpleNamespace(
+                    operator=SimpleNamespace(open_id=operator),
+                    context=SimpleNamespace(open_message_id="om_clarify_card_custom", open_chat_id="oc_chat_e2e"),
+                    action=SimpleNamespace(
+                        name="submit_clarification_btn",
+                        value={"action": "submit_haier_clarification_custom", "callback_token": cb_token},
+                        form_value={"clarification_custom_input": text},
+                    ),
+                ),
+            )
+
+        # 1) 非提问发起人点击提交 -> 拒绝且不消耗卡片
+        r_other = channel._on_card_action(_make_custom_form_event(text="山东重工集团有限公司", operator="ou_bystander", event_id="ev_1"))
+        assert "发起人" in r_other.toast.content
+        assert len(dispatched_coros) == 0
+
+        # 2) 空输入提交 -> 友好提示且不消耗卡片
+        r_empty = channel._on_card_action(_make_custom_form_event(text="   ", operator="ou_originator", event_id="ev_2"))
+        assert "请先输入" in r_empty.toast.content
+        assert len(dispatched_coros) == 0
+
+        # 3) 误粘贴明文 JWT 凭证到澄清框 -> PlaintextTokenGuard 拦截且不消耗卡片、不送入大模型
+        accidental_jwt = make_test_jwt(sub="u_leak", exp_offset_seconds=3600)
+        r_jwt = channel._on_card_action(_make_custom_form_event(text=f"Bearer {accidental_jwt}", operator="ou_originator", event_id="ev_3"))
+        assert "明文凭证" in r_jwt.toast.content
+        assert len(dispatched_coros) == 0
+
+        # 4) 发起人正常输入自定义客户全称“山东重工集团有限公司”并提交 -> 单次消耗、更新原卡并发布 text 类型 human_input_response
+        r_ok = channel._on_card_action(_make_custom_form_event(text="山东重工集团有限公司", operator="ou_originator", event_id="ev_4"))
+        assert r_ok.toast.type == "success"
+        assert "山东重工集团有限公司" in r_ok.toast.content
+        assert len(dispatched_coros) == 1
+
+        published_inbounds: list[InboundMessage] = []
+
+        async def _capture_inbound(msg: InboundMessage) -> bool:
+            published_inbounds.append(msg)
+            return True
+
+        channel._publish_inbound_or_drop = _capture_inbound
+        await dispatched_coros.pop(0)
+
+        assert len(published_inbounds) == 1
+        resumed_msg = published_inbounds[0]
+        assert resumed_msg.topic_id == "feishu-card:thread_active_01"
+        assert await store.get_thread_id("feishu", "oc_chat_e2e", topic_id=resumed_msg.topic_id) == "thread_active_01"
+        human_resp = resumed_msg.metadata[HUMAN_INPUT_RESPONSE_METADATA_KEY]
+        assert human_resp == {
+            "version": 1,
+            "kind": "human_input_response",
+            "source": "ask_clarification",
+            "request_id": "clarification:req_custom_1",
+            "response_kind": "text",
+            "value": "山东重工集团有限公司",
+        }
+        # 验证已同步预启动实时核验进度卡，并将原澄清卡片原地更新为无按钮/无输入框的已完成 Card 2.0
+        channel._ensure_running_card_started.assert_called_once()
+        patched_card = json.loads(channel._update_card.await_args.args[1])
+        assert patched_card["schema"] == "2.0"
+        assert "山东重工集团有限公司" in patched_card["body"]["elements"][0]["content"]
+        assert not any(el.get("tag") in {"button", "form"} for el in patched_card["body"]["elements"])
+
+        # 5) 重复提交同一卡片 -> 已单次销毁，返回失效提示
+        r_replay = channel._on_card_action(_make_custom_form_event(text="二次提交", operator="ou_originator", event_id="ev_5"))
+        assert "失效" in r_replay.toast.content
+
+        # 6) 验证用户不点卡片、直接在群内 @机器人 文字回复澄清时，自动注销并后台收起旧澄清卡 UI
+        channel._reply_card = AsyncMock(return_value="om_clarify_card_chat_reply")
+        channel._update_card.reset_mock()
+        outbound_2 = OutboundMessage(
+            channel_name="feishu",
+            chat_id="oc_chat_e2e",
+            thread_id="thread_active_01",
+            text="请补充客户名称",
+            is_final=True,
+            thread_ts="om_src_chat_2",
+            metadata={
+                PENDING_CLARIFICATION_METADATA_KEY: True,
+                "user_id": "ou_originator",
+                "chat_type": "group",
+                "message_id": "om_src_chat_2",
+                HUMAN_INPUT_REQUEST_METADATA_KEY: {
+                    "version": 1,
+                    "kind": "human_input_request",
+                    "source": "ask_clarification",
+                    "request_id": "clarification:req_chat_reply_2",
+                    "question": "请补充目标客户名称：",
+                    "input_mode": "free_text",
+                },
+            },
+        )
+        await channel._send_card_message(outbound_2)
+        assert len(channel._card_registry) == 1
+
+        from app.haier_crm import get_token_vault
+
+        get_token_vault().put("ou_originator", make_test_jwt(sub="ou_originator", exp_offset_seconds=3600))
+        chat_reply_inbound = InboundMessage(
+            channel_name="feishu",
+            chat_id="oc_chat_e2e",
+            user_id="ou_originator",
+            text="青岛港国际股份有限公司",
+            msg_type=InboundMessageType.CHAT,
+            thread_ts="om_user_text_reply_2",
+            topic_id=None,
+            metadata={"chat_type": "group", "user_id": "ou_originator"},
+        )
+        await channel._prepare_inbound("om_user_text_reply_2", chat_reply_inbound)
+        await asyncio.sleep(0)
+        assert len(channel._card_registry) == 0
+        assert channel._update_card.await_count == 1
+        retired_card = json.loads(channel._update_card.await_args.args[1])
+        assert "青岛港国际股份有限公司" in retired_card["body"]["elements"][0]["content"]

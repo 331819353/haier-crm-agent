@@ -141,10 +141,13 @@ title:
   max_chars: 60
   model_name: null
 
+# 政企商机研判严格按单次探讨会话（thread_id）隔离上下文：关闭跨会话全局记忆（DeerMem）自动提取与 <memory> 注入，
+# 防止上一会话研判过的客户主体（如“山东高速”）通过跨会话 <memory> 污染「开启新的探讨」/ /new 后的全新会话；
+# 同一活跃会话内部的多轮追问记忆仍由 LangGraph Thread Checkpoint + Summarization 完整保留。
 memory:
-  enabled: true
+  enabled: false
   mode: middleware
-  injection_enabled: true
+  injection_enabled: false
   manager_class: deermem
   backend_config:
     max_facts: 60
@@ -193,8 +196,9 @@ channel_connections:
 
 channels:
   inbound_queue_maxsize: 1000
-  max_concurrency: 5
-  shutdown_grace_period_seconds: 3
+  # 支持 10+ 人瞬时高并发（含单聊并行与多群组并行，并为同群组排队等待留出充足协程槽位）
+  max_concurrency: 24
+  shutdown_grace_period_seconds: 5
   session:
     assistant_id: lead_agent
     context:

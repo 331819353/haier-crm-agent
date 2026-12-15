@@ -19,13 +19,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import contextvars
+import copy
+import http.cookiejar
 import json
 import logging
 import os
 import re
+import threading
 import time
+import weakref
 from collections import Counter, defaultdict
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import AsyncIterator, Callable, Generator, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -109,12 +117,96 @@ _PARAM_SYNONYMS: dict[str, tuple[str, ...]] = {
 
 HttpClientFactory = Callable[[httpx.Auth, httpx.Timeout], httpx.AsyncClient]
 _CUSTOM_HTTP_CLIENT_FACTORY: HttpClientFactory | None = None
+_SHARED_POOL_TRANSPORT_OVERRIDE: httpx.AsyncBaseTransport | None = None
+
+_MCP_HTTP_POOL_LIMITS = httpx.Limits(
+    max_connections=64,
+    max_keepalive_connections=24,
+    keepalive_expiry=60.0,
+)
+_SHARED_MCP_CLIENTS_LOCK = threading.Lock()
+_SHARED_MCP_CLIENTS_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = (
+    weakref.WeakKeyDictionary()
+)
+
+# 远端 MCP 工具 Schema（纯公开结构元数据：name / description / inputSchema，不含任何个人凭证或业务数据）短时缓存
+_REMOTE_TOOL_SCHEMA_TTL_SECONDS = 300.0
+_REMOTE_TOOL_SCHEMA_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedRemoteToolSpec:
+    name: str
+    description: str
+    inputSchema: dict[str, Any]
+    outputSchema: dict[str, Any] | None = None
+
+
+_REMOTE_TOOL_SCHEMA_CACHE: dict[str, tuple[float, tuple[_CachedRemoteToolSpec, ...]]] = {}
+
+
+def clear_haier_mcp_tool_schema_cache() -> None:
+    """清空远端 MCP 工具 Schema 元数据缓存。"""
+    with _REMOTE_TOOL_SCHEMA_LOCK:
+        _REMOTE_TOOL_SCHEMA_CACHE.clear()
+
+
+def _get_cached_remote_tool_specs(url: str) -> list[_CachedRemoteToolSpec] | None:
+    now_mono = time.monotonic()
+    with _REMOTE_TOOL_SCHEMA_LOCK:
+        entry = _REMOTE_TOOL_SCHEMA_CACHE.get(url)
+        if entry is None:
+            return None
+        expires_at, specs = entry
+        if expires_at <= now_mono:
+            _REMOTE_TOOL_SCHEMA_CACHE.pop(url, None)
+            return None
+        return list(specs)
+
+
+def _store_cached_remote_tool_specs(url: str, tools: list[Any]) -> list[_CachedRemoteToolSpec]:
+    specs: list[_CachedRemoteToolSpec] = []
+    for tool in tools:
+        raw_schema = getattr(tool, "inputSchema", None)
+        schema_copy = copy.deepcopy(raw_schema) if isinstance(raw_schema, dict) else {}
+        raw_out_schema = getattr(tool, "outputSchema", None)
+        out_schema_copy = copy.deepcopy(raw_out_schema) if isinstance(raw_out_schema, dict) else None
+        specs.append(
+            _CachedRemoteToolSpec(
+                name=str(getattr(tool, "name", "")),
+                description=str(getattr(tool, "description", "") or ""),
+                inputSchema=schema_copy,
+                outputSchema=out_schema_copy,
+            )
+        )
+    if specs:
+        with _REMOTE_TOOL_SCHEMA_LOCK:
+            _REMOTE_TOOL_SCHEMA_CACHE[url] = (time.monotonic() + _REMOTE_TOOL_SCHEMA_TTL_SECONDS, tuple(specs))
+    return specs
+
+
+def _hydrate_session_output_schemas(session: Any, specs: list[_CachedRemoteToolSpec]) -> None:
+    """将已缓存的工具 outputSchema 预填充至 ClientSession，避免 call_tool 校验阶段重复触发 tools/list 网络往返。"""
+    target_map = getattr(session, "_tool_output_schemas", None)
+    if isinstance(target_map, dict):
+        for spec in specs:
+            target_map[spec.name] = copy.deepcopy(spec.outputSchema) if spec.outputSchema is not None else None
 
 
 def set_haier_mcp_http_client_factory(factory: HttpClientFactory | None) -> None:
     """供自动化测试注入自定义 ``httpx.AsyncClient`` 工厂（例如内存态 ASGI 模拟传输层）。"""
     global _CUSTOM_HTTP_CLIENT_FACTORY
     _CUSTOM_HTTP_CLIENT_FACTORY = factory
+    clear_haier_mcp_tool_schema_cache()
+
+
+def set_haier_mcp_shared_pool_transport(transport: httpx.AsyncBaseTransport | None) -> None:
+    """供并发隔离压测在不绕过共享连接池的前提下替换底层异步传输层。"""
+    global _SHARED_POOL_TRANSPORT_OVERRIDE
+    _SHARED_POOL_TRANSPORT_OVERRIDE = transport
+    with _SHARED_MCP_CLIENTS_LOCK:
+        _SHARED_MCP_CLIENTS_BY_LOOP.clear()
+    clear_haier_mcp_tool_schema_cache()
 
 
 def get_haier_crm_mcp_url() -> str:
@@ -148,6 +240,26 @@ class _PerCallBearerAuth(httpx.Auth):
         request.headers["Authorization"] = header_val
         response = yield request
         self.last_status_code = response.status_code
+
+
+# 当前协程作用域内的单次 MCP 调用鉴权器 ContextVar：
+# streamable_http_client 内部的 anyio TaskGroup 子任务自动继承创建瞬间的 Context 快照，
+# 使 10+ 并发用户复用同一长连接池时，每个底层 HTTP 请求均严格注入各自独立的 Bearer Token，100% 零串号。
+_ACTIVE_MCP_CALL_AUTH: contextvars.ContextVar[_PerCallBearerAuth | None] = contextvars.ContextVar(
+    "haier_active_mcp_call_auth",
+    default=None,
+)
+
+
+class _ContextScopedBearerAuth(httpx.Auth):
+    """绑定在共享 ``httpx.AsyncClient`` 上的零状态鉴权路由，严格从调用协程 ``ContextVar`` 读取当前发言人凭证。"""
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        active_auth = _ACTIVE_MCP_CALL_AUTH.get()
+        if active_auth is None:
+            request.headers.pop("Authorization", None)
+            raise HaierMCPAuthError(401, _missing_token_message(None), open_id=None)
+        yield from active_auth.auth_flow(request)
 
 
 def _extract_http_status_code(exc: BaseException, auth_tracker: _PerCallBearerAuth | None = None) -> int | None:
@@ -245,15 +357,56 @@ def _forbidden_403_message(open_id: str | None) -> str:
     )
 
 
+def _get_shared_mcp_http_client(timeout: httpx.Timeout) -> httpx.AsyncClient:
+    """获取绑定到当前事件循环的线程/协程安全无状态 MCP HTTP 长连接池客户端。"""
+    loop = asyncio.get_running_loop()
+    client = _SHARED_MCP_CLIENTS_BY_LOOP.get(loop)
+    if client is not None and not client.is_closed:
+        return client
+    with _SHARED_MCP_CLIENTS_LOCK:
+        client = _SHARED_MCP_CLIENTS_BY_LOOP.get(loop)
+        if client is None or client.is_closed:
+            jar = http.cookiejar.CookieJar(policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+            client_kwargs: dict[str, Any] = {
+                "auth": _ContextScopedBearerAuth(),
+                "timeout": timeout,
+                "limits": _MCP_HTTP_POOL_LIMITS,
+                "cookies": jar,
+                "trust_env": False,
+                "follow_redirects": False,
+            }
+            if _SHARED_POOL_TRANSPORT_OVERRIDE is not None:
+                client_kwargs["transport"] = _SHARED_POOL_TRANSPORT_OVERRIDE
+            client = httpx.AsyncClient(**client_kwargs)
+            _SHARED_MCP_CLIENTS_BY_LOOP[loop] = client
+        return client
+
+
 def _build_http_client(auth: httpx.Auth, timeout: httpx.Timeout) -> httpx.AsyncClient:
     if _CUSTOM_HTTP_CLIENT_FACTORY is not None:
         return _CUSTOM_HTTP_CLIENT_FACTORY(auth, timeout)
     return httpx.AsyncClient(
         auth=auth,
         timeout=timeout,
+        limits=_MCP_HTTP_POOL_LIMITS,
         trust_env=False,
         follow_redirects=False,
     )
+
+
+@contextlib.asynccontextmanager
+async def _borrow_mcp_http_client(auth: _PerCallBearerAuth, timeout: httpx.Timeout) -> AsyncIterator[httpx.AsyncClient]:
+    """在测试自定义工厂模式下按次创建并关闭客户端；生产模式下复用事件循环级长连接池并按 ContextVar 严格隔离个人凭证。"""
+    if _CUSTOM_HTTP_CLIENT_FACTORY is not None:
+        async with _CUSTOM_HTTP_CLIENT_FACTORY(auth, timeout) as custom_client:
+            yield custom_client
+        return
+
+    token = _ACTIVE_MCP_CALL_AUTH.set(auth)
+    try:
+        yield _get_shared_mcp_http_client(timeout)
+    finally:
+        _ACTIVE_MCP_CALL_AUTH.reset(token)
 
 
 def _resolve_sender_secret(runtime: Any | None = None) -> tuple[str, SecretToken]:
@@ -262,9 +415,27 @@ def _resolve_sender_secret(runtime: Any | None = None) -> tuple[str, SecretToken
     if not open_id:
         raise HaierMCPAuthError(401, _missing_token_message(None), open_id=None)
 
-    secret = get_token_provider().try_silent_exchange(open_id)
+    secret = get_token_vault().get_secret(open_id)
     if secret is None:
-        secret = get_token_vault().get_secret(open_id)
+        secret = get_token_provider().try_silent_exchange(open_id)
+    if secret is None:
+        raise HaierMCPAuthError(401, _missing_token_message(open_id), open_id=open_id)
+    return open_id, secret
+
+
+async def _resolve_sender_secret_async(runtime: Any | None = None) -> tuple[str, SecretToken]:
+    """异步非阻塞解析当前发言人凭证：内存命中 O(1) 直返，外部静默换票卸载至工作线程。"""
+    open_id = resolve_active_feishu_open_id(runtime)
+    if not open_id:
+        raise HaierMCPAuthError(401, _missing_token_message(None), open_id=None)
+
+    secret = get_token_vault().get_secret(open_id)
+    if secret is not None:
+        return open_id, secret
+
+    provider = get_token_provider()
+    if provider.has_silent_exchange_capability():
+        secret = await asyncio.to_thread(provider.try_silent_exchange, open_id)
     if secret is None:
         raise HaierMCPAuthError(401, _missing_token_message(open_id), open_id=open_id)
     return open_id, secret
@@ -706,7 +877,7 @@ async def list_haier_crm_mcp_tools(
     """以当前发言人内存凭证连接海尔政企 CRM Streamable-HTTP MCP 并列出远端可用工具。"""
     tid = resolve_active_haier_thread_id(runtime=runtime)
     try:
-        open_id, secret = _resolve_sender_secret(runtime)
+        open_id, secret = await _resolve_sender_secret_async(runtime)
     except HaierMCPAuthError as err:
         emit_live_log(
             "mcp",
@@ -724,11 +895,12 @@ async def list_haier_crm_mcp_tools(
     emit_live_log("mcp", f"连接 POST {url} (initialize + tools/list)", thread_id=tid)
 
     try:
-        async with _build_http_client(auth, timeout) as http_client:
+        async with _borrow_mcp_http_client(auth, timeout) as http_client:
             async with streamable_http_client(url, http_client=http_client) as (read_stream, write_stream, _):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     listed = await session.list_tools()
+                    _store_cached_remote_tool_specs(url, list(listed.tools))
                     elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
                     tool_names = [str(t.name) for t in listed.tools]
                     emit_live_log(
@@ -799,7 +971,7 @@ async def call_haier_crm_mcp(
         if v is not None and v != "" and v != {}
     }
     try:
-        open_id, secret = _resolve_sender_secret(runtime)
+        open_id, secret = await _resolve_sender_secret_async(runtime)
     except HaierMCPAuthError as err:
         emit_live_log(
             "mcp",
@@ -818,22 +990,46 @@ async def call_haier_crm_mcp(
     emit_live_log("mcp", f"连接 POST {url} (initialize + tools/list)", thread_id=tid, meta=base_crm_meta)
 
     try:
-        async with _build_http_client(auth, timeout) as http_client:
+        async with _borrow_mcp_http_client(auth, timeout) as http_client:
             async with streamable_http_client(url, http_client=http_client) as (read_stream, write_stream, _):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
-                    listed = await session.list_tools()
+                    cached_tools = _get_cached_remote_tool_specs(url)
+                    used_schema_cache = cached_tools is not None
+                    if cached_tools is None:
+                        listed = await session.list_tools()
+                        remote_tools: list[Any] = _store_cached_remote_tool_specs(url, list(listed.tools))
+                    else:
+                        _hydrate_session_output_schemas(session, cached_tools)
+                        remote_tools = cached_tools
                     handshake_ms = int(round((time.perf_counter() - t0) * 1000))
-                    discovered_names = [str(getattr(t, "name", "")) for t in listed.tools]
-                    selected_name, call_args = _select_tool_and_map_args(
-                        list(listed.tools),
-                        requested_tool_name=tool_name,
-                        opportunity_id=opportunity_id,
-                        customer_name=customer_name,
-                        credit_code=credit_code,
-                        query=query,
-                        extra_arguments=arguments,
-                    )
+                    try:
+                        selected_name, call_args = _select_tool_and_map_args(
+                            remote_tools,
+                            requested_tool_name=tool_name,
+                            opportunity_id=opportunity_id,
+                            customer_name=customer_name,
+                            credit_code=credit_code,
+                            query=query,
+                            extra_arguments=arguments,
+                        )
+                    except ValueError:
+                        if not used_schema_cache:
+                            raise
+                        # 若显式请求了服务端新增工具但旧缓存尚未收录，自动实时刷新一次 tools/list
+                        listed = await session.list_tools()
+                        remote_tools = _store_cached_remote_tool_specs(url, list(listed.tools))
+                        handshake_ms = int(round((time.perf_counter() - t0) * 1000))
+                        selected_name, call_args = _select_tool_and_map_args(
+                            remote_tools,
+                            requested_tool_name=tool_name,
+                            opportunity_id=opportunity_id,
+                            customer_name=customer_name,
+                            credit_code=credit_code,
+                            query=query,
+                            extra_arguments=arguments,
+                        )
+                    discovered_names = [str(getattr(t, "name", "")) for t in remote_tools]
                     args_json = format_compact_tool_args(call_args, max_chars=200)
                     call_meta = {**base_crm_meta, "arguments": dict(call_args) if isinstance(call_args, Mapping) else None}
                     emit_live_log(
@@ -1046,15 +1242,10 @@ def build_haier_crm_interceptor() -> Callable[[Any, Any], Any]:
             return await handler(request)
 
         runtime = getattr(request, "runtime", None)
-        open_id = resolve_active_feishu_open_id(runtime)
-        if not open_id:
-            raise ToolException(_missing_token_message(None))
-
-        secret = get_token_provider().try_silent_exchange(open_id)
-        if secret is None:
-            secret = get_token_vault().get_secret(open_id)
-        if secret is None:
-            raise ToolException(_missing_token_message(open_id))
+        try:
+            open_id, secret = await _resolve_sender_secret_async(runtime)
+        except HaierMCPAuthError as err:
+            raise ToolException(err.message) from None
 
         bearer_value = secret.as_bearer_header()
         reason = illegal_header_value_reason(bearer_value)

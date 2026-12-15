@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import html
 import os
 import posixpath
 import re
@@ -96,6 +97,97 @@ _CURRENT_UPLOADS_BLOCK_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MEMORY_BLOCK_RE = re.compile(
+    r"<memory>[\s\S]*?</memory>\s*",
+    re.IGNORECASE,
+)
+
+_USER_INPUT_FRAME_RE = re.compile(
+    r"---\s*BEGIN USER INPUT\s*---\s*([\s\S]*?)\s*---\s*END USER INPUT\s*---",
+    re.IGNORECASE,
+)
+_INPUT_ENCODING_NOTE_RE = re.compile(
+    r"^\s*\[Input encoding:[^\]]*\]\s*",
+    re.IGNORECASE,
+)
+_EXPLICIT_OPPORTUNITY_OR_CREDIT_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{5,}(?![A-Za-z0-9])"
+)
+
+# 全新会话首轮用于剥离泛化动作词、连接词、无指代代词与通用业务维度词的检测正则（保留一切具体企业/机构专名）
+_GENERIC_SUBJECTLESS_PHRASE_RE = re.compile(
+    r"(?:"
+    r"你好|您好|嗨|哈喽|在吗|在不在|请问|麻烦|劳烦|请帮我|帮我|帮忙|请|我想|想要|我要|需要|能否|可以|能不能|"
+    r"这家公司|这个公司|该公司|那家公司|这家企业|这个企业|该企业|这家集团|这个集团|该集团|"
+    r"这家客户|这个客户|该客户|那个客户|这家单位|这个单位|该单位|这家医院|这个医院|这所学校|这所大学|"
+    r"这个商机|这条商机|该商机|这个项目|该项目|它的|他的|她的|其|它|这个|那个|某家|某个|"
+    r"深入|全面|详细|重点|快速|简单|重新|继续|进一步|系统地|系统|综合|整体|完整|"
+    r"分析一下|研判一下|查询一下|查一下|看一下|梳理一下|评估一下|调研一下|了解一下|介绍一下|汇总一下|"
+    r"分析|研判|查询|查查|检索|搜索|看看|看下|梳理|评估|盘点|调研|了解|介绍|生成|输出|撰写|出具|提供|获取|拉取|"
+    r"做一份|做一个|做个|出一份|出个|写一份|给一份|来一份|发起|"
+    r"海尔政企|海尔|政企|CRM|crm|MCP|mcp|战略用户|战略客户|战略|大客户|客户|用户|目标主体|主体|"
+    r"商机智能分析|商机研判|商机分析|商机台账|在途商机|历史商机|商机|项目机会|合作机会|机会|项目|"
+    r"基本面画像|基本面|客户画像|画像|联动分析|历史合作|合作方向|合作基础|合作|"
+    r"综合风险评估|风险评估|风险点|高危信号|风险|综合定级|商机定级|定级|打分|决策建议|资源建议|建议|行动节点|"
+    r"政策动态|政策|业务动态|业务|战略规划|规划|财报|预算|资金|"
+    r"人事信息|人事变动|人事|核心管理层|管理层|高管|主要领导|领导|关键决策人|决策人|决策链|"
+    r"招投标标讯|招投标|招标公告|招标动态|中标公示|招标|投标|标讯|中标|采购公告|采购项目|采购|"
+    r"竞争信息|竞争态势|竞争对手|竞争|竞品动作|竞品|锁单|"
+    r"目前|当前|现在|最近|近期|今年|本年度|年度|最新|过往|历史|"
+    r"四大模块|四模块|研判报告|分析报告|报告|台账|底数|数据|信息|情况|动态|进展|状态|明细|清单|"
+    r"以及|或者|还有|并且|同时|关于|针对|对于|围绕|有关|"
+    r"怎么样|如何|怎么|是什么|有哪些|有什么|有没有|多少|哪个|哪些方面|一下|和|与|及|跟|或|并|等|吗|呢|吧|呀|啊|的|了"
+    r")",
+    re.IGNORECASE,
+)
+
+_AMBIGUOUS_BARE_INDUSTRY_TERMS: frozenset[str] = frozenset(
+    {
+        "高速",
+        "高速公路",
+        "交通",
+        "医院",
+        "三甲医院",
+        "医疗",
+        "卫健委",
+        "学校",
+        "高校",
+        "大学",
+        "教育局",
+        "教育",
+        "银行",
+        "金融",
+        "能源",
+        "电力",
+        "电网",
+        "煤炭",
+        "化工",
+        "钢铁",
+        "重工",
+        "制造",
+        "制造业",
+        "工业",
+        "园区",
+        "智慧楼宇",
+        "楼宇",
+        "政府",
+        "政务",
+        "国企",
+        "央企",
+        "城投",
+        "水务",
+        "环保",
+        "轨交",
+        "地铁",
+        "机场",
+        "港口",
+        "物流",
+        "文旅",
+        "酒店",
+        "地产",
+    }
+)
+
 # 匹配 SkillActivationMiddleware 斜杠激活注入的 <skill name="strategic-opportunity-analysis">...<skill_content>...</skill_content></skill>
 # 或直接携带 name 属性的 <skill_content name="strategic-opportunity-analysis">...</skill_content>（避免与预注入系统规范重复占用约 8000+ Token）
 _STRATEGIC_SKILL_WRAPPER_RE = re.compile(
@@ -113,6 +205,7 @@ _COMPACT_STRATEGIC_SKILL_NOTICE = (
 
 _UPLOADS_VIRTUAL_ROOT = "/mnt/user-data/uploads"
 _HAIER_COMPLIANCE_MARKER_KEY = "haier_crm_compliance_injected"
+_HAIER_CLARIFICATION_HINT_MARKER_KEY = "haier_crm_clarification_hint_injected"
 _HAIER_CONVERGENCE_NUDGE_MARKER_KEY = "haier_crm_convergence_nudge_injected"
 _HAIER_CONVERGENCE_LOCK_MARKER_KEY = "haier_crm_convergence_lock_injected"
 _HAIER_EMPTY_RECOVERY_MARKER_KEY = "haier_crm_empty_recovery_injected"
@@ -121,8 +214,29 @@ HAIER_COMPLIANCE_SYSTEM_REMINDER = """
 <haier_crm_compliance_rules>
 【海尔政企 CRM《战略用户商机智能分析》(v1.3.0) 完整内置规范与强制执行准则】
 
-一、免读盘高效三步收敛执行准则（无需再调用 `read_file` 读取 `SKILL.md` 或 `search-keywords.md`）
-本提示词已完整内嵌《战略用户商机智能分析》(v1.3.0) 全部业务规则、四大输出模块框架与五维检索词库，请直接进入数据采集，**无需再调用 `read_file` / `ls` / `glob` 读取技能说明文件**：
+零、前置意图与目标主体明确性核验（信息缺失或意图模糊时强制调用 `ask_clarification` 主动澄清）
+- **严禁跨会话脑补或默认沿用历史客户主体（最高优先级红线）**：
+  每次全新探讨会话必须且只能从**当前会话（当前 `thread`）**用户明确输入的文本中提取目标「客户名称」或「商机ID」。
+  **绝对禁止**从跨会话记忆（`<memory>`）、系统提示词示例或主观猜测中默认套用任何历史客户（例如绝不能在新会话未指定主体时自行假设为之前问过的“山东高速”或其他客户）！
+- **必须立即调用 `ask_clarification` 主动发起澄清的三大场景（调用时同轮不得调用其他查询工具）**：
+  1. **缺少明确目标主体（`clarification_type="missing_info"`）**：
+     当前会话中尚未确立任何具体的客户/企事业单位名称或商机ID，而用户仅提出了泛化诉求（如“帮我分析一下商机”“看看最近有什么招标动态”“它的合作风险和定级怎么样”“做一份客户研判”“你好”等）。
+     -> 必须立即调用 `ask_clarification`，礼貌请用户明确要研判的**客户全称/简称**或**商机ID**，并在 `options` 中提供 3～4 个清晰的业务引导选项
+     （例如：`["按客户名称做完整四大模块战略商机研判", "按商机ID精准核查在途商机与风险定级", "聚焦核查特定客户近期招投标标讯与高管变动"]`；
+     飞书卡片将自动同时渲染这些快捷选项按钮与自定义文本输入框，方便用户点选或直接输入具体客户名/商机ID）。
+  2. **主体指代模糊、仅含宽泛行业泛称或命中多个独立法人主体（`clarification_type="ambiguous_requirement"`）**：
+     - 用户仅输入无法锁定单一主体的行业/地域泛称（如“分析一下高速的商机”“查一下医院项目”“看看能源集团”）；
+     - 或首轮调用 `opportunity_mcp_query` 后，内部台账命中了 **2 个及以上不同「统一社会信用代码」的独立集团/企业主体**，且根据用户输入无法唯一判定目标对象：
+     -> 必须暂停外部五维检索，立即调用 `ask_clarification`，在 `options` 中列出 2～6 个具体候选客户全称（若有 CRM 台账命中，优先列出真实命中的客户全称及产业/商机数提示）供用户一键点选，
+     同时支持用户在卡片自定义输入框中填写其他精确名称或商机ID。
+  3. **分析诉求或范围存在多重歧义（`clarification_type="approach_choice"` 或 `"ambiguous_requirement"`）**：
+     当用户的表述存在多种截然不同的业务理解且缺少关键约束时，调用 `ask_clarification` 提供 2～4 个明确选项供用户点选或自定义输入澄清。
+- **明确提问直通原则（禁止过度反问打扰）**：
+  - 只要用户在当前会话中已给出明确的特定客户名称/常用集团简称（如“山东高速”“青岛大学附属医院”“国家电网”等指向明确的主体）或具体商机ID，默认即为执行《战略用户商机智能分析》标准研判，**直接进入下方第 1 步数据采集，不要做多余的二次确认**。
+  - 同一活跃会话内的多轮连续追问（前序轮次已在当前会话中研判过明确客户），用户使用“它的人事变动呢”“竞争情况再展开讲讲”等代词追问时，正常沿用**当前会话**已确立的客户主体。
+
+一、免读盘高效三步收敛执行准则（目标主体明确后执行，无需再调用 `read_file` 读取 `SKILL.md` 或 `search-keywords.md`）
+本提示词已完整内嵌《战略用户商机智能分析》(v1.3.0) 全部业务规则、四大输出模块框架与五维检索词库，当目标客户或商机ID明确后请直接进入数据采集，**无需再调用 `read_file` / `ls` / `glob` 读取技能说明文件**：
 - **第 1 步：拉取内部商机底数（1～2 次 `opportunity_mcp_query`）**
   先按用户提供的「商机ID」或「客户名称」调用 `opportunity_mcp_query`（远端返回字段：商机ID、商机名称、统一社会信用代码、用户名、产业生态（领域）、产业名称、商机阶段、商机负责人工号、商机负责人姓名、商机金额）；
   若首轮获取到 18 位「统一社会信用代码」或标准集团/客户全称，最多再补查 1 次聚合该客户名下全部在途与历史商机，形成内部合作底数。
@@ -418,6 +532,131 @@ def _deduplicate_replayed_skill_content_in_messages(messages: list[BaseMessage])
                 continue
         deduped.append(msg)
     return deduped, changed
+
+
+def _is_cross_session_memory_disabled() -> bool:
+    """是否物理剥离跨会话全局记忆（``<memory>``）注入，默认开启以彻底杜绝跨会话主体串味（如上一会话问过山东高速污染新会话）。"""
+    raw = os.getenv("HAIER_DISABLE_CROSS_SESSION_MEMORY_INJECTION", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _strip_cross_session_memory_from_request_messages(
+    messages: list[BaseMessage],
+) -> tuple[list[BaseMessage], bool]:
+    """在发往大模型的请求视图中剥离 ``DynamicContextMiddleware`` 注入的跨会话 ``<memory>`` 块（保留当前日期锚点与同会话全部消息）。"""
+    if not _is_cross_session_memory_disabled() or not messages:
+        return messages, False
+
+    changed = False
+    cleaned: list[BaseMessage] = []
+    for msg in messages:
+        kwargs = getattr(msg, "additional_kwargs", None) or {}
+        msg_id = str(getattr(msg, "id", "") or "")
+        is_dyn_reminder = bool(kwargs.get("dynamic_context_reminder"))
+        if isinstance(msg, HumanMessage) and is_dyn_reminder and msg_id.endswith("__memory"):
+            changed = True
+            continue
+        raw_txt = _extract_message_plain_text(getattr(msg, "content", "")).strip()
+        if is_dyn_reminder and "<memory>" in raw_txt.lower():
+            if isinstance(msg.content, str):
+                stripped_txt, count = _MEMORY_BLOCK_RE.subn("", msg.content)
+                if count > 0:
+                    changed = True
+                    if not stripped_txt.strip() or stripped_txt.strip() == "<system-reminder></system-reminder>":
+                        continue
+                    cleaned.append(msg.model_copy(update={"content": stripped_txt}))
+                    continue
+        cleaned.append(msg)
+    return cleaned, changed
+
+
+def _extract_clean_user_turn_text(msg: HumanMessage) -> str:
+    """从可能包裹 ``--- BEGIN USER INPUT ---`` 安全边界及 HTML 实体编码的用户消息中还原纯文本。"""
+    kwargs = getattr(msg, "additional_kwargs", None) or {}
+    orig = kwargs.get("original_user_content")
+    if isinstance(orig, str) and orig.strip():
+        raw = orig
+    else:
+        raw = _extract_message_plain_text(msg.content)
+    if not raw:
+        return ""
+    match = _USER_INPUT_FRAME_RE.search(raw)
+    body = match.group(1) if match else raw
+    body = _INPUT_ENCODING_NOTE_RE.sub("", body)
+    return html.unescape(body).strip()
+
+
+def detect_new_session_clarification_need(messages: Sequence[BaseMessage]) -> tuple[str | None, str]:
+    """检测全新会话首轮提问是否缺少明确目标主体或仅含宽泛行业词。
+
+    返回 ``(reason, residual_core)``：
+    - ``("missing_subject", "")``：全新会话且未提供任何客户/企事业单位名称或商机ID；
+    - ``("ambiguous_subject", "<行业泛称>")``：全新会话且仅提供了无法锁定单一法人主体的行业泛称（如“高速”“医院”“能源”）；
+    - ``(None, "<识别到的专名或非首轮>")``：已有明确主体候选或处于多轮追问上下文中。
+    """
+    if not messages:
+        return None, ""
+
+    genuine_users: list[HumanMessage] = []
+    for msg in messages:
+        if isinstance(msg, (AIMessage, ToolMessage)):
+            return None, ""
+        if isinstance(msg, HumanMessage):
+            kwargs = getattr(msg, "additional_kwargs", None) or {}
+            if getattr(msg, "name", None) == "summary" or kwargs.get("haier_auto_compaction_note"):
+                return None, ""
+            txt_probe = _extract_message_plain_text(msg.content)
+            if "<conversation_summary>" in txt_probe or "历史多轮研讨自动压缩摘要" in txt_probe:
+                return None, ""
+            if is_haier_genuine_user_turn_message(msg):
+                if kwargs.get("human_input_response"):
+                    return None, ""
+                genuine_users.append(msg)
+
+    if len(genuine_users) != 1:
+        return None, ""
+
+    user_text = _extract_clean_user_turn_text(genuine_users[0])
+    if not user_text:
+        return "missing_subject", ""
+
+    # 含有明确商机编号、18位统一社会信用代码或字母数字组合业务单号时直接放行
+    if _EXPLICIT_OPPORTUNITY_OR_CREDIT_ID_RE.search(user_text):
+        return None, user_text
+
+    # 剥离通用动作词、无指代代词、研判维度词以及标点空白，检查是否剩余具体专名
+    stripped = _GENERIC_SUBJECTLESS_PHRASE_RE.sub(" ", user_text)
+    residual = re.sub(r"[\s\W_]+", "", stripped, flags=re.UNICODE).strip()
+
+    if not residual or residual in {"在", "好", "好的", "行", "测试", "test", "hi", "hello"}:
+        return "missing_subject", ""
+
+    if residual in _AMBIGUOUS_BARE_INDUSTRY_TERMS:
+        return "ambiguous_subject", residual
+
+    return None, residual
+
+
+def _build_proactive_clarification_hint(reason: str, residual: str) -> str:
+    if reason == "ambiguous_subject" and residual:
+        return (
+            "<haier_clarification_hint>\n"
+            f"【前置主动澄清强制提示】当前为全新探讨会话的首轮提问，用户仅提及了宽泛行业/类别词「{residual}」，"
+            "尚未指定唯一明确的目标客户全称或商机ID。请**立即且仅调用 `ask_clarification` 工具**（`clarification_type=\"ambiguous_requirement\"`）主动发起澄清：\n"
+            f"1. 在 `question` 中礼貌请用户确认具体要研判哪一家「{residual}」领域客户或提供商机ID；\n"
+            f"2. 在 `options` 中提供 3～4 个该领域常见的代表性政企客户或细分方向选项（飞书卡片会自动同时附带自定义输入框，方便用户点选或直接输入任意客户全称/商机ID）；\n"
+            "3. 本轮严禁猜测历史会话客户，严禁同时调用 `opportunity_mcp_query` 或 `web_search`！\n"
+            "</haier_clarification_hint>"
+        )
+    return (
+        "<haier_clarification_hint>\n"
+        "【前置主动澄清强制提示】当前为全新探讨会话的首轮提问，用户消息中**缺少明确的目标客户名称或商机ID**（或仅使用了无指代对象的代词/泛化指令）。\n"
+        "请**立即且仅调用 `ask_clarification` 工具**（`clarification_type=\"missing_info\"`）主动向用户发起澄清：\n"
+        "1. 在 `question` 中清晰说明当前新会话尚未指定研判主体，请用户选择分析方式或直接输入目标「客户名称」/「商机ID」；\n"
+        "2. 在 `options` 中提供 3～4 个清晰的引导选项（例如按客户名称开展完整四大模块商机研判、按商机ID精准核查内部台账与风险定级、核查特定客户近期招投标与高管动态等；飞书卡片会自动同时渲染选项按钮与自定义文本输入框）；\n"
+        "3. 本轮**绝对禁止**默认套用任何历史会话问过的客户名称，**严禁**同时调用 `opportunity_mcp_query` 或 `web_search`！\n"
+        "</haier_clarification_hint>"
+    )
 
 
 def _sanitize_human_messages(messages: list[BaseMessage]) -> tuple[list[BaseMessage], bool]:
@@ -879,9 +1118,10 @@ class HaierComplianceMiddleware(AgentMiddleware[HaierComplianceState]):
         effective_messages = [m for m in raw_req_messages if not isinstance(m, RemoveMessage)]
         removed_marker_stripped = len(effective_messages) != len(raw_req_messages)
         if effective_messages:
-            cleaned_messages, msg_changed = _sanitize_human_messages(effective_messages)
+            mem_stripped_messages, mem_stripped = _strip_cross_session_memory_from_request_messages(effective_messages)
+            cleaned_messages, msg_changed = _sanitize_human_messages(mem_stripped_messages)
             deduped_messages, skill_deduped = _deduplicate_replayed_skill_content_in_messages(cleaned_messages)
-            if removed_marker_stripped or msg_changed or skill_deduped:
+            if removed_marker_stripped or mem_stripped or msg_changed or skill_deduped:
                 overrides["messages"] = deduped_messages
                 effective_messages = deduped_messages
         elif removed_marker_stripped:
@@ -901,7 +1141,9 @@ class HaierComplianceMiddleware(AgentMiddleware[HaierComplianceState]):
             or run_rounds >= max(1, max_run_rounds - 3)
         )
 
+        effective_tools: list[Any] = list(request.tools or ())
         if hard_locked:
+            effective_tools = []
             overrides["tools"] = []
             if getattr(request, "tool_choice", None) is not None:
                 overrides["tool_choice"] = None
@@ -911,8 +1153,22 @@ class HaierComplianceMiddleware(AgentMiddleware[HaierComplianceState]):
                 for tool in request.tools
                 if getattr(tool, "name", None) not in _HIDDEN_REQUEST_TOOLS
             ]
+            effective_tools = filtered_tools
             if len(filtered_tools) != len(request.tools):
                 overrides["tools"] = filtered_tools
+
+        has_clarification_tool = any(getattr(tool, "name", None) == "ask_clarification" for tool in effective_tools)
+        clarify_reason: str | None = None
+        clarify_residual = ""
+        if (
+            has_clarification_tool
+            and not hard_locked
+            and turn_rounds == 0
+            and turn_calls == 0
+            and run_rounds == 0
+            and run_calls == 0
+        ):
+            clarify_reason, clarify_residual = detect_new_session_clarification_need(effective_messages)
 
         base_sys = request.system_message
         updated_sys = _append_to_system_message(
@@ -920,6 +1176,17 @@ class HaierComplianceMiddleware(AgentMiddleware[HaierComplianceState]):
             HAIER_COMPLIANCE_SYSTEM_REMINDER,
             marker_key=_HAIER_COMPLIANCE_MARKER_KEY,
         )
+        if clarify_reason is not None:
+            updated_sys = _append_to_system_message(
+                updated_sys,
+                _build_proactive_clarification_hint(clarify_reason, clarify_residual),
+                marker_key=_HAIER_CLARIFICATION_HINT_MARKER_KEY,
+            )
+            emit_live_log(
+                "agent",
+                f"检测到新会话首轮意图/主体待明确({clarify_reason})，已引导发起主动交互澄清",
+                thread_id=thread_id,
+            )
         if hard_locked:
             effective_lock_rounds = turn_rounds if turn_hard_locked else run_rounds
             effective_lock_calls = turn_calls if turn_hard_locked else run_calls

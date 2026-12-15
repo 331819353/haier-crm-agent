@@ -14,15 +14,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import json
 import os
 import re
 import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -147,10 +147,10 @@ def format_live_log_timestamp(epoch_seconds: float | None = None) -> str:
         tz = None
 
     if epoch_seconds is not None:
-        dt_utc = datetime.fromtimestamp(epoch_seconds, tz=timezone.utc)
+        dt_utc = datetime.fromtimestamp(epoch_seconds, tz=UTC)
         dt_local = dt_utc.astimezone(tz) if tz is not None else dt_utc.astimezone()
     else:
-        dt_now = datetime.now(timezone.utc)
+        dt_now = datetime.now(UTC)
         dt_local = dt_now.astimezone(tz) if tz is not None else dt_now.astimezone()
     return dt_local.strftime("[%H:%M:%S]")
 

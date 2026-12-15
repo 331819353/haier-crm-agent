@@ -206,7 +206,12 @@ async def init_engine(
         # syscall) blocks it during startup. Mirrors the #1912 fix for the
         # checkpointer's ``ensure_sqlite_parent_dir``.
         await asyncio.to_thread(os.makedirs, sqlite_dir or ".", exist_ok=True)
-        _engine = create_async_engine(url, echo=echo, json_serializer=_json_serializer)
+        _engine = create_async_engine(
+            url,
+            echo=echo,
+            connect_args={"timeout": 30.0},
+            json_serializer=_json_serializer,
+        )
 
         # Enable WAL on every new connection. SQLite PRAGMA settings are
         # per-connection, so we wire the listener instead of running PRAGMA

@@ -19,16 +19,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
+import copy
+import http.cookiejar
 import ipaddress
 import json
 import logging
 import os
 import re
 import socket
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlparse
 
@@ -242,11 +248,87 @@ _AUTHORITY_SOURCE_RULES: tuple[tuple[str, str, str, int], ...] = (
 SearchProviderOverride = Callable[[str, int], list[dict[str, Any]]]
 _SEARCH_PROVIDER_OVERRIDE: SearchProviderOverride | None = None
 
+# ============================================================================
+# 高并发基础设施：双层无死锁专用线程池 + 线程安全无状态 HTTP 连接池 + 瞬时同词检索合并（Singleflight）
+# ============================================================================
+# 外层工具调度池（承载 10+ 并发用户的并行 web_search / web_fetch 调用，隔离主事件循环与飞书卡片线程）
+_CN_WEB_TOOL_WORKERS = max(32, min(int(os.getenv("HAIER_CN_WEB_TOOL_WORKERS", "36") or "36"), 128))
+_CN_WEB_TOOL_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_CN_WEB_TOOL_WORKERS,
+    thread_name_prefix="haier-cn-tool",
+)
+# 内层多搜索引擎扇出子线程池（独立于外层池，彻底杜绝外层占满等待内层导致的线程池饥饿死锁，消除每次检索新建线程开销）
+_CN_SEARCH_ENGINE_WORKERS = max(72, _CN_WEB_TOOL_WORKERS * 3)
+_CN_SEARCH_ENGINE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_CN_SEARCH_ENGINE_WORKERS,
+    thread_name_prefix="haier-cn-engine",
+)
+
+_CN_HTTP_POOL_LIMITS = httpx.Limits(
+    max_connections=160,
+    max_keepalive_connections=64,
+    keepalive_expiry=30.0,
+)
+_CN_SHARED_CLIENTS_LOCK = threading.Lock()
+_CN_SHARED_CLIENTS: dict[tuple[bool, bool], httpx.Client] = {}
+
+_CN_SEARCH_CACHE_TTL_SECONDS = 30.0
+_CN_SEARCH_CACHE_MAX_ENTRIES = 256
+
+
+@dataclass
+class _InFlightCnSearch:
+    event: threading.Event = field(default_factory=threading.Event)
+    payload: dict[str, Any] | None = None
+    top_domains: str = ""
+    top_sources: list[str] = field(default_factory=list)
+    overseas_blocked: int = 0
+    error: BaseException | None = None
+
+
+_CN_SEARCH_COALESCE_LOCK = threading.Lock()
+_CN_SEARCH_CACHE: OrderedDict[tuple[str, int, bool], tuple[float, dict[str, Any], str, list[str], int]] = OrderedDict()
+_CN_SEARCH_INFLIGHT: dict[tuple[str, int, bool], _InFlightCnSearch] = {}
+
+
+def _build_stateless_cookie_jar() -> http.cookiejar.CookieJar:
+    """构建拒绝落盘与驻留响应 Set-Cookie 的无状态 CookieJar，防止长连接池内存增长或跨请求串扰。"""
+    policy = http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
+    return http.cookiejar.CookieJar(policy=policy)
+
+
+def _get_shared_cn_http_client(*, follow_redirects: bool) -> httpx.Client:
+    """获取按 (trust_env, follow_redirects) 复用的线程安全长连接 httpx.Client。"""
+    key = (should_use_env_proxy_for_cn_web(), follow_redirects)
+    client = _CN_SHARED_CLIENTS.get(key)
+    if client is not None and not client.is_closed:
+        return client
+    with _CN_SHARED_CLIENTS_LOCK:
+        client = _CN_SHARED_CLIENTS.get(key)
+        if client is None or client.is_closed:
+            client = httpx.Client(
+                timeout=httpx.Timeout(connect=5.0, read=DEFAULT_CN_FETCH_TIMEOUT_SECONDS, write=5.0, pool=15.0),
+                trust_env=key[0],
+                follow_redirects=follow_redirects,
+                headers=_BROWSER_HEADERS,
+                limits=_CN_HTTP_POOL_LIMITS,
+                cookies=_build_stateless_cookie_jar(),
+            )
+            _CN_SHARED_CLIENTS[key] = client
+        return client
+
+
+def clear_cn_search_cache() -> None:
+    """清空短时公开检索缓存（供测试或运维重置使用）。"""
+    with _CN_SEARCH_COALESCE_LOCK:
+        _CN_SEARCH_CACHE.clear()
+
 
 def set_cn_search_provider_override(fn: SearchProviderOverride | None) -> None:
     """供单元测试注入确定性候选检索结果（生产环境保持 ``None``）。"""
     global _SEARCH_PROVIDER_OVERRIDE
     _SEARCH_PROVIDER_OVERRIDE = fn
+    clear_cn_search_cache()
 
 
 def should_use_env_proxy_for_cn_web() -> bool:
@@ -471,19 +553,14 @@ def _search_360_so(query: str, max_items: int, *, timeout: float) -> list[dict[s
     params = {"q": query}
     req_url = _short_url(str(httpx.URL(endpoint, params=params)))
     try:
-        with httpx.Client(
-            timeout=timeout,
-            trust_env=should_use_env_proxy_for_cn_web(),
-            follow_redirects=True,
-            headers=_BROWSER_HEADERS,
-        ) as client:
-            resp = client.get(endpoint, params=params)
-            resp.raise_for_status()
-            # 若触发反爬校验页则立即安静跳过，绝不绕过或重试验证码
-            if "验证码" in resp.text[:1500] and "res-list" not in resp.text:
-                ms = int(round((time.perf_counter() - t0) * 1000))
-                emit_live_log("cn_search", f"请求 360搜索 GET {req_url} -> HTTP {resp.status_code} 触发验证页跳过 原始命中=0条 ({ms}ms)")
-                return []
+        client = _get_shared_cn_http_client(follow_redirects=True)
+        resp = client.get(endpoint, params=params, headers=_BROWSER_HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        # 若触发反爬校验页则立即安静跳过，绝不绕过或重试验证码
+        if "验证码" in resp.text[:1500] and "res-list" not in resp.text:
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            emit_live_log("cn_search", f"请求 360搜索 GET {req_url} -> HTTP {resp.status_code} 触发验证页跳过 原始命中=0条 ({ms}ms)")
+            return []
     except Exception as exc:
         ms = int(round((time.perf_counter() - t0) * 1000))
         status_desc = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
@@ -540,14 +617,9 @@ def _search_bing_cn(query: str, max_items: int, *, timeout: float) -> list[dict[
         "Cookie": "SRCHHPGUSR=SRCHLANG=zh-Hans; _EDGE_S=mkt=zh-cn",
     }
     try:
-        with httpx.Client(
-            timeout=timeout,
-            trust_env=should_use_env_proxy_for_cn_web(),
-            follow_redirects=True,
-            headers=headers,
-        ) as client:
-            resp = client.get(endpoint, params=params)
-            resp.raise_for_status()
+        client = _get_shared_cn_http_client(follow_redirects=True)
+        resp = client.get(endpoint, params=params, headers=headers, timeout=timeout)
+        resp.raise_for_status()
     except Exception as exc:
         ms = int(round((time.perf_counter() - t0) * 1000))
         status_desc = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
@@ -591,51 +663,47 @@ def _search_baidu_cn(query: str, max_items: int, *, timeout: float) -> list[dict
     params = {"wd": query, "rn": str(max(10, max_items)), "ie": "utf-8"}
     req_url = _short_url(str(httpx.URL(endpoint, params=params)))
     try:
-        with httpx.Client(
-            timeout=timeout,
-            trust_env=should_use_env_proxy_for_cn_web(),
-            follow_redirects=True,
-            headers=_BROWSER_HEADERS,
-        ) as client:
-            resp = client.get(endpoint, params=params)
-            resp.raise_for_status()
-            final_host = normalize_hostname(str(resp.url))
-            if any(gate in str(resp.url) or gate in final_host for gate in ("seccaptcha", "wappass.baidu.com", "bioc-static")):
-                ms = int(round((time.perf_counter() - t0) * 1000))
-                emit_live_log("cn_search", f"请求 百度搜索 GET {req_url} -> HTTP {resp.status_code} 触发安全验证页跳过 原始命中=0条 ({ms}ms)")
-                return []
+        client = _get_shared_cn_http_client(follow_redirects=True)
+        resp = client.get(endpoint, params=params, headers=_BROWSER_HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        final_host = normalize_hostname(str(resp.url))
+        if any(gate in str(resp.url) or gate in final_host for gate in ("seccaptcha", "wappass.baidu.com", "bioc-static")):
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            emit_live_log("cn_search", f"请求 百度搜索 GET {req_url} -> HTTP {resp.status_code} 触发安全验证页跳过 原始命中=0条 ({ms}ms)")
+            return []
 
-            soup = BeautifulSoup(resp.text, "html.parser")
-            unresolved_links: list[tuple[int, str]] = []
-            for item in soup.select("div.result, div.c-container"):
-                a_tag = item.select_one("h3 a")
-                if a_tag is None:
-                    continue
-                title = _clean_whitespace(a_tag.get_text(" ", strip=True))
-                if not title:
-                    continue
-                direct_mu = str(item.get("mu") or "").strip()
-                href = str(a_tag.get("href") or "").strip()
-                desc_el = item.select_one(".c-abstract, .content-right_8Zs40, span.content-right_8Zs40")
-                snippet = _clean_whitespace(desc_el.get_text(" ", strip=True)) if desc_el else ""
+        soup = BeautifulSoup(resp.text, "html.parser")
+        unresolved_links: list[tuple[int, str]] = []
+        for item in soup.select("div.result, div.c-container"):
+            a_tag = item.select_one("h3 a")
+            if a_tag is None:
+                continue
+            title = _clean_whitespace(a_tag.get_text(" ", strip=True))
+            if not title:
+                continue
+            direct_mu = str(item.get("mu") or "").strip()
+            href = str(a_tag.get("href") or "").strip()
+            desc_el = item.select_one(".c-abstract, .content-right_8Zs40, span.content-right_8Zs40")
+            snippet = _clean_whitespace(desc_el.get_text(" ", strip=True)) if desc_el else ""
 
-                if direct_mu.startswith(("http://", "https://")):
-                    results.append({"title": title, "url": direct_mu, "content": snippet[:360], "engine": "百度搜索"})
-                elif href.startswith(("http://", "https://")) and "baidu.com/link" in href and len(unresolved_links) < 5:
-                    idx = len(results)
-                    results.append({"title": title, "url": "", "content": snippet[:360], "engine": "百度搜索"})
-                    unresolved_links.append((idx, href))
-                if len(results) >= max_items:
-                    break
+            if direct_mu.startswith(("http://", "https://")):
+                results.append({"title": title, "url": direct_mu, "content": snippet[:360], "engine": "百度搜索"})
+            elif href.startswith(("http://", "https://")) and "baidu.com/link" in href and len(unresolved_links) < 5:
+                idx = len(results)
+                results.append({"title": title, "url": "", "content": snippet[:360], "engine": "百度搜索"})
+                unresolved_links.append((idx, href))
+            if len(results) >= max_items:
+                break
 
-            for idx, link_url in unresolved_links:
-                try:
-                    hop = client.get(link_url, follow_redirects=False, timeout=2.5)
-                    loc = (hop.headers.get("location") or "").strip()
-                    if loc.startswith(("http://", "https://")):
-                        results[idx]["url"] = loc
-                except Exception:
-                    continue
+        hop_client = _get_shared_cn_http_client(follow_redirects=False)
+        for idx, link_url in unresolved_links:
+            try:
+                hop = hop_client.get(link_url, headers=_BROWSER_HEADERS, timeout=2.5)
+                loc = (hop.headers.get("location") or "").strip()
+                if loc.startswith(("http://", "https://")):
+                    results[idx]["url"] = loc
+            except Exception:
+                continue
     except Exception as exc:
         ms = int(round((time.perf_counter() - t0) * 1000))
         status_desc = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
@@ -653,20 +721,18 @@ def _search_bocha_cn(query: str, max_items: int, *, api_key: str, timeout: float
     t0 = time.perf_counter()
     endpoint = "https://api.bochaai.com/v1/web-search"
     try:
-        with httpx.Client(
+        client = _get_shared_cn_http_client(follow_redirects=True)
+        resp = client.post(
+            endpoint,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={"query": query, "summary": True, "count": max(8, max_items)},
             timeout=timeout,
-            trust_env=should_use_env_proxy_for_cn_web(),
-        ) as client:
-            resp = client.post(
-                endpoint,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={"query": query, "summary": True, "count": max(8, max_items)},
-            )
-            resp.raise_for_status()
-            body = resp.json()
+        )
+        resp.raise_for_status()
+        body = resp.json()
     except Exception as exc:
         ms = int(round((time.perf_counter() - t0) * 1000))
         status_desc = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
@@ -825,26 +891,77 @@ def search_cn_web(
             override_payload["guidance"] = ZERO_HIT_ANTI_LOOP_GUIDANCE
         return override_payload
 
-    tasks: list[tuple[str, Callable[[], list[dict[str, Any]]]]] = []
     bocha_key = os.getenv("BOCHA_API_KEY", "").strip()
-    if bocha_key and not (bocha_key.startswith("<") and bocha_key.endswith(">")):
-        tasks.append(("博查国内搜索", lambda: _search_bocha_cn(cleaned_query, per_engine_cap, api_key=bocha_key, timeout=timeout)))
+    has_bocha = bool(bocha_key and not (bocha_key.startswith("<") and bocha_key.endswith(">")))
+    cache_key = (cleaned_query, limit, has_bocha)
 
-    tasks.extend(
-        [
-            ("360搜索", lambda: _search_360_so(cleaned_query, per_engine_cap, timeout=min(timeout, 5.0))),
-            ("必应中国", lambda: _search_bing_cn(cleaned_query, per_engine_cap, timeout=min(timeout, 5.0))),
-            ("百度搜索", lambda: _search_baidu_cn(cleaned_query, per_engine_cap, timeout=min(timeout, 4.5))),
-        ]
-    )
+    # 高并发短时缓存与 Singleflight 同词合并：避免 10 人同时研判同一客户时向外部搜索引擎瞬时重复发射数十次同词请求
+    now_mono = time.monotonic()
+    inflight_entry: _InFlightCnSearch | None = None
+    is_leader = False
+    with _CN_SEARCH_COALESCE_LOCK:
+        cached = _CN_SEARCH_CACHE.get(cache_key)
+        if cached is not None:
+            expires_at, cached_payload, cached_domains, cached_sources, cached_overseas = cached
+            if expires_at > now_mono:
+                _CN_SEARCH_CACHE.move_to_end(cache_key)
+                kept_cnt = int(cached_payload.get("total_results") or 0)
+                emit_live_log(
+                    "cn_search",
+                    f"并发高速缓存命中 query={cleaned_query!r} -> 保留境内={kept_cnt}条 域名=[{cached_domains}] (0ms)",
+                    meta={
+                        "kind": "cn_search_summary",
+                        "query": cleaned_query,
+                        "kept_count": kept_cnt,
+                        "sources": list(cached_sources),
+                    },
+                )
+                return copy.deepcopy(cached_payload)
+            _CN_SEARCH_CACHE.pop(cache_key, None)
 
-    combined_raw: list[dict[str, Any]] = []
-    errors: list[str] = []
+        inflight_entry = _CN_SEARCH_INFLIGHT.get(cache_key)
+        if inflight_entry is None:
+            inflight_entry = _InFlightCnSearch()
+            _CN_SEARCH_INFLIGHT[cache_key] = inflight_entry
+            is_leader = True
 
-    with ThreadPoolExecutor(max_workers=len(tasks), thread_name_prefix="haier-cn-search") as pool:
-        # 使用 copy_context().run 确保每个并发搜索引擎子线程完整继承当前会话 thread_id ContextVar
+    if not is_leader:
+        assert inflight_entry is not None
+        wait_t0 = time.perf_counter()
+        if inflight_entry.event.wait(timeout=max(timeout + 2.0, 7.0)) and inflight_entry.payload is not None:
+            wait_ms = int(round((time.perf_counter() - wait_t0) * 1000))
+            kept_cnt = int(inflight_entry.payload.get("total_results") or 0)
+            emit_live_log(
+                "cn_search",
+                f"并发同词检索合并命中 query={cleaned_query!r} -> 保留境内={kept_cnt}条 拦截海外={inflight_entry.overseas_blocked}条 域名=[{inflight_entry.top_domains}] ({wait_ms}ms)",
+                meta={
+                    "kind": "cn_search_summary",
+                    "query": cleaned_query,
+                    "kept_count": kept_cnt,
+                    "sources": list(inflight_entry.top_sources),
+                },
+            )
+            return copy.deepcopy(inflight_entry.payload)
+
+    try:
+        tasks: list[tuple[str, Callable[[], list[dict[str, Any]]]]] = []
+        if has_bocha:
+            tasks.append(("博查国内搜索", lambda: _search_bocha_cn(cleaned_query, per_engine_cap, api_key=bocha_key, timeout=timeout)))
+
+        tasks.extend(
+            [
+                ("360搜索", lambda: _search_360_so(cleaned_query, per_engine_cap, timeout=min(timeout, 5.0))),
+                ("必应中国", lambda: _search_bing_cn(cleaned_query, per_engine_cap, timeout=min(timeout, 5.0))),
+                ("百度搜索", lambda: _search_baidu_cn(cleaned_query, per_engine_cap, timeout=min(timeout, 4.5))),
+            ]
+        )
+
+        combined_raw: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        # 复用全局长生命周期搜索引擎子线程池（并使用 copy_context().run 继承当前会话 thread_id ContextVar）
         future_to_name = {
-            pool.submit(contextvars.copy_context().run, fn): name
+            _CN_SEARCH_ENGINE_EXECUTOR.submit(contextvars.copy_context().run, fn): name
             for name, fn in tasks
         }
         for fut in as_completed(future_to_name):
@@ -857,30 +974,53 @@ def search_cn_web(
                 errors.append(f"{eng_name}:{type(exc).__name__}")
                 logger.debug("国内搜索引擎 %s 检索异常 (%s)", eng_name, type(exc).__name__)
 
-    ranked, stats = _filter_and_rank_cn_results_with_stats(combined_raw, max_results=limit)
-    top_domains = ", ".join(list(dict.fromkeys(r["domain"] for r in ranked))[:6])
-    top_sources = list(dict.fromkeys(str(r.get("source_name") or r["domain"]) for r in ranked))[:6]
-    emit_live_log(
-        "cn_search",
-        f"过滤完成 -> 保留境内={len(ranked)}条 拦截海外={stats['overseas_blocked']}条 域名=[{top_domains}]",
-        meta={
-            "kind": "cn_search_summary",
+        ranked, stats = _filter_and_rank_cn_results_with_stats(combined_raw, max_results=limit)
+        top_domains = ", ".join(list(dict.fromkeys(r["domain"] for r in ranked))[:6])
+        top_sources = list(dict.fromkeys(str(r.get("source_name") or r["domain"]) for r in ranked))[:6]
+        emit_live_log(
+            "cn_search",
+            f"过滤完成 -> 保留境内={len(ranked)}条 拦截海外={stats['overseas_blocked']}条 域名=[{top_domains}]",
+            meta={
+                "kind": "cn_search_summary",
+                "query": cleaned_query,
+                "kept_count": len(ranked),
+                "sources": top_sources,
+            },
+        )
+        payload: dict[str, Any] = {
             "query": cleaned_query,
-            "kept_count": len(ranked),
-            "sources": top_sources,
-        },
-    )
-    payload: dict[str, Any] = {
-        "query": cleaned_query,
-        "region": "CN-Mainland",
-        "total_results": len(ranked),
-        "results": ranked,
-    }
-    if not ranked:
-        payload["guidance"] = ZERO_HIT_ANTI_LOOP_GUIDANCE
-    if not ranked and errors and len(errors) == len(tasks):
-        payload["error"] = f"国内搜索引擎连接异常（{', '.join(errors)}），请稍后重试。"
-    return payload
+            "region": "CN-Mainland",
+            "total_results": len(ranked),
+            "results": ranked,
+        }
+        if not ranked:
+            payload["guidance"] = ZERO_HIT_ANTI_LOOP_GUIDANCE
+        all_engines_failed = bool(not ranked and errors and len(errors) == len(tasks))
+        if all_engines_failed:
+            payload["error"] = f"国内搜索引擎连接异常（{', '.join(errors)}），请稍后重试。"
+
+        if is_leader and inflight_entry is not None:
+            inflight_entry.payload = copy.deepcopy(payload)
+            inflight_entry.top_domains = top_domains
+            inflight_entry.top_sources = list(top_sources)
+            inflight_entry.overseas_blocked = int(stats["overseas_blocked"])
+            if not all_engines_failed:
+                with _CN_SEARCH_COALESCE_LOCK:
+                    _CN_SEARCH_CACHE[cache_key] = (
+                        time.monotonic() + _CN_SEARCH_CACHE_TTL_SECONDS,
+                        copy.deepcopy(payload),
+                        top_domains,
+                        list(top_sources),
+                        int(stats["overseas_blocked"]),
+                    )
+                    while len(_CN_SEARCH_CACHE) > _CN_SEARCH_CACHE_MAX_ENTRIES:
+                        _CN_SEARCH_CACHE.popitem(last=False)
+        return payload
+    finally:
+        if is_leader and inflight_entry is not None:
+            with _CN_SEARCH_COALESCE_LOCK:
+                _CN_SEARCH_INFLIGHT.pop(cache_key, None)
+            inflight_entry.event.set()
 
 
 _META_CHARSET_RE = re.compile(
@@ -999,21 +1139,26 @@ def fetch_cn_webpage(
         return initial_err
 
     current_url = url.strip()
-    client_kwargs: dict[str, Any] = {
-        "timeout": timeout,
-        "trust_env": should_use_env_proxy_for_cn_web(),
-        "follow_redirects": False,
-        "headers": _BROWSER_HEADERS,
-    }
-    if transport is not None:
-        client_kwargs["transport"] = transport
-
     resp_status: int | None = None
     resp_ct = ""
     raw_bytes = b""
 
+    @contextlib.contextmanager
+    def _borrow_fetch_client():
+        if transport is not None:
+            with httpx.Client(
+                timeout=timeout,
+                trust_env=should_use_env_proxy_for_cn_web(),
+                follow_redirects=False,
+                headers=_BROWSER_HEADERS,
+                transport=transport,
+            ) as isolated_client:
+                yield isolated_client
+        else:
+            yield _get_shared_cn_http_client(follow_redirects=False)
+
     try:
-        with httpx.Client(**client_kwargs) as client:
+        with _borrow_fetch_client() as client:
             for hop_idx in range(MAX_REDIRECT_HOPS + 1):
                 if hop_idx > 0:
                     hop_err = validate_cn_public_fetch_target(current_url, resolver=resolver)
@@ -1025,7 +1170,7 @@ def fetch_cn_webpage(
                         )
                         return hop_err
 
-                with client.stream("GET", current_url) as stream_resp:
+                with client.stream("GET", current_url, headers=_BROWSER_HEADERS, timeout=timeout) as stream_resp:
                     if stream_resp.status_code in {301, 302, 303, 307, 308}:
                         loc = (stream_resp.headers.get("location") or "").strip()
                         ms = int(round((time.perf_counter() - t0) * 1000))
@@ -1161,6 +1306,13 @@ def _resolve_configured_fetch_options() -> tuple[float, int]:
     return timeout, max_chars
 
 
+async def _run_in_cn_web_executor(fn: Callable[..., Any], *args: Any) -> Any:
+    """在专用公开检索线程池中运行同步函数，并完整继承调用协程的 ContextVar（如 thread_id）。"""
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    return await loop.run_in_executor(_CN_WEB_TOOL_EXECUTOR, ctx.run, fn, *args)
+
+
 def _cn_web_search_sync(query: str, max_results: int = DEFAULT_CN_SEARCH_MAX_RESULTS) -> str:
     effective_max = _resolve_configured_max_results(max_results)
     payload = search_cn_web(query, max_results=effective_max)
@@ -1168,7 +1320,7 @@ def _cn_web_search_sync(query: str, max_results: int = DEFAULT_CN_SEARCH_MAX_RES
 
 
 async def _cn_web_search_async(query: str, max_results: int = DEFAULT_CN_SEARCH_MAX_RESULTS) -> str:
-    return await asyncio.to_thread(_cn_web_search_sync, query, max_results)
+    return await _run_in_cn_web_executor(_cn_web_search_sync, query, max_results)
 
 
 def _cn_web_fetch_sync(url: str) -> str:
@@ -1177,7 +1329,7 @@ def _cn_web_fetch_sync(url: str) -> str:
 
 
 async def _cn_web_fetch_async(url: str) -> str:
-    return await asyncio.to_thread(_cn_web_fetch_sync, url)
+    return await _run_in_cn_web_executor(_cn_web_fetch_sync, url)
 
 
 cn_web_search_tool = StructuredTool.from_function(

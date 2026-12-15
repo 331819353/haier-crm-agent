@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 from collections.abc import AsyncIterator
 
@@ -42,6 +43,22 @@ logger = logging.getLogger(__name__)
 async def _ensure_postgres_schema(conn_string: str, schema: str) -> None:
     """Create the configured schema before LangGraph creates its store tables."""
     await ensure_postgres_schema_async(conn_string, schema, install_hint=POSTGRES_STORE_INSTALL)
+
+
+async def _configure_aiosqlite_store_concurrency(store: object) -> None:
+    """Apply WAL and 30s busy_timeout on AsyncSqliteStore's underlying connection."""
+    conn = getattr(store, "conn", None)
+    execute = getattr(conn, "execute", None)
+    if not callable(execute):
+        return
+    for pragma in (
+        "PRAGMA journal_mode=WAL;",
+        "PRAGMA synchronous=NORMAL;",
+        "PRAGMA busy_timeout=30000;",
+    ):
+        maybe_coro = execute(pragma)
+        if inspect.isawaitable(maybe_coro):
+            await maybe_coro
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +90,7 @@ async def _async_store(config) -> AsyncIterator[BaseStore]:
         await asyncio.to_thread(ensure_sqlite_parent_dir, conn_str)
 
         async with drained_async_context(AsyncSqliteStore.from_conn_string(conn_str)) as store:
+            await _configure_aiosqlite_store_concurrency(store)
             await store.setup()
             logger.info("Store: using AsyncSqliteStore (%s)", conn_str)
             yield store

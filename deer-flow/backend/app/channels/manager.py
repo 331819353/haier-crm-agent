@@ -28,8 +28,8 @@ from fastapi import HTTPException
 from langgraph_sdk.errors import APIStatusError, ConflictError
 
 from app.channels import buzz_run_policy as _buzz_run_policy  # noqa: F401
-from app.channels import feishu_run_policy as _feishu_run_policy  # noqa: F401
 from app.channels import feishu_haier as _feishu_haier
+from app.channels import feishu_run_policy as _feishu_run_policy  # noqa: F401
 from app.channels.catalog import get_channel_definition
 from app.channels.commands import FEISHU_TASK_START_SUBCOMMAND, KNOWN_CHANNEL_COMMANDS, is_feishu_task_command
 from app.channels.connection_identity import fallback_store_channel, lookup_thread_id
@@ -85,7 +85,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_LANGGRAPH_URL = "http://localhost:8001/api"
 DEFAULT_GATEWAY_URL = "http://localhost:8001"
 DEFAULT_ASSISTANT_ID = "lead_agent"
-DEFAULT_CHANNEL_MAX_CONCURRENCY = 5
+DEFAULT_CHANNEL_MAX_CONCURRENCY = 24
 DEFAULT_CHANNEL_SHUTDOWN_GRACE_PERIOD_SECONDS = 3.0
 CUSTOM_AGENT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9-]+$")
 CHANNEL_AGENT_METADATA_KEY = "channel_agent_name"
@@ -327,6 +327,13 @@ _WECOM_MEDIA_COS_HOST_RE = re.compile(r"^ww-aibot-img-(?P<appid>\d+)\.cos\.[a-z0
 _METADATA_DROP_KEYS = frozenset({"raw_message", "ref_msg"})
 
 
+_CHANNEL_CONTROL_PLANE_LIMITS = httpx.Limits(
+    max_connections=128,
+    max_keepalive_connections=48,
+    keepalive_expiry=60.0,
+)
+
+
 def _make_gateway_client(gateway_url: str) -> httpx.AsyncClient:
     """Build the short-lived client for Gateway control-plane calls.
 
@@ -335,13 +342,17 @@ def _make_gateway_client(gateway_url: str) -> httpx.AsyncClient:
     :mod:`deerflow.utils.http_policy` so this module never imports the sandbox
     provider stack.
     """
-    return httpx.AsyncClient(trust_env=control_plane_trust_env(gateway_url))
+    return httpx.AsyncClient(
+        trust_env=control_plane_trust_env(gateway_url),
+        limits=_CHANNEL_CONTROL_PLANE_LIMITS,
+        timeout=httpx.Timeout(connect=10.0, read=60.0, write=60.0, pool=30.0),
+    )
 
 
 # Mirrors the client ``langgraph_sdk.get_client()`` builds, so the loopback path
-# below differs from it only in ``trust_env``.
+# below differs from it only in ``trust_env`` and widened burst pool/read budgets.
 _LANGGRAPH_SDK_RETRIES = 5
-_LANGGRAPH_SDK_TIMEOUT = httpx.Timeout(connect=5, read=300, write=300, pool=5)
+_LANGGRAPH_SDK_TIMEOUT = httpx.Timeout(connect=10.0, read=620.0, write=300.0, pool=30.0)
 
 
 def _make_langgraph_client(base_url: str, headers: Mapping[str, str]) -> Any:
@@ -372,7 +383,11 @@ def _make_langgraph_client(base_url: str, headers: Mapping[str, str]) -> Any:
     return LangGraphClient(
         httpx.AsyncClient(
             base_url=base_url,
-            transport=httpx.AsyncHTTPTransport(retries=_LANGGRAPH_SDK_RETRIES),
+            transport=httpx.AsyncHTTPTransport(
+                retries=_LANGGRAPH_SDK_RETRIES,
+                limits=_CHANNEL_CONTROL_PLANE_LIMITS,
+            ),
+            limits=_CHANNEL_CONTROL_PLANE_LIMITS,
             timeout=_LANGGRAPH_SDK_TIMEOUT,
             headers={"User-Agent": f"langgraph-sdk-py/{sdk_version}", **headers},
             trust_env=False,
@@ -3712,7 +3727,17 @@ class ChannelManager:
             stream_min = float(STREAM_UPDATE_MIN_INTERVAL_SECONDS)
             if stream_min < 1.0 or patch_min < 1.0:
                 return max(0.0, min(stream_min, patch_min))
-            return max(stream_min, patch_min)
+            base_interval = max(stream_min, patch_min)
+            if live_log_bus is not None and callable(getattr(live_log_bus, "subscriber_count", None)):
+                try:
+                    active_streams = int(live_log_bus.subscriber_count())
+                except Exception:
+                    active_streams = 1
+                if active_streams >= 4:
+                    # 10+ 用户同时流式刷新时自适应平滑降频并按会话错峰，避免瞬时同秒齐射触发飞书租户 PATCH 频控
+                    phase_jitter = (abs(hash(thread_id)) % 7) * 0.04
+                    return min(2.2, base_interval + 0.12 * (active_streams - 4) + phase_jitter)
+            return base_interval
 
         def _drain_pending_live_log_queue() -> bool:
             nonlocal rolling_log_active
