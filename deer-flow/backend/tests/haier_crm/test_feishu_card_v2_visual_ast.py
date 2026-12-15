@@ -140,13 +140,15 @@ class TestFeishuCardV2VisualAstCompiler:
         assert "<br>" not in json.dumps(first_table, ensure_ascii=False)
         assert "｜" in first_table["rows"][1]["col_1"], "转义竖线 \\| 必须安全保留为全角竖线而不破坏分列"
 
-        # 5. 校验口径说明（灰底）、高危预警（红底）与普通引用（蓝底）三类 interactive_container 标注面板，且卡片底部已彻底移除无意义的认证与注销按钮
+        # 5. 校验口径说明（灰底）、高危预警（红底）与普通引用（蓝底）三类 interactive_container 标注面板，且卡片底部仅包含「开启新的探讨」按钮（无冗余认证或注销按钮）
         containers = [el for el in body_elements if el.get("tag") == "interactive_container"]
         bg_styles = {c.get("background_style") for c in containers}
         assert {"grey", "red-50", "blue-50"}.issubset(bg_styles)
 
         callback_buttons = [n for n in all_nodes if n.get("tag") == "button"]
-        assert callback_buttons == [], f"终版报告卡底部不应包含冗余的认证或注销按钮: {callback_buttons}"
+        assert len(callback_buttons) == 1, f"终版报告卡底部应仅包含『开启新的探讨』按钮: {callback_buttons}"
+        assert (callback_buttons[0].get("text") or {}).get("content") == "开启新的探讨"
+        assert (callback_buttons[0].get("value") or {}).get("action") == "new_opportunity_session"
 
         # 6. 核查所有 markdown 元素（排除 ```text 代码围栏内部）：零裸 ###/####、零裸 |---|、零前导 >、零裸 ---、复选框已可视化
         md_Nodes = [n["content"] for n in all_nodes if n.get("tag") == "markdown" and isinstance(n.get("content"), str)]
@@ -264,7 +266,12 @@ class TestFeishuCardV2VisualAstCompiler:
                     )
 
             buttons_in_card = [n for n in _walk_v2_nodes(elems) if n.get("tag") == "button"]
-            assert buttons_in_card == [], f"所有分片报告卡底部均不应包含无意义的认证或注销按钮: {buttons_in_card}"
+            if part_no < len(cards_raw):
+                assert buttons_in_card == [], f"前序分片报告卡底部不应挂载按钮: {buttons_in_card}"
+            else:
+                assert len(buttons_in_card) == 1, f"最后一张分片报告卡底部必须附带『开启新的探讨』按钮: {buttons_in_card}"
+                assert (buttons_in_card[0].get("text") or {}).get("content") == "开启新的探讨"
+                assert (buttons_in_card[0].get("value") or {}).get("action") == "new_opportunity_session"
 
         combined_all_text = "\n".join(extract_card_v2_text(c) for c in cards_raw)
         for idx in range(1, 8):

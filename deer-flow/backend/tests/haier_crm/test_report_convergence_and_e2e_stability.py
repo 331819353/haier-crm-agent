@@ -1204,3 +1204,413 @@ class TestReportConvergenceAndE2EStability:
         sum_dict = resolved_cfg["summarization"]
         assert sum_dict["enabled"] is True
         assert sum_dict["trim_tokens_to_summarize"] <= 2500
+
+    @pytest.mark.asyncio
+    async def test_existing_oversized_historical_thread_auto_compacts_in_before_agent_and_manual_deterministic_checkpoint_fallback(self):
+        """证明已存在的超大历史 Thread 在下次提问进入 before_agent 时即自动触发零阻塞状态级持久化压缩，且飞书手动 /compact 支持零 LLM 阻塞的确定性 Checkpoint 兜底压缩。"""
+        from types import SimpleNamespace
+
+        from langchain_core.messages import RemoveMessage
+        from langgraph.graph.message import REMOVE_ALL_MESSAGES
+        from langgraph.types import Overwrite
+
+        from app.haier_crm import (
+            DEFAULT_STATE_COMPACT_MAX_KEPT_MESSAGES,
+            DEFAULT_STATE_COMPACT_TARGET_TOKENS,
+            HaierComplianceMiddleware,
+            deterministic_compact_thread_checkpoint,
+            estimate_message_tokens,
+            should_prefer_deterministic_thread_compaction,
+        )
+
+        # 构造一个模拟线上已积累 6 轮重度工具调用（30+ 条消息、>38000 tokens）的存量超大历史 Thread
+        oversized_history: list[BaseMessage] = [
+            SystemMessage(
+                id="dynamic_context_today_date_old",
+                content="Today's date is 2026-12-10.",
+                additional_kwargs={"dynamic_context_reminder": True},
+            ),
+            SystemMessage(
+                id="dynamic_context_today_date",
+                content="Today's date is 2026-12-15.",
+                additional_kwargs={"dynamic_context_reminder": True},
+            ),
+            HumanMessage(
+                id="dynamic_context_today_date__memory",
+                content="<memory>客户偏好关注智慧楼宇与卡奥斯工业互联网协同方案</memory>",
+                additional_kwargs={"hide_from_ui": True, "dynamic_context_reminder": True},
+            ),
+            HumanMessage(
+                id="durable_ctx_01",
+                content="<durable_context_data>已登记重点跟进园区清单</durable_context_data>",
+                additional_kwargs={"hide_from_ui": True, "durable_context_data": True},
+            ),
+        ]
+        for turn_i in range(1, 7):
+            oversized_history.append(
+                HumanMessage(id=f"hist_u_{turn_i}", content=f"第{turn_i}轮历史提问：梳理战略集团第{turn_i}事业部商机与招投标进展")
+            )
+            oversized_history.append(
+                AIMessage(
+                    id=f"hist_ai_tc_{turn_i}",
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": f"hist_tc_mcp_{turn_i}",
+                            "name": "opportunity_mcp_query",
+                            "args": {"customer_name": f"战略测试集团事业部{turn_i}"},
+                        },
+                        {
+                            "id": f"hist_tc_web_{turn_i}",
+                            "name": "web_search",
+                            "args": {"query": f"战略测试集团事业部{turn_i} 招标 中标"},
+                        },
+                    ],
+                    additional_kwargs={"reasoning_content": f"第{turn_i}轮深度推理思考链文本..." * 320},
+                )
+            )
+            oversized_history.append(
+                ToolMessage(
+                    id=f"hist_tm_mcp_{turn_i}",
+                    content=f"【政企CRM-MCP 内部台账数据快照 | 日期：2026-12-15】\n事业部{turn_i}在途商机总额 {turn_i * 1500} 万元\n"
+                    + (f"商机台账明细行_{turn_i}_产业生态智慧楼宇与新能源改造项目记录\n" * 160),
+                    tool_call_id=f"hist_tc_mcp_{turn_i}",
+                    name="opportunity_mcp_query",
+                )
+            )
+            oversized_history.append(
+                ToolMessage(
+                    id=f"hist_tm_web_{turn_i}",
+                    content=f"【中国政府采购网 | 可信度：高】\n事业部{turn_i}公开招标公告正文摘要\n"
+                    + (f"招标标讯原文节选与预算资金批复明细段落_{turn_i}\n" * 150),
+                    tool_call_id=f"hist_tc_web_{turn_i}",
+                    name="web_search",
+                )
+            )
+            oversized_history.append(
+                AIMessage(
+                    id=f"hist_ai_ans_{turn_i}",
+                    content=_sample_four_module_report(f"战略测试集团事业部{turn_i}") + ("\n历史附录补充说明段落。" * 120),
+                    additional_kwargs={"reasoning_content": "报告成稿前推理链..." * 200},
+                )
+            )
+
+        # 穿插一条异常遗留孤儿 ToolMessage，并追加用户最新的第 7 轮真实追问
+        oversized_history.append(
+            ToolMessage(id="orphan_legacy_tm", content="历史异常残留孤儿工具输出", tool_call_id="orphan_legacy_id", name="web_fetch")
+        )
+        active_followup = HumanMessage(
+            id="active_u_7",
+            content="第7轮追问：汇总前面各事业部结论，给出集团总部高层拜访优先级与季度行动节点",
+        )
+        full_state_messages = [*oversized_history, active_followup]
+        raw_total_tokens = sum(estimate_message_tokens(m) for m in full_state_messages)
+        assert raw_total_tokens > 35_000
+        assert len(full_state_messages) >= 35
+
+        mw = HaierComplianceMiddleware()
+        fake_runtime = SimpleNamespace(context={"thread_id": "df_legacy_oversized_thread_01"})
+        state_update = await mw.abefore_agent(
+            {"messages": full_state_messages, "summary_text": "早期归档摘要：该集团已完成初步接触。"},
+            fake_runtime,  # type: ignore[arg-type]
+        )
+        assert state_update is not None
+        updated_msgs = state_update["messages"]
+        assert isinstance(updated_msgs[0], RemoveMessage)
+        assert updated_msgs[0].id == REMOVE_ALL_MESSAGES
+
+        persisted_msgs = updated_msgs[1:]
+        persisted_tokens = sum(estimate_message_tokens(m) for m in persisted_msgs)
+        assert len(persisted_msgs) <= DEFAULT_STATE_COMPACT_MAX_KEPT_MESSAGES
+        assert persisted_tokens <= DEFAULT_STATE_COMPACT_TARGET_TOKENS + 256
+        assert isinstance(state_update.get("summary_text"), str) and "历史多轮研讨自动压缩摘要" in state_update["summary_text"]
+
+        # 验证最新动态日期/记忆锚点原 ID、Durable 快照与当前用户活跃追问 100% 完整保留，且旧重复日期锚点与孤儿 ToolMessage 已被清除
+        persisted_ids = [m.id for m in persisted_msgs]
+        assert len(persisted_ids) == len(set(persisted_ids))
+        assert "dynamic_context_today_date" in persisted_ids
+        assert "dynamic_context_today_date_old" not in persisted_ids
+        assert "dynamic_context_today_date__memory" in persisted_ids
+        assert "active_u_7" in persisted_ids
+        assert all(getattr(m, "tool_call_id", None) != "orphan_legacy_id" for m in persisted_msgs)
+        for idx, m in enumerate(persisted_msgs):
+            if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
+                dec_ids = [tc["id"] for tc in m.tool_calls]
+                follow_tms = persisted_msgs[idx + 1 : idx + 1 + len(dec_ids)]
+                assert [tm.tool_call_id for tm in follow_tms if isinstance(tm, ToolMessage)] == dec_ids
+
+        # 验证飞书 /compact 手动压缩在超大历史 Thread 上直接走零阻塞确定性 Checkpoint 压缩落盘
+        saved_updates: list[tuple[dict, dict, str]] = []
+
+        class _FakeCheckpointer:
+            async def alist(self, config, *, limit=10):
+                del config, limit
+                if False:
+                    yield None
+
+        class _FakeAccessor:
+            checkpointer = _FakeCheckpointer()
+
+            async def aget(self, config):
+                del config
+                return SimpleNamespace(
+                    config={"configurable": {"thread_id": "df_legacy_oversized_thread_01", "checkpoint_id": "ckpt_old_01"}},
+                    values={"messages": list(oversized_history), "summary_text": None},
+                    metadata={"agent_name": "__default__"},
+                    next=(),
+                    tasks=(),
+                )
+
+            async def aget_tuple(self, config):
+                del config
+                return SimpleNamespace(
+                    checkpoint={"channel_values": {}},
+                    pending_writes=(),
+                )
+
+            async def aupdate(self, config, values, *, as_node):
+                saved_updates.append((config, values, as_node))
+                return {"configurable": {"thread_id": "df_legacy_oversized_thread_01", "checkpoint_id": "ckpt_compacted_02"}}
+
+        fake_accessor = _FakeAccessor()
+        assert await should_prefer_deterministic_thread_compaction(fake_accessor, "df_legacy_oversized_thread_01") is True
+        compact_res = await deterministic_compact_thread_checkpoint(
+            fake_accessor,
+            "df_legacy_oversized_thread_01",
+            force=True,
+        )
+        assert compact_res.compacted is True
+        assert compact_res.checkpoint_id == "ckpt_compacted_02"
+        assert compact_res.removed_message_count > 10
+        assert compact_res.preserved_message_count <= DEFAULT_STATE_COMPACT_MAX_KEPT_MESSAGES
+        assert len(saved_updates) == 1
+        _, written_vals, written_node = saved_updates[0]
+        assert written_node == "manual_compaction"
+        assert isinstance(written_vals["messages"], Overwrite)
+        assert len(written_vals["messages"].value) == compact_res.preserved_message_count
+
+    @pytest.mark.asyncio
+    async def test_framework_progress_hint_loop_warning_immunity_and_per_run_25_round_hard_convergence_cap(self, monkeypatch):
+        """证明 progress_hint / loop_warning / budget_warning 等框架提醒绝不会误重置工具轮次计数，且单次 Run 累计达 25 轮（或配置上限）即使中途消息被摘要折叠也必定强制锁定 tools=[] 收敛出报告。"""
+        from types import SimpleNamespace
+
+        from app.haier_crm import (
+            DEFAULT_MAX_TOOL_ROUNDS_PER_RUN,
+            HaierComplianceMiddleware,
+            count_current_turn_tool_activity,
+            is_haier_genuine_user_turn_message,
+            resolve_run_tool_budget_thresholds,
+        )
+        from deerflow.agents.middlewares.message_utils import is_genuine_user_message
+
+        assert DEFAULT_MAX_TOOL_ROUNDS_PER_RUN == 25
+        assert resolve_run_tool_budget_thresholds()[0] == 25
+
+        # 1. 验证所有不带 hide_from_ui=True 的框架注入 HumanMessage 均不会被误判为真实用户新一轮提问
+        for injected_name in ("progress_hint", "loop_warning", "budget_warning", "todo_reminder", "summary"):
+            injected_msg = HumanMessage(
+                content=f"[System Notice] framework injected {injected_name}",
+                name=injected_name,
+            )
+            assert is_genuine_user_message(injected_msg) is False
+            assert is_haier_genuine_user_turn_message(injected_msg) is False
+
+        # 构造已执行 8 轮工具调用、且末尾被 ToolProgressMiddleware / LoopDetectionMiddleware 追加了 progress_hint 与 loop_warning 的消息序列
+        msgs_with_framework_hints: list[BaseMessage] = [
+            HumanMessage(id="u_turn_1", content="全面分析山东重工集团战略商机并输出四模块研判报告"),
+        ]
+        for idx in range(8):
+            msgs_with_framework_hints.append(
+                AIMessage(content="", tool_calls=[{"id": f"th_tc_{idx}", "name": "web_search", "args": {"q": f"检索词{idx}"}}])
+            )
+            msgs_with_framework_hints.append(
+                ToolMessage(content=f"检索结果摘要 {idx}", tool_call_id=f"th_tc_{idx}", name="web_search")
+            )
+        msgs_with_framework_hints.append(
+            HumanMessage(content="[Tool Progress] You have made 8 tool calls.", name="progress_hint")
+        )
+        msgs_with_framework_hints.append(
+            HumanMessage(content="[Loop Warning] Repeated web_search detected.", name="loop_warning")
+        )
+
+        rounds, calls = count_current_turn_tool_activity(msgs_with_framework_hints)
+        assert rounds == 8 and calls == 8
+
+        @tool("web_search")
+        def _dummy_search(q: str) -> str:
+            """国内公开情报检索。"""
+            return q
+
+        mw = HaierComplianceMiddleware()
+        fake_model = SimpleNamespace(model_name="DeepSeek-V4-Flash", max_tokens=4096, profile={"max_input_tokens": 128_000})
+        hinted_req = ModelRequest(
+            model=fake_model,
+            messages=msgs_with_framework_hints,
+            system_message=SystemMessage(content="系统提示"),
+            tool_choice="auto",
+            tools=[_dummy_search],
+            response_format=None,
+            state={"messages": msgs_with_framework_hints},
+            runtime=None,
+        )
+        prepared_hinted = mw._prepare_model_request(hinted_req)
+        assert prepared_hinted.tools == []
+        assert "<haier_convergence_lock>" in str(prepared_hinted.system_message.content)
+
+        # 2. 验证单次 Run 25 轮硬上限（即便放宽单轮上限至 40，且每 5 轮模拟 SummarizationMiddleware 将早期消息从列表抹除，单调计数器仍严格在第 25 轮强制收敛）
+        monkeypatch.setenv("HAIER_MAX_TOOL_ROUNDS_PER_TURN", "40")
+        monkeypatch.setenv("HAIER_MAX_TOOL_CALLS_PER_TURN", "80")
+        monkeypatch.setenv("HAIER_MAX_TOOL_ROUNDS_PER_RUN", "25")
+        monkeypatch.setenv("HAIER_MAX_TOOL_CALLS_PER_RUN", "90")
+
+        run_mw = HaierComplianceMiddleware()
+        run_runtime = SimpleNamespace(context={"thread_id": "df_run_cap_25", "run_id": "run_uuid_25_cap"})
+        locked_at_round: int | None = None
+
+        for step in range(1, 28):
+            # 第 1 步为初始用户提问（0 轮已执行工具）；第 2 步起模拟中途状态摘要反复裁剪，使 request.messages 中始终仅残留最近 1 轮工具记录
+            if step == 1:
+                trimmed_window_msgs: list[BaseMessage] = [
+                    HumanMessage(id="u_persistent_anchor", content="深度挖掘海尔大型战略集团全国子公司商机"),
+                ]
+            else:
+                trimmed_window_msgs = [
+                    HumanMessage(content="[Conversation Summary] 前序工具采集摘要", name="summary"),
+                    HumanMessage(id="u_persistent_anchor", content="深度挖掘海尔大型战略集团全国子公司商机"),
+                    AIMessage(content="", tool_calls=[{"id": f"recent_tc_{step}", "name": "web_search", "args": {"q": f"子公司{step}"}}]),
+                    ToolMessage(content="国内公开渠道暂无新增记录", tool_call_id=f"recent_tc_{step}", name="web_search"),
+                ]
+            step_req = ModelRequest(
+                model=fake_model,
+                messages=trimmed_window_msgs,
+                system_message=SystemMessage(content="基础系统提示"),
+                tool_choice=None,
+                tools=[_dummy_search],
+                response_format=None,
+                state={"messages": trimmed_window_msgs},
+                runtime=run_runtime,  # type: ignore[arg-type]
+            )
+
+            async def _step_handler(outbound: ModelRequest) -> ModelResponse:
+                if not outbound.tools:
+                    return ModelResponse(result=[AIMessage(content=_sample_four_module_report("单次Run二十五轮收敛集团"))])
+                return ModelResponse(
+                    result=[
+                        AIMessage(
+                            content="",
+                            tool_calls=[{"id": f"emit_tc_{step}", "name": "web_search", "args": {"q": f"继续查_{step}"}}],
+                        )
+                    ]
+                )
+
+            step_res = await run_mw.awrap_model_call(step_req, _step_handler)
+            last_ai = step_res.result[-1]
+            if not getattr(last_ai, "tool_calls", None):
+                locked_at_round = step
+                assert "### 4. 综合定级与决策建议" in str(last_ai.content)
+                break
+
+        # 第 1..25 次模型调用各发出 1 轮工具调用（累计满 25 轮），第 26 次进入模型前即触发 25/25 硬上限锁定 tools=[] 输出终版报告！
+        assert locked_at_round == 26
+
+    @pytest.mark.asyncio
+    async def test_pre_llm_token_precheck_compresses_over_threshold_and_preserves_deerflow_tool_meta_json_envelope(self, monkeypatch):
+        """证明每次 LLM 调用前均先预检 Token 数（默认 52000 或按环境变量阈值），超阈值先压缩再发起请求，且压缩后完整保持 deerflow_tool_meta JSON 信封合法性。"""
+        from types import SimpleNamespace
+
+        from app.haier_crm import (
+            DEFAULT_PRE_LLM_TOKEN_THRESHOLD,
+            EnvAwareChatOpenAI,
+            HaierComplianceMiddleware,
+            digest_tool_message_smart,
+            estimate_message_tokens,
+            estimate_model_request_tokens,
+            reset_learned_provider_context_windows,
+            resolve_pre_llm_input_token_threshold,
+        )
+
+        reset_learned_provider_context_windows()
+        assert DEFAULT_PRE_LLM_TOKEN_THRESHOLD == 52_000
+        assert resolve_pre_llm_input_token_threshold(128_000) == 52_000
+
+        # 1. 验证 ToolErrorHandlingMiddleware 包装后的 {"deerflow_tool_meta": ..., "content": "..."} 压缩后依然是 100% 合法 JSON
+        wrapped_payload = json.dumps(
+            {
+                "deerflow_tool_meta": {"ok": True, "duration_ms": 185, "tool": "opportunity_mcp_query"},
+                "content": "【政企CRM-MCP 内部台账数据快照 | 日期：2026-12-15】\n客户：青岛海尔战略测试集团\n"
+                + ("商机名称：智慧园区综合能源改造项目，商机阶段：商务谈判，商机金额：1280万元\n" * 160),
+            },
+            ensure_ascii=False,
+        )
+        wrapped_tm = ToolMessage(content=wrapped_payload, tool_call_id="meta_tc_01", name="opportunity_mcp_query")
+        compacted_tm = digest_tool_message_smart(wrapped_tm, max_chars=900)
+        parsed_after = json.loads(str(compacted_tm.content))
+        assert parsed_after["deerflow_tool_meta"] == {"ok": True, "duration_ms": 185, "tool": "opportunity_mcp_query"}
+        assert "政企CRM-MCP 内部台账数据快照" in parsed_after["content"]
+        assert len(str(compacted_tm.content)) <= 1050
+
+        # 2. 验证即使模型配置为 128000 大窗口，只要预检 Token 超过阈值（通过 HAIER_PRE_LLM_TOKEN_THRESHOLD 设为 9000 验证，同时默认 52000 同理），调用 handler 前必定先压缩至阈值以内
+        monkeypatch.setenv("HAIER_PRE_LLM_TOKEN_THRESHOLD", "9000")
+        assert resolve_pre_llm_input_token_threshold(128_000) == 9000
+
+        mw = HaierComplianceMiddleware()
+        fake_128k_model = SimpleNamespace(
+            model_name="DeepSeek-V4-Flash",
+            max_tokens=12_288,
+            profile={"max_input_tokens": 128_000},
+        )
+        bloated_msgs: list[BaseMessage] = [
+            HumanMessage(id="pre_u_1", content="第一轮历史提问：梳理集团历史商机"),
+            AIMessage(id="pre_ai_1", content="第一轮历史长报告结论\n" + ("历史项目跟进记录与产业匹配分析段落\n" * 450)),
+            HumanMessage(id="pre_u_2", content="第二轮当前提问：请结合最新台账输出四大标准模块报告"),
+            AIMessage(
+                id="pre_ai_tc_2",
+                content="",
+                tool_calls=[{"id": "pre_tc_2", "name": "opportunity_mcp_query", "args": {"customer_name": "青岛海尔战略测试集团"}}],
+            ),
+            ToolMessage(
+                id="pre_tm_2",
+                content=wrapped_payload,
+                tool_call_id="pre_tc_2",
+                name="opportunity_mcp_query",
+            ),
+        ]
+        raw_req = ModelRequest(
+            model=fake_128k_model,
+            messages=bloated_msgs,
+            system_message=SystemMessage(content="基础系统提示"),
+            tool_choice=None,
+            tools=[],
+            response_format=None,
+            state={"messages": bloated_msgs},
+            runtime=None,
+        )
+        assert estimate_model_request_tokens(raw_req) > 12_000
+
+        observed_handler_tokens: list[int] = []
+
+        async def _assert_prechecked_handler(outbound: ModelRequest) -> ModelResponse:
+            observed_handler_tokens.append(estimate_model_request_tokens(outbound))
+            return ModelResponse(result=[AIMessage(content=_sample_four_module_report("预检压缩达标集团"))])
+
+        res = await mw.awrap_model_call(raw_req, _assert_prechecked_handler)
+        assert len(observed_handler_tokens) == 1
+        assert observed_handler_tokens[0] <= 9000
+        assert "预检压缩达标集团" in str(res.result[-1].content)
+
+        # 3. 验证底层 EnvAwareChatOpenAI._get_request_payload 同步遵循 HAIER_PRE_LLM_TOKEN_THRESHOLD 预检并在序列化前主动压缩（覆盖绕过中间件的后台模型调用）
+        llm = EnvAwareChatOpenAI(
+            model="DeepSeek-V4-Flash",
+            base_url="https://modelapi.haier.net/model/v1",
+            api_key="sk-unit-test-offline",
+            max_tokens=12_288,
+        )
+        llm.profile = {"max_input_tokens": 128_000}
+        wire_payload = llm._get_request_payload(
+            [
+                SystemMessage(content="系统指令：严格输出结构化摘要"),
+                HumanMessage(content="待摘要超长会话记录\n" + ("政企客户多轮商机研讨与招标公告核查明细段落\n" * 900)),
+            ]
+        )
+        wire_tokens = 12 + sum(estimate_message_tokens(m) for m in wire_payload["messages"])
+        assert wire_tokens <= 9000 + 64

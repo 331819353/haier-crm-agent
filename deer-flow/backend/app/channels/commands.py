@@ -22,6 +22,8 @@ HAIER_FEISHU_NEW_SESSION_COMMANDS: frozenset[str] = frozenset(
         "新建",
         "新建会话",
         "新商机",
+        "新探讨",
+        "开启新的探讨",
         "开启新商机分析",
     }
 )

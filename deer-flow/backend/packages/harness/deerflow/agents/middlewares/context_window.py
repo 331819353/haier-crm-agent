@@ -16,7 +16,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
-from deerflow.agents.middlewares.message_utils import is_genuine_user_message
+from deerflow.agents.middlewares.message_utils import _FRAMEWORK_INJECTED_HUMAN_MESSAGE_NAMES, is_genuine_user_message
 from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 
 # Tool results younger than this stay readable; older ones are digested before
@@ -183,6 +183,10 @@ def _resolve_active_turn_start(messages: list[Any], *, head_end: int) -> int | N
     """Locate the user message starting the active turn, ignoring hidden framework HumanMessages."""
     for index in range(len(messages) - 1, head_end - 1, -1):
         if is_genuine_user_message(messages[index]):
+            return index
+    for index in range(len(messages) - 1, head_end - 1, -1):
+        msg = messages[index]
+        if isinstance(msg, HumanMessage) and getattr(msg, "name", None) not in _FRAMEWORK_INJECTED_HUMAN_MESSAGE_NAMES:
             return index
     for index in range(len(messages) - 1, head_end - 1, -1):
         if isinstance(messages[index], HumanMessage):

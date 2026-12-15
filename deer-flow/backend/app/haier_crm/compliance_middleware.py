@@ -26,23 +26,31 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import threading
 import time
+import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
-from typing import Any, override
+from dataclasses import dataclass
+from typing import Any, NotRequired, override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from app.haier_crm.context_guard import (
+    CompactionOutcome,
     build_emergency_overflow_retry_request,
-    compact_model_request_to_budget,
+    compact_thread_state_messages,
     is_haier_context_overflow_error,
+    is_haier_genuine_user_turn_message,
+    precheck_and_compact_model_request,
 )
 from app.haier_crm.live_log import (
     bind_haier_thread_id,
@@ -51,6 +59,7 @@ from app.haier_crm.live_log import (
     resolve_active_haier_thread_id,
     sanitize_live_log_message,
 )
+from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 
 MAX_EMERGENCY_OVERFLOW_RETRIES = 3
 
@@ -76,6 +85,11 @@ DEFAULT_SOFT_TOOL_ROUNDS_PER_TURN = 5
 DEFAULT_SOFT_TOOL_CALLS_PER_TURN = 10
 DEFAULT_MAX_TOOL_ROUNDS_PER_TURN = 8
 DEFAULT_MAX_TOOL_CALLS_PER_TURN = 15
+DEFAULT_MAX_TOOL_ROUNDS_PER_RUN = 25
+DEFAULT_MAX_TOOL_CALLS_PER_RUN = 45
+DEFAULT_MID_RUN_STATE_COMPACT_TRIGGER_TOKENS = 26_000
+DEFAULT_MID_RUN_STATE_COMPACT_TARGET_TOKENS = 14_000
+_MAX_TRACKED_RUN_SCOPES = 256
 
 _CURRENT_UPLOADS_BLOCK_RE = re.compile(
     r"<current_uploads>[\s\S]*?</current_uploads>\s*",
@@ -192,6 +206,13 @@ def resolve_tool_budget_thresholds() -> tuple[int, int, int, int]:
     return soft_rounds, soft_calls, max_rounds, max_calls
 
 
+def resolve_run_tool_budget_thresholds() -> tuple[int, int]:
+    """返回 ``(max_run_rounds, max_run_calls)`` 单次运行（Run）累计工具调用硬上限（默认 25 轮 / 45 次调用强制收敛）。"""
+    max_run_rounds = _parse_positive_env_int("HAIER_MAX_TOOL_ROUNDS_PER_RUN", DEFAULT_MAX_TOOL_ROUNDS_PER_RUN)
+    max_run_calls = _parse_positive_env_int("HAIER_MAX_TOOL_CALLS_PER_RUN", DEFAULT_MAX_TOOL_CALLS_PER_RUN)
+    return max_run_rounds, max_run_calls
+
+
 def _message_has_tool_calls(msg: BaseMessage) -> bool:
     if not isinstance(msg, AIMessage):
         return False
@@ -203,28 +224,56 @@ def _message_has_tool_calls(msg: BaseMessage) -> bool:
     return bool(extra.get("tool_calls") or extra.get("function_call"))
 
 
-def count_current_turn_tool_activity(messages: Sequence[BaseMessage]) -> tuple[int, int]:
-    """统计当前用户轮次（最新一条非隐藏 ``HumanMessage`` 之后）的 ``(工具调用轮次数, 工具结果总条数)``。"""
-    if not messages:
-        return 0, 0
-
-    latest_user_idx = -1
-    for idx, msg in enumerate(messages):
-        if not isinstance(msg, HumanMessage):
-            continue
-        if (msg.additional_kwargs or {}).get("hide_from_ui"):
-            continue
-        latest_user_idx = idx
-
-    turn_messages = messages[latest_user_idx + 1 :] if latest_user_idx >= 0 else messages
+def _count_tool_activity_in_slice(messages: Sequence[BaseMessage]) -> tuple[int, int]:
     tool_rounds = 0
     tool_calls = 0
-    for msg in turn_messages:
+    for msg in messages:
         if _message_has_tool_calls(msg):
             tool_rounds += 1
         elif isinstance(msg, ToolMessage):
             tool_calls += 1
     return tool_rounds, tool_calls
+
+
+def _resolve_latest_genuine_user_turn_anchor(messages: Sequence[BaseMessage]) -> tuple[int, str]:
+    latest_user_idx = -1
+    anchor = ""
+    for idx, msg in enumerate(messages):
+        if not is_haier_genuine_user_turn_message(msg):
+            continue
+        latest_user_idx = idx
+        msg_id = str(getattr(msg, "id", "") or "").strip()
+        anchor = msg_id if msg_id else f"idx:{idx}:{_extract_message_plain_text(msg.content)[:80]}"
+    return latest_user_idx, anchor
+
+
+def count_current_turn_tool_activity(messages: Sequence[BaseMessage]) -> tuple[int, int]:
+    """统计当前用户轮次（最新一条真实用户 ``HumanMessage`` 之后）的 ``(工具调用轮次数, 工具结果总条数)``。
+
+    严格忽略 ``progress_hint``、``loop_warning``、``budget_warning``、``todo_reminder`` 等框架注入的提醒消息，
+    杜绝工具运行中因框架提示插入而将轮次计数误清零。
+    """
+    if not messages:
+        return 0, 0
+    latest_user_idx, _ = _resolve_latest_genuine_user_turn_anchor(messages)
+    turn_messages = messages[latest_user_idx + 1 :] if latest_user_idx >= 0 else messages
+    return _count_tool_activity_in_slice(turn_messages)
+
+
+def count_current_run_tool_activity(
+    messages: Sequence[BaseMessage],
+    runtime: Any | None = None,
+) -> tuple[int, int]:
+    """统计本次运行（Run）自启动快照边界以来累计的 ``(工具调用轮次数, 工具结果总条数)``。"""
+    if not messages:
+        return 0, 0
+    ctx = getattr(runtime, "context", None)
+    raw_pre_ids = ctx.get(CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY) if isinstance(ctx, Mapping) else None
+    if isinstance(raw_pre_ids, (set, frozenset, list, tuple)) and raw_pre_ids:
+        pre_ids = {str(mid) for mid in raw_pre_ids if mid}
+        run_slice = [m for m in messages if str(getattr(m, "id", "") or "") not in pre_ids]
+        return _count_tool_activity_in_slice(run_slice)
+    return count_current_turn_tool_activity(messages)
 
 
 def _build_soft_convergence_reminder(turn_rounds: int, turn_calls: int, max_rounds: int, max_calls: int) -> str:
@@ -549,29 +598,274 @@ def _summarize_tool_call_result(tool_name: str, result: ToolMessage | Command, e
     return f"返回 {tool_name} -> {type(result).__name__} ({elapsed_ms}ms)"
 
 
-class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
-    """在智能体调用模型与执行工具前后强制实施数据源屏蔽、工具预算收敛锁与报告口径合规。"""
+@dataclass(slots=True)
+class _RunExecutionCounter:
+    """进程内按单次 Run 隔离的单调工具轮次与调用计数器（防止中途状态摘要折叠后丢失前序已执行轮次计数）。"""
+
+    run_rounds: int = 0
+    run_calls: int = 0
+    turn_anchor: str = ""
+    turn_rounds: int = 0
+    turn_calls: int = 0
+
+
+class HaierComplianceState(AgentState):
+    """兼容独立单测图与 DeerFlow ThreadState / DeltaThreadState 的扩展状态契约。"""
+
+    uploaded_files: NotRequired[list[dict[str, Any]] | None]
+    summary_text: NotRequired[str | None]
+
+
+class HaierComplianceMiddleware(AgentMiddleware[HaierComplianceState]):
+    """在智能体调用模型与执行工具前后强制实施历史超大话题自动压缩、单轮/单Run工具预算收敛锁、Token预检与报告口径合规。"""
+
+    state_schema = HaierComplianceState
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._tracker_lock = threading.Lock()
+        self._run_counters: OrderedDict[tuple[str, str], _RunExecutionCounter] = OrderedDict()
+        self._control_run_ids: OrderedDict[int, tuple[object, str]] = OrderedDict()
+
+    def _resolve_run_scope_key(self, runtime: Any | None) -> tuple[str, str] | None:
+        if runtime is None:
+            return None
+        tid = resolve_active_haier_thread_id(runtime=runtime) or "default"
+        ctx = getattr(runtime, "context", None)
+        if isinstance(ctx, Mapping) and ctx.get("run_id"):
+            return (tid, str(ctx["run_id"]))
+        exec_info = getattr(runtime, "execution_info", None)
+        exec_run_id = getattr(exec_info, "run_id", None)
+        if exec_run_id is not None:
+            return (tid, str(exec_run_id))
+        control = getattr(runtime, "control", None)
+        if control is None:
+            return None
+        ctrl_id = id(control)
+        with self._tracker_lock:
+            existing = self._control_run_ids.get(ctrl_id)
+            if existing is not None and existing[0] is control:
+                self._control_run_ids.move_to_end(ctrl_id)
+                return (tid, existing[1])
+            token = f"__haier_inv__:{uuid.uuid4().hex}"
+            self._control_run_ids[ctrl_id] = (control, token)
+            while len(self._control_run_ids) > _MAX_TRACKED_RUN_SCOPES:
+                self._control_run_ids.popitem(last=False)
+            return (tid, token)
+
+    def _release_invocation_scope(self, runtime: Any | None) -> None:
+        if runtime is None:
+            return
+        ctx = getattr(runtime, "context", None)
+        if isinstance(ctx, Mapping) and ctx.get("run_id"):
+            return
+        exec_info = getattr(runtime, "execution_info", None)
+        if getattr(exec_info, "run_id", None) is not None:
+            return
+        control = getattr(runtime, "control", None)
+        if control is None:
+            return
+        tid = resolve_active_haier_thread_id(runtime=runtime) or "default"
+        ctrl_id = id(control)
+        with self._tracker_lock:
+            existing = self._control_run_ids.get(ctrl_id)
+            if existing is not None and existing[0] is control:
+                _, token = self._control_run_ids.pop(ctrl_id)
+                self._run_counters.pop((tid, token), None)
+
+    def _read_effective_tool_activity(
+        self,
+        messages: Sequence[BaseMessage],
+        runtime: Any | None,
+    ) -> tuple[int, int, int, int]:
+        msg_turn_rounds, msg_turn_calls = count_current_turn_tool_activity(messages)
+        msg_run_rounds, msg_run_calls = count_current_run_tool_activity(messages, runtime)
+        _, turn_anchor = _resolve_latest_genuine_user_turn_anchor(messages)
+
+        scope_key = self._resolve_run_scope_key(runtime)
+        if scope_key is None:
+            return (
+                msg_turn_rounds,
+                msg_turn_calls,
+                max(msg_run_rounds, msg_turn_rounds),
+                max(msg_run_calls, msg_turn_calls),
+            )
+
+        with self._tracker_lock:
+            counter = self._run_counters.get(scope_key)
+            if counter is None:
+                counter = _RunExecutionCounter(
+                    run_rounds=max(msg_run_rounds, msg_turn_rounds),
+                    run_calls=max(msg_run_calls, msg_turn_calls),
+                    turn_anchor=turn_anchor,
+                    turn_rounds=msg_turn_rounds,
+                    turn_calls=msg_turn_calls,
+                )
+                self._run_counters[scope_key] = counter
+                while len(self._run_counters) > _MAX_TRACKED_RUN_SCOPES:
+                    self._run_counters.popitem(last=False)
+            else:
+                self._run_counters.move_to_end(scope_key)
+                if turn_anchor and counter.turn_anchor and turn_anchor != counter.turn_anchor:
+                    counter.turn_anchor = turn_anchor
+                    counter.turn_rounds = msg_turn_rounds
+                    counter.turn_calls = msg_turn_calls
+                else:
+                    if turn_anchor and not counter.turn_anchor:
+                        counter.turn_anchor = turn_anchor
+                    counter.turn_rounds = max(counter.turn_rounds, msg_turn_rounds)
+                    counter.turn_calls = max(counter.turn_calls, msg_turn_calls)
+                counter.run_rounds = max(counter.run_rounds, msg_run_rounds, counter.turn_rounds)
+                counter.run_calls = max(counter.run_calls, msg_run_calls, counter.turn_calls)
+
+            return (
+                counter.turn_rounds,
+                counter.turn_calls,
+                counter.run_rounds,
+                counter.run_calls,
+            )
+
+    def _record_emitted_tool_round(
+        self,
+        runtime: Any | None,
+        messages: Sequence[BaseMessage],
+        result: ModelCallResult,
+    ) -> None:
+        scope_key = self._resolve_run_scope_key(runtime)
+        if scope_key is None:
+            return
+        ai_msgs = _extract_ai_messages_from_result(result)
+        if not ai_msgs or not _message_has_tool_calls(ai_msgs[-1]):
+            return
+        last_ai = ai_msgs[-1]
+        raw_tcs = getattr(last_ai, "tool_calls", None)
+        emitted_calls = len(raw_tcs) if isinstance(raw_tcs, list) and len(raw_tcs) > 0 else 1
+        _, turn_anchor = _resolve_latest_genuine_user_turn_anchor(messages)
+
+        with self._tracker_lock:
+            counter = self._run_counters.get(scope_key)
+            if counter is None:
+                counter = _RunExecutionCounter(turn_anchor=turn_anchor)
+                self._run_counters[scope_key] = counter
+                while len(self._run_counters) > _MAX_TRACKED_RUN_SCOPES:
+                    self._run_counters.popitem(last=False)
+            else:
+                self._run_counters.move_to_end(scope_key)
+                if turn_anchor and counter.turn_anchor and turn_anchor != counter.turn_anchor:
+                    counter.turn_anchor = turn_anchor
+                    counter.turn_rounds = 0
+                    counter.turn_calls = 0
+                elif turn_anchor and not counter.turn_anchor:
+                    counter.turn_anchor = turn_anchor
+            counter.turn_rounds += 1
+            counter.turn_calls += emitted_calls
+            counter.run_rounds += 1
+            counter.run_calls += emitted_calls
 
     @override
-    def before_agent(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
-        messages = list(state.get("messages", []) or [])
-        cleaned_messages, msg_changed = _sanitize_human_messages(messages)
+    def before_agent(self, state: HaierComplianceState, runtime: Runtime) -> dict[str, Any] | None:
+        raw_messages = [m for m in (state.get("messages", []) or []) if not isinstance(m, RemoveMessage)]
+        cleaned_messages, msg_changed = _sanitize_human_messages(raw_messages)
         has_uploaded_state = bool(state.get("uploaded_files"))
+        existing_summary = state.get("summary_text") if isinstance(state.get("summary_text"), str) else None
 
-        if not msg_changed and not has_uploaded_state:
+        # 对已存在的超大历史 Thread 在进入 SummarizationMiddleware 前主动执行零阻塞状态级持久化压缩
+        state_compaction = compact_thread_state_messages(
+            cleaned_messages,
+            existing_summary_text=existing_summary,
+            force=False,
+            allow_active_turn_compaction=False,
+        )
+
+        if not msg_changed and not has_uploaded_state and not state_compaction.compacted:
             return None
 
         tid = resolve_active_haier_thread_id(runtime=runtime)
-        emit_live_log("guard", "已按合规规则剥离会话中的本地上传文件引用 (uploaded_files=[])", thread_id=tid)
+        update: dict[str, Any] = {}
+        if msg_changed or has_uploaded_state:
+            emit_live_log("guard", "已按合规规则剥离会话中的本地上传文件引用 (uploaded_files=[])", thread_id=tid)
+            update["uploaded_files"] = []
 
-        update: dict[str, Any] = {"uploaded_files": []}
-        if msg_changed:
+        if state_compaction.compacted:
+            emit_live_log(
+                "agent",
+                (
+                    f"已为历史超大话题主动触发状态压缩 ({state_compaction.original_tokens}->{state_compaction.final_tokens} tokens, "
+                    f"消息 {state_compaction.original_message_count}->{state_compaction.final_message_count}条, "
+                    f"阶段={','.join(state_compaction.stages_applied)})"
+                ),
+                thread_id=tid,
+            )
+            update["messages"] = [RemoveMessage(id=REMOVE_ALL_MESSAGES), *state_compaction.messages]
+            if state_compaction.summary_text:
+                update["summary_text"] = state_compaction.summary_text
+        elif msg_changed:
             update["messages"] = cleaned_messages
+
         return update
 
     @override
-    async def abefore_agent(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+    async def abefore_agent(self, state: HaierComplianceState, runtime: Runtime) -> dict[str, Any] | None:
         return self.before_agent(state, runtime)
+
+    @override
+    def before_model(self, state: HaierComplianceState, runtime: Runtime) -> dict[str, Any] | None:
+        raw_messages = [m for m in (state.get("messages", []) or []) if not isinstance(m, RemoveMessage)]
+        if len(raw_messages) <= 6:
+            return None
+        mid_trigger = _parse_positive_env_int(
+            "HAIER_MID_RUN_STATE_COMPACT_TRIGGER_TOKENS",
+            DEFAULT_MID_RUN_STATE_COMPACT_TRIGGER_TOKENS,
+        )
+        mid_target = min(
+            _parse_positive_env_int(
+                "HAIER_MID_RUN_STATE_COMPACT_TARGET_TOKENS",
+                DEFAULT_MID_RUN_STATE_COMPACT_TARGET_TOKENS,
+            ),
+            max(1024, mid_trigger - 1024),
+        )
+        existing_summary = state.get("summary_text") if isinstance(state.get("summary_text"), str) else None
+        mid_compaction = compact_thread_state_messages(
+            raw_messages,
+            existing_summary_text=existing_summary,
+            force=False,
+            allow_active_turn_compaction=True,
+            trigger_tokens=mid_trigger,
+            target_tokens=mid_target,
+            trigger_messages=999_999,
+            max_kept_messages=13,
+        )
+        if not mid_compaction.compacted:
+            return None
+        tid = resolve_active_haier_thread_id(runtime=runtime)
+        emit_live_log(
+            "agent",
+            (
+                f"运行中状态超阈值，已主动压缩会话状态 ({mid_compaction.original_tokens}->{mid_compaction.final_tokens} tokens, "
+                f"消息 {mid_compaction.original_message_count}->{mid_compaction.final_message_count}条)"
+            ),
+            thread_id=tid,
+        )
+        update: dict[str, Any] = {
+            "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *mid_compaction.messages],
+        }
+        if mid_compaction.summary_text:
+            update["summary_text"] = mid_compaction.summary_text
+        return update
+
+    @override
+    async def abefore_model(self, state: HaierComplianceState, runtime: Runtime) -> dict[str, Any] | None:
+        return self.before_model(state, runtime)
+
+    @override
+    def after_agent(self, state: HaierComplianceState, runtime: Runtime) -> dict[str, Any] | None:
+        del state
+        self._release_invocation_scope(runtime)
+        return None
+
+    @override
+    async def aafter_agent(self, state: HaierComplianceState, runtime: Runtime) -> dict[str, Any] | None:
+        return self.after_agent(state, runtime)
 
     def _prepare_model_request(
         self,
@@ -581,18 +875,31 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
     ) -> ModelRequest:
         overrides: dict[str, Any] = {}
 
-        effective_messages = list(request.messages or ())
+        raw_req_messages = list(request.messages or ())
+        effective_messages = [m for m in raw_req_messages if not isinstance(m, RemoveMessage)]
+        removed_marker_stripped = len(effective_messages) != len(raw_req_messages)
         if effective_messages:
             cleaned_messages, msg_changed = _sanitize_human_messages(effective_messages)
             deduped_messages, skill_deduped = _deduplicate_replayed_skill_content_in_messages(cleaned_messages)
-            if msg_changed or skill_deduped:
+            if removed_marker_stripped or msg_changed or skill_deduped:
                 overrides["messages"] = deduped_messages
                 effective_messages = deduped_messages
+        elif removed_marker_stripped:
+            overrides["messages"] = effective_messages
 
-        turn_rounds, turn_calls = count_current_turn_tool_activity(effective_messages)
+        runtime = getattr(request, "runtime", None)
+        turn_rounds, turn_calls, run_rounds, run_calls = self._read_effective_tool_activity(effective_messages, runtime)
         soft_rounds, soft_calls, max_rounds, max_calls = resolve_tool_budget_thresholds()
-        hard_locked = turn_rounds >= max_rounds or turn_calls >= max_calls
-        soft_nudged = (not hard_locked) and (turn_rounds >= soft_rounds or turn_calls >= soft_calls)
+        max_run_rounds, max_run_calls = resolve_run_tool_budget_thresholds()
+
+        turn_hard_locked = turn_rounds >= max_rounds or turn_calls >= max_calls
+        run_hard_locked = run_rounds >= max_run_rounds or run_calls >= max_run_calls
+        hard_locked = turn_hard_locked or run_hard_locked
+        soft_nudged = (not hard_locked) and (
+            turn_rounds >= soft_rounds
+            or turn_calls >= soft_calls
+            or run_rounds >= max(1, max_run_rounds - 3)
+        )
 
         if hard_locked:
             overrides["tools"] = []
@@ -614,16 +921,25 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
             marker_key=_HAIER_COMPLIANCE_MARKER_KEY,
         )
         if hard_locked:
+            effective_lock_rounds = turn_rounds if turn_hard_locked else run_rounds
+            effective_lock_calls = turn_calls if turn_hard_locked else run_calls
             updated_sys = _append_to_system_message(
                 updated_sys,
-                _build_hard_convergence_directive(turn_rounds, turn_calls),
+                _build_hard_convergence_directive(effective_lock_rounds, effective_lock_calls),
                 marker_key=_HAIER_CONVERGENCE_LOCK_MARKER_KEY,
             )
-            emit_live_log(
-                "agent",
-                f"已达单轮工具收敛阈值(轮次={turn_rounds}, 调用={turn_calls})，锁定工具集并进入最终四模块研判报告生成",
-                thread_id=thread_id,
-            )
+            if turn_hard_locked:
+                emit_live_log(
+                    "agent",
+                    f"已达单轮工具收敛阈值(轮次={turn_rounds}, 调用={turn_calls})，锁定工具集并进入最终四模块研判报告生成",
+                    thread_id=thread_id,
+                )
+            else:
+                emit_live_log(
+                    "agent",
+                    f"已达单次运行工具轮次上限(累计轮次={run_rounds}/{max_run_rounds}, 调用={run_calls}/{max_run_calls})，强制锁定工具集并生成四模块研判报告",
+                    thread_id=thread_id,
+                )
         elif soft_nudged:
             updated_sys = _append_to_system_message(
                 updated_sys,
@@ -673,18 +989,19 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         *,
         model_label: str,
         thread_id: str | None,
-    ) -> ModelRequest:
-        outcome = compact_model_request_to_budget(prepared, model_label=model_label)
+    ) -> CompactionOutcome:
+        outcome = precheck_and_compact_model_request(prepared, model_label=model_label)
         if outcome.compacted:
             emit_live_log(
                 "agent",
                 (
-                    f"已触发自动上下文压缩 ({outcome.original_tokens}->{outcome.final_tokens} tokens, "
-                    f"有效窗口={outcome.effective_window}, 阶段={','.join(outcome.stages_applied)})"
+                    f"LLM调用前Token预检超阈值({outcome.original_tokens}>{outcome.target_input_budget})，已自动触发上下文压缩 "
+                    f"({outcome.original_tokens}->{outcome.final_tokens} tokens, 有效窗口={outcome.effective_window}, "
+                    f"阶段={','.join(outcome.stages_applied)})"
                 ),
                 thread_id=thread_id,
             )
-        return outcome.request
+        return outcome
 
     def _invoke_with_overflow_healing_sync(
         self,
@@ -776,20 +1093,27 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        tid = resolve_active_haier_thread_id(runtime=getattr(request, "runtime", None))
+        runtime = getattr(request, "runtime", None)
+        tid = resolve_active_haier_thread_id(runtime=runtime)
         ctx = bind_haier_thread_id(tid) if tid else nullcontext()
         with ctx:
             prepared = self._prepare_model_request(request, thread_id=tid)
-            _, turn_calls = count_current_turn_tool_activity(list(prepared.messages or ()))
+            prep_msgs = list(prepared.messages or ())
+            _, turn_calls, _, run_calls = self._read_effective_tool_activity(prep_msgs, runtime)
             model_label = _extract_model_label(prepared.model)
-            outbound_req = self._apply_proactive_context_guard(prepared, model_label=model_label, thread_id=tid)
+            precheck_outcome = self._apply_proactive_context_guard(prepared, model_label=model_label, thread_id=tid)
+            outbound_req = precheck_outcome.request
             msg_count = len(outbound_req.messages or ())
             tool_count = len(outbound_req.tools or ())
             emit_live_log(
                 "llm",
-                f"请求模型 {model_label} (消息={msg_count}条, 可用工具={tool_count}个)",
+                f"请求模型 {model_label} (消息={msg_count}条, 预检={precheck_outcome.final_tokens} tokens, 可用工具={tool_count}个)",
                 thread_id=tid,
-                meta={"tools_locked": tool_count == 0, "msg_count": msg_count},
+                meta={
+                    "tools_locked": tool_count == 0,
+                    "msg_count": msg_count,
+                    "prechecked_tokens": precheck_outcome.final_tokens,
+                },
             )
             t0 = time.perf_counter()
             res, effective_req = self._invoke_with_overflow_healing_sync(
@@ -805,20 +1129,20 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                 thread_id=tid,
             )
 
-            if turn_calls > 0 and _is_empty_terminal_model_result(res):
+            if (turn_calls > 0 or run_calls > 0) and _is_empty_terminal_model_result(res):
                 emit_live_log(
                     "agent",
                     "检测到工具执行后模型返回空响应，自动锁定工具集并触发最终四模块报告合成重试",
                     thread_id=tid,
                 )
-                recovery_req = self._apply_proactive_context_guard(
+                recovery_outcome = self._apply_proactive_context_guard(
                     _build_empty_response_recovery_request(effective_req),
                     model_label=model_label,
                     thread_id=tid,
                 )
                 t_retry = time.perf_counter()
                 res, _ = self._invoke_with_overflow_healing_sync(
-                    recovery_req,
+                    recovery_outcome.request,
                     handler,
                     model_label=model_label,
                     thread_id=tid,
@@ -829,6 +1153,7 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                     _summarize_model_call_result(model_label, res, retry_ms),
                     thread_id=tid,
                 )
+            self._record_emitted_tool_round(runtime, prep_msgs, res)
             return res
 
     @override
@@ -837,20 +1162,27 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        tid = resolve_active_haier_thread_id(runtime=getattr(request, "runtime", None))
+        runtime = getattr(request, "runtime", None)
+        tid = resolve_active_haier_thread_id(runtime=runtime)
         ctx = bind_haier_thread_id(tid) if tid else nullcontext()
         with ctx:
             prepared = self._prepare_model_request(request, thread_id=tid)
-            _, turn_calls = count_current_turn_tool_activity(list(prepared.messages or ()))
+            prep_msgs = list(prepared.messages or ())
+            _, turn_calls, _, run_calls = self._read_effective_tool_activity(prep_msgs, runtime)
             model_label = _extract_model_label(prepared.model)
-            outbound_req = self._apply_proactive_context_guard(prepared, model_label=model_label, thread_id=tid)
+            precheck_outcome = self._apply_proactive_context_guard(prepared, model_label=model_label, thread_id=tid)
+            outbound_req = precheck_outcome.request
             msg_count = len(outbound_req.messages or ())
             tool_count = len(outbound_req.tools or ())
             emit_live_log(
                 "llm",
-                f"请求模型 {model_label} (消息={msg_count}条, 可用工具={tool_count}个)",
+                f"请求模型 {model_label} (消息={msg_count}条, 预检={precheck_outcome.final_tokens} tokens, 可用工具={tool_count}个)",
                 thread_id=tid,
-                meta={"tools_locked": tool_count == 0, "msg_count": msg_count},
+                meta={
+                    "tools_locked": tool_count == 0,
+                    "msg_count": msg_count,
+                    "prechecked_tokens": precheck_outcome.final_tokens,
+                },
             )
             t0 = time.perf_counter()
             res, effective_req = await self._ainvoke_with_overflow_healing(
@@ -866,20 +1198,20 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                 thread_id=tid,
             )
 
-            if turn_calls > 0 and _is_empty_terminal_model_result(res):
+            if (turn_calls > 0 or run_calls > 0) and _is_empty_terminal_model_result(res):
                 emit_live_log(
                     "agent",
                     "检测到工具执行后模型返回空响应，自动锁定工具集并触发最终四模块报告合成重试",
                     thread_id=tid,
                 )
-                recovery_req = self._apply_proactive_context_guard(
+                recovery_outcome = self._apply_proactive_context_guard(
                     _build_empty_response_recovery_request(effective_req),
                     model_label=model_label,
                     thread_id=tid,
                 )
                 t_retry = time.perf_counter()
                 res, _ = await self._ainvoke_with_overflow_healing(
-                    recovery_req,
+                    recovery_outcome.request,
                     handler,
                     model_label=model_label,
                     thread_id=tid,
@@ -890,6 +1222,7 @@ class HaierComplianceMiddleware(AgentMiddleware[AgentState]):
                     _summarize_model_call_result(model_label, res, retry_ms),
                     thread_id=tid,
                 )
+            self._record_emitted_tool_round(runtime, prep_msgs, res)
             return res
 
     @override

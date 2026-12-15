@@ -46,6 +46,7 @@ from app.channels.feishu_haier import (
     build_help_card,
     build_initial_rolling_work_log_text,
     build_logout_card,
+    build_new_session_started_card,
     build_plaintext_token_warning_card,
     build_status_card,
     build_topic_per_session_guidance_card,
@@ -788,24 +789,16 @@ class FeishuChannel(Channel):
         return None
 
     def _should_reply_in_thread(self, message_id: str | None, metadata: dict[str, Any] | None = None) -> bool:
-        """海尔纯「一话题一会话」模式下所有会话（普通群、话题群、单聊）均启用话题回复（`reply_in_thread=True`）。"""
+        """海尔群组共享会话记忆模式下不再采用飞书子话题回复（统一 `reply_in_thread=False` 直接在当前群聊/单聊流中回复）。"""
         if self._haier_crm_enabled:
-            return True
+            return False
         chat_type = self._lookup_message_chat_type(message_id, metadata)
         return bool(chat_type and chat_type != "p2p")
 
     def _default_topic_id(self, parsed: _ParsedMessage) -> str | None:
-        """解析消息所属的默认飞书话题标识（纯「一话题一会话」模式统一覆盖话题群、普通群与单聊）。"""
+        """解析消息所属的默认会话标识（海尔模式下不再拆分子话题，统一以 `topic_id=None` 按群组/单聊共享活跃历史会话记忆）。"""
         if self._haier_crm_enabled:
-            canonical = self._lookup_canonical_topic_anchor(
-                parsed.chat_id,
-                parsed.feishu_thread_id,
-                parsed.root_id,
-                parsed.parent_id,
-            )
-            if canonical:
-                return canonical
-            return parsed.feishu_thread_id or parsed.root_id or parsed.parent_id or parsed.msg_id
+            return None
         if parsed.chat_type == "p2p":
             return None
         return parsed.root_id or parsed.msg_id
@@ -1857,7 +1850,7 @@ class FeishuChannel(Channel):
                             pending_request_id=pending_request_id,
                         ),
                         raw_card_content=True,
-                        reply_in_thread=True,
+                        reply_in_thread=False,
                     )
                 return
 
@@ -1871,7 +1864,7 @@ class FeishuChannel(Channel):
         )
         card_json = json.dumps(p2p_card, ensure_ascii=False)
         if source_message_id and not from_auth_button:
-            await self._reply_card(source_message_id, card_json, raw_card_content=True, reply_in_thread=True)
+            await self._reply_card(source_message_id, card_json, raw_card_content=True, reply_in_thread=False)
         else:
             await self._send_direct_open_id_card(open_id=sender_open_id, card_json=card_json)
 
@@ -2045,20 +2038,37 @@ class FeishuChannel(Channel):
         if card_topic_id is None:
             card_request = None
 
+        raw_msg_text = (msg.text or "").strip()
+        is_haier_new_session_ack = bool(
+            self._haier_crm_enabled
+            and msg.is_final
+            and not card_request
+            and (
+                raw_msg_text == "New conversation started."
+                or (isinstance(msg.metadata, dict) and msg.metadata.get("haier_new_session_ack"))
+            )
+        )
         effective_text = msg.text
-        if self._haier_crm_enabled and msg.is_final:
+        if self._haier_crm_enabled and msg.is_final and not is_haier_new_session_ack:
             effective_text = localize_feishu_system_fallback_text(effective_text)
 
-        is_pending_clarification = bool(
-            isinstance(msg.metadata, dict) and msg.metadata.get(PENDING_CLARIFICATION_METADATA_KEY)
-        )
         use_haier_final_cards = bool(
-            self._haier_crm_enabled and msg.is_final and not card_request and not is_pending_clarification
+            self._haier_crm_enabled and msg.is_final and not card_request and not is_haier_new_session_ack
         )
-        raw_card_kw: dict[str, bool] = {"raw_card_content": True} if (card_request or use_haier_final_cards) else {}
+        raw_card_kw: dict[str, bool] = (
+            {"raw_card_content": True}
+            if (card_request or use_haier_final_cards or is_haier_new_session_ack)
+            else {}
+        )
         if source_message_id:
             if card_request:
                 cards = [build_button_card(card_request)]
+            elif is_haier_new_session_ack:
+                cards = [
+                    build_new_session_started_card(
+                        chat_type=self._lookup_message_chat_type(source_message_id, msg.metadata),
+                    )
+                ]
             elif use_haier_final_cards:
                 cards = self._build_polished_final_cards(msg, self._compose_card_text(effective_text, msg.metadata))
             elif msg.is_final:
@@ -2073,7 +2083,7 @@ class FeishuChannel(Channel):
                         await self._reply_card(
                             source_message_id,
                             card_text,
-                            raw_card_content=use_haier_final_cards,
+                            raw_card_content=(use_haier_final_cards or is_haier_new_session_ack),
                             reply_in_thread=reply_in_thread,
                         )
                     )
@@ -2085,13 +2095,22 @@ class FeishuChannel(Channel):
                 await self._add_reaction(source_message_id, "DONE")
             return
 
-        unthreaded_cards = (
-            self._build_polished_final_cards(msg, effective_text)
-            if use_haier_final_cards
-            else _split_card_text(effective_text)
-        )
+        if is_haier_new_session_ack:
+            unthreaded_cards = [
+                build_new_session_started_card(
+                    chat_type=self._lookup_message_chat_type(None, msg.metadata),
+                )
+            ]
+        elif use_haier_final_cards:
+            unthreaded_cards = self._build_polished_final_cards(msg, effective_text)
+        else:
+            unthreaded_cards = _split_card_text(effective_text)
         for card_text in unthreaded_cards[len(delivered) :]:
-            await self._create_card(msg.chat_id, card_text, raw_card_content=use_haier_final_cards)
+            await self._create_card(
+                msg.chat_id,
+                card_text,
+                raw_card_content=(use_haier_final_cards or is_haier_new_session_ack),
+            )
             delivered.append(None)
 
     async def _send_first_card(
@@ -2178,6 +2197,8 @@ class FeishuChannel(Channel):
             return
 
         topic_id = self._non_empty_str(msg.metadata.get("topic_id"))
+        if self._haier_crm_enabled and not (topic_id and topic_id.startswith("feishu-card:")):
+            return
         metadata_topic_ids = [msg.metadata.get("message_id"), topic_id]
         if not (topic_id and topic_id.startswith("feishu-card:")):
             metadata_topic_ids.extend([msg.metadata.get("root_id"), msg.metadata.get("parent_id"), msg.metadata.get("thread_id")])
@@ -2445,6 +2466,94 @@ class FeishuChannel(Channel):
             fallback_msg_id=open_message_id,
         )
 
+    async def _reset_haier_chat_session(
+        self,
+        *,
+        chat_id: str,
+        operator_open_id: str,
+        chat_type: str | None,
+        source_message_id: str | None = None,
+        from_card_button: bool = False,
+    ) -> None:
+        """隔离重置当前群组或私聊的活跃会话绑定并开启新的探讨（同时支撑回复底部「开启新的探讨」按钮与 `/new` 指令）。"""
+        normalized_chat_type = (
+            chat_type.strip().lower()
+            if isinstance(chat_type, str) and chat_type.strip()
+            else (self._lookup_message_chat_type(source_message_id) or "group")
+        )
+        store = self.config.get("channel_store")
+        probe = InboundMessage(
+            channel_name=self.name,
+            chat_id=chat_id,
+            user_id=operator_open_id,
+            text="",
+            topic_id=None,
+        )
+        if self._connection_repo is not None:
+            try:
+                await self._attach_connection_identity(probe)
+            except Exception:
+                logger.debug("[Feishu] 开启新的探讨跳过连接身份查询", exc_info=True)
+
+        old_thread_id: str | None = None
+        if store is not None or self._connection_repo is not None:
+            try:
+                old_thread_id = await lookup_thread_id(probe, repo=self._connection_repo, store=store)
+            except Exception:
+                logger.debug("[Feishu] 开启新的探讨跳过旧会话查询", exc_info=True)
+
+        if store is not None:
+            try:
+                await store.remove(self.name, chat_id)
+                if self._connection_repo is not None:
+                    await store.remove("feishu-unbound", chat_id)
+            except Exception:
+                logger.warning("[Feishu] 清理会话存储旧绑定失败: chat_id=%s", chat_id, exc_info=True)
+
+        if old_thread_id:
+            self.on_thread_replaced(old_thread_id)
+
+        with self._thread_lock:
+            stale_pending_keys = [k for k in self._pending_clarifications if k[0] == chat_id]
+            for k in stale_pending_keys:
+                self._pending_clarifications.pop(k, None)
+            stale_anchor_keys = [k for k in self._reply_thread_anchors if k[0] == chat_id]
+            for k in stale_anchor_keys:
+                self._reply_thread_anchors.pop(k, None)
+
+        if probe.connection_id and self._connection_repo is not None:
+            inbound = self._make_inbound(
+                chat_id=chat_id,
+                user_id=operator_open_id,
+                text="/new",
+                msg_type=InboundMessageType.COMMAND,
+                thread_ts=None if from_card_button else source_message_id,
+                metadata={
+                    "message_id": source_message_id,
+                    "chat_type": normalized_chat_type,
+                    "topic_id": None,
+                    "user_id": operator_open_id,
+                    "haier_new_session_ack": True,
+                },
+            )
+            inbound.topic_id = None
+            inbound.connection_id = probe.connection_id
+            inbound.owner_user_id = probe.owner_user_id
+            inbound.workspace_id = probe.workspace_id
+            await self._publish_inbound_or_drop(inbound)
+            return
+
+        confirm_card = build_new_session_started_card(chat_type=normalized_chat_type)
+        if from_card_button or not source_message_id:
+            await self._create_card(chat_id, confirm_card, raw_card_content=True)
+        else:
+            await self._reply_card(
+                source_message_id,
+                confirm_card,
+                raw_card_content=True,
+                reply_in_thread=False,
+            )
+
     async def _trigger_new_session_from_card(
         self,
         *,
@@ -2454,26 +2563,15 @@ class FeishuChannel(Channel):
         chat_type: str | None,
         topic_id: str | None,
     ) -> None:
-        """处理卡片底部 `➕ 开启新商机分析` 按钮点击，向消息总线发布 `/new` 重置指令。"""
-        normalized_chat_type = chat_type.strip().lower() if isinstance(chat_type, str) and chat_type.strip() else "p2p"
-        effective_topic_id = None if normalized_chat_type == "p2p" else self._non_empty_str(topic_id)
-        inbound = self._make_inbound(
+        """处理卡片底部 `开启新的探讨` 按钮点击，重置当前群组/私聊会话并发送确认卡片。"""
+        del topic_id
+        await self._reset_haier_chat_session(
             chat_id=chat_id,
-            user_id=operator_open_id,
-            text="/new",
-            msg_type=InboundMessageType.COMMAND,
-            thread_ts=card_message_id,
-            metadata={
-                "message_id": card_message_id,
-                "chat_type": normalized_chat_type,
-                "topic_id": effective_topic_id,
-                "user_id": operator_open_id,
-            },
+            operator_open_id=operator_open_id,
+            chat_type=chat_type,
+            source_message_id=card_message_id,
+            from_card_button=True,
         )
-        inbound.topic_id = effective_topic_id
-        if self._connection_repo is not None:
-            await self._attach_connection_identity(inbound)
-        await self._publish_inbound_or_drop(inbound)
 
     def _handle_haier_card_action(
         self,
@@ -2538,11 +2636,30 @@ class FeishuChannel(Channel):
             msg = "🔒 您的海尔 CRM 内存凭证已立即销毁" if revoked else "当前无活跃的海尔 CRM 内存凭证"
             return self._card_action_toast(msg, toast_type="info")
 
-        if action_name == "new_opportunity_session":
-            return self._card_action_toast(
-                "当前采用「一话题一会话」模式，请直接创建新话题发起新的商机分析",
-                toast_type="info",
+        if action_name in {"new_opportunity_session", "start_new_discussion"}:
+            target_chat_id = open_chat_id or self._non_empty_str(value.get("chat_id")) or ""
+            if not target_chat_id and open_message_id:
+                with self._thread_lock:
+                    target_chat_id = self._message_chat_ids.get(open_message_id, "")
+            if not target_chat_id:
+                return self._card_action_toast("无法识别当前群组会话", toast_type="warning")
+            chat_type_hint = (
+                self._non_empty_str(value.get("chat_type"))
+                or self._lookup_message_chat_type(open_message_id)
+                or "group"
             )
+            self._schedule_haier_side_effect(
+                self._reset_haier_chat_session(
+                    chat_id=target_chat_id,
+                    operator_open_id=operator_open_id,
+                    chat_type=chat_type_hint,
+                    source_message_id=open_message_id,
+                    from_card_button=True,
+                ),
+                name="new_opportunity_session",
+                msg_id=open_message_id or target_chat_id,
+            )
+            return self._card_action_toast("✅ 已开启新的探讨，请直接 @机器人 提问", toast_type="success")
 
         if action_name == "open_haier_auth":
             target_chat_id = open_chat_id or self._non_empty_str(value.get("chat_id")) or ""
@@ -2605,9 +2722,17 @@ class FeishuChannel(Channel):
                 action_name = "submit_haier_token"
             elif not action_name and getattr(action_obj, "name", None) == "logout_haier_btn":
                 action_name = "logout_haier_token"
+            elif not action_name and getattr(action_obj, "name", None) == "start_new_discussion_btn":
+                action_name = "new_opportunity_session"
             if not action_name and form_value and extract_submitted_token_from_form(form_value, value):
                 action_name = "submit_haier_token"
-            if action_name in {"submit_haier_token", "logout_haier_token", "new_opportunity_session", "open_haier_auth"}:
+            if action_name in {
+                "submit_haier_token",
+                "logout_haier_token",
+                "new_opportunity_session",
+                "start_new_discussion",
+                "open_haier_auth",
+            }:
                 haier_resp = self._handle_haier_card_action(
                     action_name=action_name,
                     value=value,
@@ -2770,11 +2895,22 @@ class FeishuChannel(Channel):
             return pending
 
     def _route_without_store(self, parsed: _ParsedMessage) -> _Routing:
-        """无持久化存储时的内存路由解析（海尔模式下严格遵循一话题一会话）。"""
+        """无持久化存储时的内存路由解析（海尔模式下按群组/私聊共享当前活跃会话，`topic_id=None`）。"""
         topic_id: str | None = self._default_topic_id(parsed)
         if parsed.msg_type != InboundMessageType.CHAT:
             return _Routing(topic_id, False, False)
-        if not self._haier_crm_enabled and self._card_interaction_enabled and parsed.chat_type == "p2p" and not (parsed.root_id or parsed.parent_id or parsed.feishu_thread_id):
+        if self._haier_crm_enabled:
+            if self._card_interaction_enabled and parsed.parent_id:
+                pending = self._consume_pending_clarification(
+                    parsed.chat_id,
+                    parsed.sender_id,
+                    reply_to_ids=[parsed.parent_id],
+                )
+                pending_topic_id = self._non_empty_str(pending.get("topic_id")) if pending else None
+                if pending_topic_id:
+                    return _Routing(pending_topic_id, False, True, self._non_empty_str(pending.get("card_message_id")))
+            return _Routing(None, False, False)
+        if self._card_interaction_enabled and parsed.chat_type == "p2p" and not (parsed.root_id or parsed.parent_id or parsed.feishu_thread_id):
             return _Routing(None, False, False)
         reply_to_ids = [parsed.parent_id] if self._card_interaction_enabled and parsed.parent_id else None
         pending = self._consume_pending_clarification(parsed.chat_id, parsed.sender_id, reply_to_ids=reply_to_ids)
@@ -2784,7 +2920,7 @@ class FeishuChannel(Channel):
         return _Routing(pending_topic_id, False, True, self._non_empty_str(pending.get("card_message_id")))
 
     async def _resolve_routing(self, attempt: _RoutingAttempt) -> _Routing:
-        """在主事件循环中查询会话存储，将飞书话题精确映射至对应的 DeerFlow 会话。"""
+        """在主事件循环中查询会话存储（海尔模式下同一群组内所有 `@` 询问统一共享该群组活跃会话记忆，`topic_id=None`）。"""
         store = self.config.get("channel_store")
         parsed = attempt.parsed
         route = InboundMessage(channel_name=self.name, chat_id=parsed.chat_id, user_id=parsed.sender_id, text="")
@@ -2798,21 +2934,41 @@ class FeishuChannel(Channel):
             owner_user_id=route.owner_user_id,
             workspace_id=route.workspace_id,
         )
+        if self._haier_crm_enabled:
+            if attempt.pending is None:
+                if parsed.msg_type != InboundMessageType.CHAT:
+                    return default
+                if self._card_interaction_enabled and parsed.parent_id:
+                    pending = self._consume_pending_clarification(
+                        parsed.chat_id,
+                        parsed.sender_id,
+                        reply_to_ids=[parsed.parent_id],
+                        connection_id=route.connection_id,
+                        owner_user_id=route.owner_user_id,
+                    )
+                    if pending and self._non_empty_str(pending.get("topic_id")):
+                        attempt.pending = pending
+                    else:
+                        return default
+                else:
+                    return default
+            pending_topic_id = self._non_empty_str(attempt.pending.get("topic_id"))
+            thread_id = self._non_empty_str(attempt.pending.get("thread_id"))
+            if (attempt.pending.get("connection_id"), attempt.pending.get("owner_user_id")) != (route.connection_id, route.owner_user_id):
+                attempt.pending = None
+                return default
+            if thread_id and pending_topic_id and (route.connection_id or store is not None):
+                await self._record_thread_alias(parsed.chat_id, pending_topic_id, thread_id, parsed.sender_id, route.connection_id, route.owner_user_id)
+            return replace(default, topic_id=pending_topic_id, from_pending=True, clarification_card_id=self._non_empty_str(attempt.pending.get("card_message_id")))
+
         if attempt.pending is None:
             root_id = self._non_empty_str(parsed.root_id)
-            if self._haier_crm_enabled:
-                ordered_raw = (parsed.feishu_thread_id, root_id, parsed.parent_id)
-            else:
-                message_ids = (parsed.parent_id, root_id) if route.connection_id and parsed.msg_type == InboundMessageType.CHAT else (root_id, parsed.parent_id)
-                ordered_raw = (*message_ids, parsed.feishu_thread_id)
+            message_ids = (parsed.parent_id, root_id) if route.connection_id and parsed.msg_type == InboundMessageType.CHAT else (root_id, parsed.parent_id)
+            ordered_raw = (*message_ids, parsed.feishu_thread_id)
             candidates: list[str] = []
             for item in ordered_raw:
                 if item and item not in candidates:
                     candidates.append(item)
-            if self._haier_crm_enabled and candidates:
-                for linked in self._lookup_reply_thread_anchors(parsed.chat_id, *candidates):
-                    if linked not in candidates:
-                        candidates.append(linked)
             if candidates:
                 stored = await self._first_stored_topic(store, route, candidates)
                 if stored:
@@ -2826,7 +2982,7 @@ class FeishuChannel(Channel):
                     return replace(default, topic_id=stored, from_stored_mapping=True)
             if parsed.msg_type != InboundMessageType.CHAT:
                 return default
-            if not self._haier_crm_enabled and self._card_interaction_enabled and parsed.chat_type == "p2p" and not candidates:
+            if self._card_interaction_enabled and parsed.chat_type == "p2p" and not candidates:
                 return default
             reply_to_ids = [parsed.parent_id] if self._card_interaction_enabled and parsed.parent_id else None
             pending = self._consume_pending_clarification(parsed.chat_id, parsed.sender_id, reply_to_ids=reply_to_ids, connection_id=route.connection_id, owner_user_id=route.owner_user_id)
@@ -3301,7 +3457,7 @@ class FeishuChannel(Channel):
             parsed.msg_id,
             build_file_shield_card(),
             raw_card_content=True,
-            reply_in_thread=bool(parsed.chat_type and parsed.chat_type != "p2p"),
+            reply_in_thread=False,
         )
 
     async def _handle_plaintext_token_blocked(self, parsed: _ParsedMessage) -> None:
@@ -3310,7 +3466,7 @@ class FeishuChannel(Channel):
             parsed.msg_id,
             build_plaintext_token_warning_card(),
             raw_card_content=True,
-            reply_in_thread=bool(parsed.chat_type and parsed.chat_type != "p2p"),
+            reply_in_thread=False,
         )
         await self._send_haier_auth_challenge(
             sender_open_id=parsed.sender_id,
@@ -3322,15 +3478,16 @@ class FeishuChannel(Channel):
         )
 
     async def _handle_haier_local_command(self, command: str, parsed: _ParsedMessage, *, pre_revoked: bool | None = None) -> None:
-        """在飞书通道层直接响应海尔专属指令（拦截 `/new` 引导创建新话题，并处理 `/auth`、`/logout`、`/status`、`/help`）。"""
+        """在飞书通道层直接响应海尔专属指令（处理 `/new` 开启新的探讨，以及 `/auth`、`/logout`、`/status`、`/compact`、`/help`）。"""
         topic_id = self._default_topic_id(parsed)
 
         if command == "new":
-            await self._reply_card(
-                parsed.msg_id,
-                build_topic_per_session_guidance_card(),
-                raw_card_content=True,
-                reply_in_thread=True,
+            await self._reset_haier_chat_session(
+                chat_id=parsed.chat_id,
+                operator_open_id=parsed.sender_id,
+                chat_type=parsed.chat_type,
+                source_message_id=parsed.msg_id,
+                from_card_button=False,
             )
             return
 
@@ -3355,7 +3512,7 @@ class FeishuChannel(Channel):
                 parsed.msg_id,
                 build_logout_card(revoked=revoked),
                 raw_card_content=True,
-                reply_in_thread=True,
+                reply_in_thread=False,
             )
             return
 
@@ -3391,7 +3548,7 @@ class FeishuChannel(Channel):
                     topic_id=topic_id,
                 ),
                 raw_card_content=True,
-                reply_in_thread=True,
+                reply_in_thread=False,
             )
             return
 
@@ -3422,7 +3579,7 @@ class FeishuChannel(Channel):
                     parsed.msg_id,
                     build_compact_result_card(status="no_thread", thread_id=None),
                     raw_card_content=True,
-                    reply_in_thread=True,
+                    reply_in_thread=False,
                 )
                 return
 
@@ -3457,7 +3614,7 @@ class FeishuChannel(Channel):
                 async with httpx.AsyncClient(trust_env=control_plane_trust_env(gw_url), timeout=45.0) as http:
                     resp = await http.post(
                         f"{gw_url}/api/threads/{quote(thread_id, safe='')}/compact",
-                        json={"force": True},
+                        json={"force": True, "deterministic_fallback": True},
                         headers=req_headers,
                     )
                 if resp.status_code == 200:
@@ -3477,13 +3634,13 @@ class FeishuChannel(Channel):
                 elif resp.status_code == 409:
                     compact_card_payload = build_compact_result_card(status="busy", thread_id=thread_id)
             except Exception:
-                logger.warning("[Feishu] 触发网关话题手动压缩失败，降级依赖运行时四级自动压缩: thread_id=%s", thread_id, exc_info=True)
+                logger.warning("[Feishu] 触发网关会话手动压缩失败，降级依赖运行时四级自动压缩: thread_id=%s", thread_id, exc_info=True)
 
             await self._reply_card(
                 parsed.msg_id,
                 compact_card_payload,
                 raw_card_content=True,
-                reply_in_thread=True,
+                reply_in_thread=False,
             )
             return
 
@@ -3496,7 +3653,7 @@ class FeishuChannel(Channel):
                     topic_id=topic_id,
                 ),
                 raw_card_content=True,
-                reply_in_thread=True,
+                reply_in_thread=False,
             )
 
     async def _attach_connection_identity(self, inbound: InboundMessage) -> InboundMessage:
@@ -3845,7 +4002,7 @@ class FeishuChannel(Channel):
 
             if self._haier_crm_enabled:
                 haier_cmd = classify_haier_feishu_command(text)
-                if haier_cmd in {"new", "auth", "logout", "status", "help"}:
+                if haier_cmd in {"new", "auth", "logout", "status", "compact", "help"}:
                     pre_revoked: bool | None = None
                     if haier_cmd == "logout":
                         vault = haier_get_token_vault()

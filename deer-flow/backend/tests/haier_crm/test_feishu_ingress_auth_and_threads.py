@@ -184,7 +184,7 @@ class TestPlaintextTokenGuard:
 
 
 class TestStrictGroupMentionAndThreadPerOpportunity:
-    """验证群聊严格 @机器人 过滤、reply_in_thread=True 话题回复、同话题共享上下文与个人凭证隔离。"""
+    """验证群聊严格 @机器人 过滤、无子话题群内平铺回复（reply_in_thread=False）、群组共享历史会话记忆、底部「开启新的探讨」按钮与个人凭证隔离。"""
 
     @pytest.mark.asyncio
     async def test_group_messages_without_bot_mention_are_strictly_ignored(self, tmp_path: Path, monkeypatch):
@@ -236,12 +236,12 @@ class TestStrictGroupMentionAndThreadPerOpportunity:
             assert "SJ2026098812" in p2p_inbounds[0].text
 
     @pytest.mark.asyncio
-    async def test_pure_topic_per_session_across_standard_groups_topic_groups_and_p2p(
+    async def test_group_shared_memory_without_topics_and_bottom_new_discussion_button_resets_session(
         self,
         tmp_path: Path,
         monkeypatch,
     ):
-        """验证纯「一话题一会话」模型：不同话题严格隔离会话 ID，同话题多人共享商机上下文且个人凭证严格隔离。"""
+        """验证不再采用飞书子话题：群组内有 @询问时基于当前询问与群组历史会话记忆直接回答，返回消息底部带「开启新的探讨」按钮且点击后开启全新会话。"""
         from app.haier_crm import get_token_vault
 
         vault = get_token_vault()
@@ -249,11 +249,11 @@ class TestStrictGroupMentionAndThreadPerOpportunity:
         vault.put("ou_vp_zhang", make_test_jwt(sub="H_VP_ZHANG"))
 
         async with create_feishu_harness(tmp_path, monkeypatch, bot_open_id="ou_haier_bot") as harness:
-            # ── 场景 A：普通群聊顶层 @机器人 开启话题 1（reply_in_thread=True） ──
+            # ── 1. 群内首次 @机器人 询问：topic_id=None，直接在群聊内回复（不开启飞书子话题 reply_in_thread!=True） ──
             await harness.deliver_message(
                 make_feishu_message_event(
                     chat_id="oc_group_sales",
-                    msg_id="om_root_opp_1",
+                    msg_id="om_grp_q1",
                     sender_open_id="ou_am_wang",
                     chat_type="group",
                     content={"text": "@_user_1 分析商机 SJ2026001"},
@@ -263,43 +263,59 @@ class TestStrictGroupMentionAndThreadPerOpportunity:
             inbounds_1 = harness.drain_inbound_messages()
             assert len(inbounds_1) == 1
             msg_opp_1 = inbounds_1[0]
-            assert msg_opp_1.topic_id == "om_root_opp_1"
+            assert msg_opp_1.topic_id is None
             assert msg_opp_1.user_id == "ou_am_wang"
 
-            # 群聊回复必须开启 reply_in_thread=True，自动创建独立飞书话题
             assert harness.client.replied_messages, "应当在群聊中发送进度回复卡片"
             assert all(
-                r["reply_in_thread"] is True
+                not r["reply_in_thread"]
                 for r in harness.client.replied_messages
-                if r["target_message_id"] == "om_root_opp_1"
-            ), f"话题回复必须设置 reply_in_thread=True! 实际结果: {harness.client.replied_messages}"
+                if r["target_message_id"] == "om_grp_q1"
+            ), f"不再采用飞书话题，群聊回复不得设置 reply_in_thread=True! 实际结果: {harness.client.replied_messages}"
 
+            # 绑定当前群组的活跃会话记忆 df_thread_group_001，并输出首轮回答卡片
             await harness.store.set_thread_id(
                 "feishu",
                 "oc_group_sales",
-                "df_thread_opp_001",
-                topic_id=msg_opp_1.topic_id,
+                "df_thread_group_001",
+                topic_id=None,
                 user_id="ou_am_wang",
             )
             await harness.channel.send(
                 OutboundMessage(
                     channel_name="feishu",
                     chat_id="oc_group_sales",
-                    thread_id="df_thread_opp_001",
-                    text="### 1. 战略客户基本面画像\n\n> **口径说明：** 以上商机数据均来自政企CRM-MCP（数据快照 2026-12-14）。",
+                    thread_id="df_thread_group_001",
+                    text="### 1. 战略客户基本面画像\n\n> **口径说明：** 以上商机数据均来自政企CRM-MCP（数据快照 2026-12-15）。",
                     is_final=True,
-                    thread_ts="om_root_opp_1",
+                    thread_ts="om_grp_q1",
                     metadata=dict(msg_opp_1.metadata),
                 )
             )
 
-            # 同话题多用户交互：领导张总在话题 1 内追问 -> 共享 df_thread_opp_001，发言人身份保持 ou_vp_zhang
+            # 校验返回的终版卡片底部必须包含「开启新的探讨」按钮
+            latest_card = (
+                harness.client.patched_messages[-1]["content"]
+                if harness.client.patched_messages
+                else harness.client.replied_messages[-1]["content"]
+            )
+            all_nodes = _walk_card_elements(latest_card)
+            new_disc_btns = [
+                n
+                for n in all_nodes
+                if n.get("tag") == "button"
+                and (n.get("text") or {}).get("content") == "开启新的探讨"
+            ]
+            assert len(new_disc_btns) == 1, f"返回信息底部必须添加『开启新的探讨』按钮: {latest_card}"
+            new_disc_payload = _extract_button_callback_value(new_disc_btns[0])
+            assert new_disc_payload.get("action") == "new_opportunity_session"
+            assert new_disc_payload.get("chat_id") == "oc_group_sales"
+
+            # ── 2. 同一群组中任何新的顶层 @询问（无需进话题）均自动命中该群组历史会话记忆 df_thread_group_001 ──
             await harness.deliver_message(
                 make_feishu_message_event(
                     chat_id="oc_group_sales",
-                    msg_id="om_vp_followup_1",
-                    root_id="om_root_opp_1",
-                    parent_id="om_root_opp_1",
+                    msg_id="om_vp_top_followup",
                     sender_open_id="ou_vp_zhang",
                     chat_type="group",
                     content={"text": "@_user_1 细化一下高层拜访资源建议"},
@@ -309,17 +325,33 @@ class TestStrictGroupMentionAndThreadPerOpportunity:
             inbounds_2 = harness.drain_inbound_messages()
             assert len(inbounds_2) == 1
             msg_followup = inbounds_2[0]
-            resolved_df_thread = await lookup_thread_id(msg_followup, repo=None, store=harness.store)
-            assert resolved_df_thread == "df_thread_opp_001"
+            assert msg_followup.topic_id is None
+            assert await lookup_thread_id(msg_followup, repo=None, store=harness.store) == "df_thread_group_001"
             assert msg_followup.user_id == "ou_vp_zhang"
 
-            # 同话题未认证同事小李追问 -> 仅向小李本人弹出专属认证卡，绝不借用他人凭证
+            # 引用群内前序消息 @机器人 追问同样共享群组历史会话记忆 df_thread_group_001
+            await harness.deliver_message(
+                make_feishu_message_event(
+                    chat_id="oc_group_sales",
+                    msg_id="om_am_quoted_followup",
+                    parent_id="om_grp_q1",
+                    root_id="om_grp_q1",
+                    sender_open_id="ou_am_wang",
+                    chat_type="group",
+                    content={"text": "@_user_1 补充核查近半年招投标风险"},
+                    mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
+                )
+            )
+            inbounds_quoted = harness.drain_inbound_messages()
+            assert len(inbounds_quoted) == 1
+            assert inbounds_quoted[0].topic_id is None
+            assert await lookup_thread_id(inbounds_quoted[0], repo=None, store=harness.store) == "df_thread_group_001"
+
+            # ── 3. 同群未认证同事小李 @机器人 -> 仅向小李本人弹出专属认证卡，绝不借用他人凭证 ──
             await harness.deliver_message(
                 make_feishu_message_event(
                     chat_id="oc_group_sales",
                     msg_id="om_li_unauth_1",
-                    root_id="om_root_opp_1",
-                    parent_id="om_root_opp_1",
                     sender_open_id="ou_unauth_li",
                     chat_type="group",
                     content={"text": "@_user_1 再查一下该客户最新在途商机"},
@@ -330,96 +362,62 @@ class TestStrictGroupMentionAndThreadPerOpportunity:
             ephemeral_sends = [r for r in harness.client.raw_requests if "/ephemeral/v1/send" in (r.get("uri") or "")]
             assert any((r.get("body") or {}).get("open_id") == "ou_unauth_li" for r in ephemeral_sends)
 
-            # 任意用户均可创建新话题：张总在群主界面顶层新建话题 2 -> 分配全新 topic_id
+            # ── 4. 另一个独立群组 oc_group_other 的会话与 oc_group_sales 天然隔离 ──
             await harness.deliver_message(
                 make_feishu_message_event(
-                    chat_id="oc_group_sales",
-                    msg_id="om_root_opp_2",
+                    chat_id="oc_group_other",
+                    msg_id="om_other_grp_1",
                     sender_open_id="ou_vp_zhang",
                     chat_type="group",
-                    content={"text": "@_user_1 分析浪潮集团商机"},
-                    mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
-                )
-            )
-            inbounds_4 = harness.drain_inbound_messages()
-            assert len(inbounds_4) == 1
-            assert inbounds_4[0].topic_id == "om_root_opp_2"
-            assert inbounds_4[0].topic_id != msg_opp_1.topic_id
-
-            # ── 场景 B：飞书话题群（feishu_thread_id = omt_xxx）多话题与多人交互 ──
-            await harness.deliver_message(
-                make_feishu_message_event(
-                    chat_id="oc_topic_grp",
-                    msg_id="om_tg_a1",
-                    thread_id="omt_topic_alpha",
-                    sender_open_id="ou_am_wang",
-                    chat_type="topic_group",
-                    content={"text": "@_user_1 分析海尔智家战略项目"},
-                    mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
-                )
-            )
-            tg_in_a1 = harness.drain_inbound_messages()
-            assert len(tg_in_a1) == 1
-            assert tg_in_a1[0].topic_id is not None
-            await harness.store.set_thread_id(
-                "feishu",
-                "oc_topic_grp",
-                "df_thread_tg_alpha",
-                topic_id=tg_in_a1[0].topic_id,
-                user_id="ou_am_wang",
-            )
-            await harness.channel.send(
-                OutboundMessage(
-                    channel_name="feishu",
-                    chat_id="oc_topic_grp",
-                    thread_id="df_thread_tg_alpha",
-                    text="话题 Alpha 初步报告",
-                    is_final=True,
-                    thread_ts="om_tg_a1",
-                    metadata=dict(tg_in_a1[0].metadata),
-                )
-            )
-
-            # 张总在同一飞书话题 omt_topic_alpha 内回复 -> 共享 df_thread_tg_alpha
-            await harness.deliver_message(
-                make_feishu_message_event(
-                    chat_id="oc_topic_grp",
-                    msg_id="om_tg_a2",
-                    root_id="om_tg_a1",
-                    thread_id="omt_topic_alpha",
-                    sender_open_id="ou_vp_zhang",
-                    chat_type="topic_group",
-                    content={"text": "@_user_1 补充竞争对手锁单风险评估"},
-                    mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
-                )
-            )
-            tg_in_a2 = harness.drain_inbound_messages()
-            assert len(tg_in_a2) == 1
-            assert await lookup_thread_id(tg_in_a2[0], repo=None, store=harness.store) == "df_thread_tg_alpha"
-            assert tg_in_a2[0].user_id == "ou_vp_zhang"
-
-            # 张总在同一话题群创建另一个新话题 omt_topic_beta -> 严格隔离为全新会话
-            await harness.deliver_message(
-                make_feishu_message_event(
-                    chat_id="oc_topic_grp",
-                    msg_id="om_tg_b1",
-                    thread_id="omt_topic_beta",
-                    sender_open_id="ou_vp_zhang",
-                    chat_type="topic_group",
                     content={"text": "@_user_1 分析中国移动政企集采商机"},
                     mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
                 )
             )
-            tg_in_b1 = harness.drain_inbound_messages()
-            assert len(tg_in_b1) == 1
-            assert tg_in_b1[0].topic_id != tg_in_a1[0].topic_id
-            assert await lookup_thread_id(tg_in_b1[0], repo=None, store=harness.store) != "df_thread_tg_alpha"
+            other_in = harness.drain_inbound_messages()
+            assert len(other_in) == 1
+            assert await lookup_thread_id(other_in[0], repo=None, store=harness.store) is None
 
-            # ── 场景 C：单聊（P2P）同样遵循一话题一会话（顶层新消息开启新话题，话题内回复延续该会话） ──
+            # ── 5. 点击返回卡片底部的「开启新的探讨」按钮 -> 立即解绑旧历史会话并发送新会话确认卡片 ──
+            before_created = len(harness.client.created_messages)
+            btn_resp = await harness.deliver_card_action(
+                make_feishu_card_action_event(
+                    operator_open_id="ou_vp_zhang",
+                    action_value=new_disc_payload,
+                    open_message_id=harness.client.replied_messages[0]["message_id"],
+                    open_chat_id="oc_group_sales",
+                )
+            )
+            assert btn_resp is not None
+            btn_toast = getattr(getattr(btn_resp, "toast", None), "content", "") or ""
+            assert "已开启新的探讨" in btn_toast
+
+            # 旧会话绑定已被清除，群内收到「✅ 已开启新的探讨」确认卡
+            assert await harness.store.get_thread_id("feishu", "oc_group_sales") is None
+            assert len(harness.client.created_messages) > before_created
+            confirm_raw = harness.client.created_messages[-1]["content_raw"]
+            assert "已开启新的探讨" in confirm_raw
+
+            # 再次在 oc_group_sales 群内 @机器人 提问 -> 不再命中旧 df_thread_group_001，将开启全新会话
             await harness.deliver_message(
                 make_feishu_message_event(
-                    chat_id="oc_p2p_topic",
-                    msg_id="om_p2p_t1",
+                    chat_id="oc_group_sales",
+                    msg_id="om_fresh_discussion_q1",
+                    sender_open_id="ou_vp_zhang",
+                    chat_type="group",
+                    content={"text": "@_user_1 分析浪潮集团数字化园区商机"},
+                    mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
+                )
+            )
+            fresh_in = harness.drain_inbound_messages()
+            assert len(fresh_in) == 1
+            assert fresh_in[0].topic_id is None
+            assert await lookup_thread_id(fresh_in[0], repo=None, store=harness.store) is None
+
+            # ── 6. 单聊（P2P）同样连续共享历史会话记忆，无需子话题 ──
+            await harness.deliver_message(
+                make_feishu_message_event(
+                    chat_id="oc_p2p_mem",
+                    msg_id="om_p2p_m1",
                     sender_open_id="ou_am_wang",
                     chat_type="p2p",
                     content={"text": "分析商机 SJ2026111"},
@@ -427,198 +425,26 @@ class TestStrictGroupMentionAndThreadPerOpportunity:
             )
             p2p_1 = harness.drain_inbound_messages()
             assert len(p2p_1) == 1
-            assert p2p_1[0].topic_id is not None
+            assert p2p_1[0].topic_id is None
             await harness.store.set_thread_id(
                 "feishu",
-                "oc_p2p_topic",
-                "df_p2p_topic_1",
-                topic_id=p2p_1[0].topic_id,
+                "oc_p2p_mem",
+                "df_p2p_active_1",
+                topic_id=None,
                 user_id="ou_am_wang",
             )
-
             await harness.deliver_message(
                 make_feishu_message_event(
-                    chat_id="oc_p2p_topic",
-                    msg_id="om_p2p_t2",
+                    chat_id="oc_p2p_mem",
+                    msg_id="om_p2p_m2",
                     sender_open_id="ou_am_wang",
                     chat_type="p2p",
-                    content={"text": "分析商机 SJ2026222"},
+                    content={"text": "继续追问该商机的预算与决策链"},
                 )
             )
             p2p_2 = harness.drain_inbound_messages()
             assert len(p2p_2) == 1
-            assert p2p_2[0].topic_id is not None
-            assert p2p_2[0].topic_id != p2p_1[0].topic_id
-
-            await harness.deliver_message(
-                make_feishu_message_event(
-                    chat_id="oc_p2p_topic",
-                    msg_id="om_p2p_t1_reply",
-                    root_id="om_p2p_t1",
-                    parent_id="om_p2p_t1",
-                    sender_open_id="ou_am_wang",
-                    chat_type="p2p",
-                    content={"text": "继续追问第一个商机的预算口径"},
-                )
-            )
-            p2p_1_reply = harness.drain_inbound_messages()
-            assert len(p2p_1_reply) == 1
-            assert await lookup_thread_id(p2p_1_reply[0], repo=None, store=harness.store) == "df_p2p_topic_1"
-
-    @pytest.mark.asyncio
-    async def test_topic_at_mention_continues_same_session_while_unmentioned_topic_messages_are_ignored(
-        self,
-        tmp_path: Path,
-        monkeypatch,
-    ):
-        """验证群聊与话题保持严格 @机器人 规则，且在同一话题中 @机器人 100% 属于同一会话追问（覆盖自动生成 omt_xxx、引用卡片与中途加入话题）。"""
-        from app.haier_crm import get_token_vault
-
-        vault = get_token_vault()
-        vault.put("ou_am_wang", make_test_jwt(sub="H_AM_WANG"))
-        vault.put("ou_vp_zhang", make_test_jwt(sub="H_VP_ZHANG"))
-
-        async with create_feishu_harness(tmp_path, monkeypatch, bot_open_id="ou_haier_bot") as harness:
-            # 1. 顶层消息首次 @机器人，飞书服务端通过 reply_in_thread=True 自动创建话题 omt_auto_om_top_opp_01
-            await harness.deliver_message(
-                make_feishu_message_event(
-                    chat_id="oc_group_sales",
-                    msg_id="om_top_opp_01",
-                    sender_open_id="ou_am_wang",
-                    chat_type="group",
-                    content={"text": "@_user_1 分析山东重工战略商机"},
-                    mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
-                )
-            )
-            first_turn = harness.drain_inbound_messages()
-            assert len(first_turn) == 1
-            assert first_turn[0].topic_id == "om_top_opp_01"
-            await harness.store.set_thread_id(
-                "feishu",
-                "oc_group_sales",
-                "df_thread_same_topic_01",
-                topic_id=first_turn[0].topic_id,
-                user_id="ou_am_wang",
-            )
-
-            # 2. 在该活跃话题内未 @机器人 的讨论（包括普通发言与仅 @同事）-> 严格忽略，零打扰
-            await harness.deliver_message(
-                make_feishu_message_event(
-                    chat_id="oc_group_sales",
-                    msg_id="om_topic_no_at_1",
-                    root_id="om_top_opp_01",
-                    thread_id="omt_auto_om_top_opp_01",
-                    sender_open_id="ou_vp_zhang",
-                    chat_type="group",
-                    content={"text": "这个项目我们内部先对齐一下报价方案"},
-                    mentions=[],
-                )
-            )
-            await harness.deliver_message(
-                make_feishu_message_event(
-                    chat_id="oc_group_sales",
-                    msg_id="om_topic_tag_human_only",
-                    root_id="om_top_opp_01",
-                    thread_id="omt_auto_om_top_opp_01",
-                    sender_open_id="ou_am_wang",
-                    chat_type="group",
-                    content={"text": "@_user_1 张总您看可以吗"},
-                    mentions=[{"key": "@_user_1", "open_id": "ou_vp_zhang"}],
-                )
-            )
-            assert harness.drain_inbound_messages() == []
-
-            # 3. 即使首轮终版报告尚未输出，在飞书右侧话题框内仅携带 thread_id=omt_auto_om_top_opp_01（无 root_id）@机器人 追问 -> 立即命中同一会话！
-            await harness.deliver_message(
-                make_feishu_message_event(
-                    chat_id="oc_group_sales",
-                    msg_id="om_topic_pane_at_1",
-                    root_id=None,
-                    parent_id=None,
-                    thread_id="omt_auto_om_top_opp_01",
-                    sender_open_id="ou_vp_zhang",
-                    chat_type="group",
-                    content={"text": "@_user_1 继续细化一下高层拜访与资源协同方案"},
-                    mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
-                )
-            )
-            second_turn = harness.drain_inbound_messages()
-            assert len(second_turn) == 1
-            assert second_turn[0].text == "继续细化一下高层拜访与资源协同方案"
-            assert second_turn[0].user_id == "ou_vp_zhang"
-            assert await lookup_thread_id(second_turn[0], repo=None, store=harness.store) == "df_thread_same_topic_01"
-
-            # 4. 首轮报告输出完毕后，直接引用机器人回复卡片（仅携带 parent_id=running_card_id）@机器人 追问 -> 同样命中同一会话！
-            await harness.channel.send(
-                OutboundMessage(
-                    channel_name="feishu",
-                    chat_id="oc_group_sales",
-                    thread_id="df_thread_same_topic_01",
-                    text="### 1. 战略客户基本面画像\n> **口径说明：** 来自政企CRM-MCP。",
-                    is_final=True,
-                    thread_ts="om_top_opp_01",
-                    metadata=dict(first_turn[0].metadata),
-                )
-            )
-            bot_card_id = harness.client.replied_messages[0]["message_id"]
-            await harness.deliver_message(
-                make_feishu_message_event(
-                    chat_id="oc_group_sales",
-                    msg_id="om_quote_card_at_2",
-                    root_id=None,
-                    parent_id=bot_card_id,
-                    thread_id=None,
-                    sender_open_id="ou_am_wang",
-                    chat_type="group",
-                    content={"text": "@_user_1 补充核查近半年招投标风险"},
-                    mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
-                )
-            )
-            third_turn = harness.drain_inbound_messages()
-            assert len(third_turn) == 1
-            assert third_turn[0].text == "补充核查近半年招投标风险"
-            assert await lookup_thread_id(third_turn[0], repo=None, store=harness.store) == "df_thread_same_topic_01"
-
-            # 5. 同事之间先开启了一个普通人类讨论话题（首条未 @机器人），中途多次在该话题内 @机器人 -> 全部归入同一个新商机会话！
-            await harness.deliver_message(
-                make_feishu_message_event(
-                    chat_id="oc_group_sales",
-                    msg_id="om_colleague_mid_at_1",
-                    root_id="om_colleague_human_root",
-                    parent_id="om_colleague_human_root",
-                    thread_id="omt_colleague_topic_88",
-                    sender_open_id="ou_am_wang",
-                    chat_type="group",
-                    content={"text": "@_user_1 帮我们查一下这家公司的中标记录"},
-                    mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
-                )
-            )
-            mid_turn_1 = harness.drain_inbound_messages()
-            assert len(mid_turn_1) == 1
-            assert mid_turn_1[0].topic_id == "omt_colleague_topic_88"
-            await harness.store.set_thread_id(
-                "feishu",
-                "oc_group_sales",
-                "df_thread_colleague_topic_88",
-                topic_id=mid_turn_1[0].topic_id,
-                user_id="ou_am_wang",
-            )
-            await harness.deliver_message(
-                make_feishu_message_event(
-                    chat_id="oc_group_sales",
-                    msg_id="om_colleague_mid_at_2",
-                    root_id="om_colleague_human_root",
-                    parent_id="om_colleague_mid_at_1",
-                    thread_id="omt_colleague_topic_88",
-                    sender_open_id="ou_vp_zhang",
-                    chat_type="group",
-                    content={"text": "@_user_1 再看看它的经营异常与裁判文书"},
-                    mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
-                )
-            )
-            mid_turn_2 = harness.drain_inbound_messages()
-            assert len(mid_turn_2) == 1
-            assert await lookup_thread_id(mid_turn_2[0], repo=None, store=harness.store) == "df_thread_colleague_topic_88"
+            assert await lookup_thread_id(p2p_2[0], repo=None, store=harness.store) == "df_p2p_active_1"
 
 
 class TestCard20AuthOpenButtonPrivacyWipeAndAutoResume:
@@ -863,6 +689,7 @@ class TestCard20AuthOpenButtonPrivacyWipeAndAutoResume:
             build_haier_final_card_content,
             build_help_card,
             build_logout_card,
+            build_new_session_started_card,
             build_plaintext_token_warning_card,
             build_status_card,
             build_topic_per_session_guidance_card,
@@ -900,6 +727,7 @@ class TestCard20AuthOpenButtonPrivacyWipeAndAutoResume:
             ("build_plaintext_token_warning_card", json.loads(build_plaintext_token_warning_card())),
             ("build_file_shield_card", json.loads(build_file_shield_card())),
             ("build_logout_card", json.loads(build_logout_card(revoked=True))),
+            ("build_new_session_started_card", json.loads(build_new_session_started_card(chat_type="group"))),
             ("build_topic_per_session_guidance_card", json.loads(build_topic_per_session_guidance_card())),
             (
                 "build_status_card",
@@ -1356,10 +1184,10 @@ class TestHaierIAMNativeIntegration:
 
 
 class TestCommandsButtonsAndHighRiskReportCards:
-    """验证 /auth、/logout、/status、/help、禁用 /new 新建会话指令、移除开启新商机按钮、高危红头卡片与 >24KB 分片。"""
+    """验证 /auth、/logout、/status、/help、「开启新的探讨」按钮与 /new 开启新会话、高危红头卡片与 >24KB 分片。"""
 
     @pytest.mark.asyncio
-    async def test_commands_and_disabled_new_session_guidance_in_pure_topic_mode(self, tmp_path: Path, monkeypatch):
+    async def test_commands_and_new_discussion_session_reset_via_command_and_button(self, tmp_path: Path, monkeypatch):
         from app.haier_crm import get_token_vault
 
         vault = get_token_vault()
@@ -1377,7 +1205,7 @@ class TestCommandsButtonsAndHighRiskReportCards:
             )
             assert any(c.get("schema") == "2.0" and '"password"' in json.dumps(c) for c in _all_sent_cards(harness.client))
 
-            # 2. 登录后执行 /status（严禁回显任何凭证字符，且不再包含开启新商机分析按钮）
+            # 2. 登录后执行 /status（严禁回显任何凭证字符，且无冗余按钮）
             vault.put("ou_cmd_user", secret_jwt)
             before_replies = len(harness.client.replied_messages) + len(harness.client.created_messages)
             await harness.deliver_message(
@@ -1398,12 +1226,10 @@ class TestCommandsButtonsAndHighRiskReportCards:
             assert secret_jwt not in latest_raw
             assert "eyJ" not in latest_raw
             assert any(kw in latest_raw for kw in ("已认证", "有效", "分钟", "状态"))
-            assert "new_opportunity_session" not in latest_raw
-            assert "开启新商机分析" not in latest_raw
             assert "status_open_auth_btn" not in latest_raw
             assert "status_logout_btn" not in latest_raw
 
-            # 3. /help 返回「一话题一会话」使用说明，且不包含底部冗余按钮
+            # 3. /help 返回群组共享会话记忆与「开启新的探讨」使用说明
             harness.drain_inbound_messages()
             before_help = len(harness.client.replied_messages) + len(harness.client.created_messages)
             await harness.deliver_message(
@@ -1417,9 +1243,8 @@ class TestCommandsButtonsAndHighRiskReportCards:
             after_help = len(harness.client.replied_messages) + len(harness.client.created_messages)
             assert after_help > before_help
             help_raw = harness.client.replied_messages[-1]["content_raw"]
-            assert "话题" in help_raw
-            assert "new_opportunity_session" not in help_raw
-            assert "开启新商机分析" not in help_raw
+            assert "开启新的探讨" in help_raw
+            assert "历史记忆" in help_raw or "历史会话记忆" in help_raw
             assert "help_open_auth_btn" not in help_raw
 
             # 4. /logout 瞬时擦除个人内存凭证
@@ -1444,56 +1269,56 @@ class TestCommandsButtonsAndHighRiskReportCards:
             )
             assert vault.get_secret("ou_cmd_user") is None
 
-            # 6. 纯「一话题一会话」模式下：/new、/reset、新建会话、新商机 均不得重置/换绑现有会话，而是返回创建新话题引导卡
-            await harness.store.set_thread_id(
-                "feishu",
-                "oc_group_no_new",
-                "df_pinned_topic_thread_99",
-                topic_id="om_existing_topic_99",
-                user_id="ou_cmd_user",
-            )
-            for legacy_new_cmd in ("/new", "/reset", "新建会话", "新商机"):
+            # 6. 群组共享会话模式下：发送 /new、/reset、新建会话、开启新的探讨 均立即重置该群组旧会话绑定并返回「已开启新的探讨」确认卡
+            for new_cmd in ("/new", "/reset", "新建会话", "开启新的探讨"):
+                await harness.store.set_thread_id(
+                    "feishu",
+                    "oc_group_reset_test",
+                    "df_active_group_thread_99",
+                    topic_id=None,
+                    user_id="ou_cmd_user",
+                )
                 before_cnt = len(harness.client.replied_messages)
                 await harness.deliver_message(
                     make_feishu_message_event(
-                        chat_id="oc_group_no_new",
-                        root_id="om_existing_topic_99",
+                        chat_id="oc_group_reset_test",
                         sender_open_id="ou_cmd_user",
                         chat_type="group",
-                        content={"text": f"@_user_1 {legacy_new_cmd}"},
+                        content={"text": f"@_user_1 {new_cmd}"},
                         mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
                     )
                 )
-                # 严禁向 ChannelManager 发布 /new 指令，也严禁篡改既有话题的 thread_id 绑定
-                assert harness.drain_inbound_messages() == [], f"指令 {legacy_new_cmd} 不得进入 ChannelManager 重置会话"
-                assert (
-                    await harness.store.get_thread_id("feishu", "oc_group_no_new", topic_id="om_existing_topic_99")
-                    == "df_pinned_topic_thread_99"
-                )
+                assert await harness.store.get_thread_id("feishu", "oc_group_reset_test") is None
                 assert len(harness.client.replied_messages) > before_cnt
-                guidance_raw = harness.client.replied_messages[-1]["content_raw"]
-                assert "一话题一会话" in guidance_raw
-                assert "话题" in guidance_raw
+                last_reply = harness.client.replied_messages[-1]
+                assert not last_reply["reply_in_thread"]
+                assert "已开启新的探讨" in last_reply["content_raw"]
 
-            # 7. 若收到历史遗留卡片的 new_opportunity_session 按钮点击，同样不重置会话并 Toast 提示创建新话题
-            legacy_btn_resp = await harness.deliver_card_action(
+            # 7. 点击返回卡片底部的「开启新的探讨」按钮 (new_opportunity_session) 同样立即清空旧会话绑定并发送新探讨确认卡
+            await harness.store.set_thread_id(
+                "feishu",
+                "oc_group_reset_test",
+                "df_active_group_thread_100",
+                topic_id=None,
+                user_id="ou_cmd_user",
+            )
+            before_created = len(harness.client.created_messages)
+            btn_resp = await harness.deliver_card_action(
                 make_feishu_card_action_event(
                     operator_open_id="ou_cmd_user",
-                    action_value={"action": "new_opportunity_session", "chat_id": "oc_group_no_new", "topic_id": "om_existing_topic_99"},
-                    open_chat_id="oc_group_no_new",
+                    action_value={"action": "new_opportunity_session", "chat_id": "oc_group_reset_test", "chat_type": "group"},
+                    open_chat_id="oc_group_reset_test",
                 )
             )
-            assert harness.drain_inbound_messages() == []
-            assert (
-                await harness.store.get_thread_id("feishu", "oc_group_no_new", topic_id="om_existing_topic_99")
-                == "df_pinned_topic_thread_99"
-            )
-            legacy_toast = getattr(getattr(legacy_btn_resp, "toast", None), "content", "") or ""
-            assert "话题" in legacy_toast
+            assert await harness.store.get_thread_id("feishu", "oc_group_reset_test") is None
+            btn_toast = getattr(getattr(btn_resp, "toast", None), "content", "") or ""
+            assert "已开启新的探讨" in btn_toast
+            assert len(harness.client.created_messages) > before_created
+            assert "已开启新的探讨" in harness.client.created_messages[-1]["content_raw"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("high_risk_signal", ["竞品已锁单", "关键决策人离职", "预算取消"])
-    async def test_high_risk_report_switches_card_header_to_red_and_attaches_only_auth_logout_buttons(
+    async def test_high_risk_report_switches_card_header_to_red_and_attaches_new_discussion_button(
         self,
         tmp_path: Path,
         monkeypatch,
@@ -1518,6 +1343,7 @@ class TestCommandsButtonsAndHighRiskReportCards:
             )
 
             assert harness.client.replied_messages
+            assert not harness.client.replied_messages[-1]["reply_in_thread"]
             card_json = harness.client.replied_messages[-1]["content"]
             assert isinstance(card_json, dict)
             header = card_json.get("header") or {}
@@ -1527,8 +1353,8 @@ class TestCommandsButtonsAndHighRiskReportCards:
             assert "口径说明：" in raw_card_str
             assert "open_haier_auth" not in raw_card_str
             assert "logout_haier_token" not in raw_card_str
-            assert "new_opportunity_session" not in raw_card_str
-            assert "开启新商机分析" not in raw_card_str
+            assert "new_opportunity_session" in raw_card_str
+            assert "开启新的探讨" in raw_card_str
 
     @pytest.mark.asyncio
     async def test_normal_report_uses_non_red_header_and_oversized_report_preserves_koujing_blocks(
@@ -1585,6 +1411,7 @@ class TestCommandsButtonsAndHighRiskReportCards:
                 assert len(r["content_raw"].encode("utf-8")) <= 30 * 1024
             for marker in ("模块一内部数据", "模块二外部标讯", "模块三人事信息", "模块四含推断成分"):
                 assert marker in combined_cards_raw
+            assert "开启新的探讨" in harness.client.replied_messages[-1]["content_raw"]
 
 
 class TestSimplifiedChineseComplianceAndGatewayIntegration:
@@ -1616,9 +1443,9 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
             trad_matches = _STRICT_TRADITIONAL_ONLY_RE.findall(text)
             assert not trad_matches, f"文件 {fpath} 中发现繁体中文字符 {sorted(set(trad_matches))}，必须 100% 使用简体中文！"
 
-        # 校验 README.md 与 docs/architecture.md 已同步更新为纯「一话题一会话」设计
-        assert "一话题一会话" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        assert "一话题一会话" in (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+        # 校验 README.md 与 docs/architecture.md 已同步更新为群组共享会话记忆与底部「开启新的探讨」按钮设计
+        assert "开启新的探讨" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        assert "开启新的探讨" in (REPO_ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
         assert "feishu-bot-setup-guide.md" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
 
         # 同时抽样渲染飞书认证卡、帮助卡与文件屏蔽提示，校验交互文案均为简体中文且无繁体字

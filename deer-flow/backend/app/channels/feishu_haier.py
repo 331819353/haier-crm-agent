@@ -11,11 +11,12 @@
 2. 本地上传文件严格屏蔽（`LocalFileShield`，`SKILL.md` 数据规则第 5 条）：
    - 一律拦截 `file` / `image` / `media` / `audio` / `sticker` / `folder` 消息及纯附件富文本 `post`，直接回复合规提示卡片，绝不下载任何字节流落盘。
    - 对图文混排 `post` 消息自动剥离内嵌 `img` / `file` / `media` 节点与顶层 `files` 附件，仅提取干净查询文本送入 DeerFlow。
-3. 纯「一话题一会话」（Topic-per-Session）与报告卡片润色：
-   - 每一个飞书话题对应一个独立商机分析会话，每个用户均可创建新话题发起新会话，同一话题下支持多用户协同交互（个人凭证严格按发言人隔离且仅本人可见），不再支持通过指令或按钮新建/重置会话。
+3. 群组共享会话记忆（无子话题平铺对话）与报告卡片润色：
+   - 不再拆分飞书子话题（`reply_in_thread=False`），同一个飞书群组（或单聊）共享当前活跃探讨会话记忆：当群内有 `@机器人` 询问时，直接基于当前询问与群组历史会话记忆在群内回答（个人凭证仍严格按当前发言人 `sender_open_id` 隔离且仅本人可见）。
+   - 每条返回回答卡片底部均附带 `开启新的探讨` 按钮（亦支持 `@机器人 /new` 或 `@机器人 开启新的探讨` 指令），点击即可一键隔离旧记忆、开启全新的探讨会话。
    - 群聊（`chat_type != "p2p"`）强制校验 `@机器人` 提及（忽略 `@所有人` 广播）。
    - 命中高危信号（`竞品已锁单` / `关键决策人离职` / `预算取消` / `高危`）时自动将报告卡片头部切换为红色警示模板（`template="red"`）。
-   - 超 24KB 长报告多卡片分片时保护 `> **口径说明：**` 引用块完整不断裂，并在末尾附带 `[🔐 点击进行海尔认证（仅本人可见）]` 与 `[🔒 注销凭证]` 按钮。
+   - 超 24KB 长报告多卡片分片时保护 `> **口径说明：**` 引用块完整不断裂，并在返回消息末尾卡片底部附带 `开启新的探讨` 按钮。
 """
 
 from __future__ import annotations
@@ -836,7 +837,7 @@ def build_dm_fallback_notice_card(
             "tag": "markdown",
             "content": (
                 "为确保您的海尔单点登录凭证**仅您本人可见**，系统已通过**飞书私聊**向您推送专属加密认证卡片（群内其他成员完全不可见）。\n\n"
-                "完成授权提交后，您的商机分析请求将**自动在本话题继续执行**。群内其他成员如需协同追问，也可随时点击下方按钮获取各自的专属认证卡片："
+                "完成授权提交后，您的商机分析请求将**自动在当前会话继续执行**。群内其他成员如需协同追问，也可随时点击下方按钮获取各自的专属认证卡片："
             ),
         },
         {"tag": "hr"},
@@ -941,32 +942,46 @@ def build_logout_card(*, revoked: bool) -> str:
     return json.dumps(card, ensure_ascii=False)
 
 
-TOPIC_PER_SESSION_GUIDANCE_TEXT = (
-    "💡 当前采用「一话题一会话」模式，已不再支持通过指令新建会话。"
-    "请直接创建新话题并 @机器人（或发送新的顶层消息自动开启新话题）来发起新的商机分析会话；"
-    "在同一话题下继续 @机器人 即属于在同一会话中进行多轮协同追问。"
+NEW_DISCUSSION_BUTTON_TEXT = "开启新的探讨"
+NEW_SESSION_STARTED_TEXT = (
+    "当前已开启全新的探讨会话（历史会话记忆已隔离重置）。\n\n"
+    "- **直接提问**：请直接在群组中 `@机器人`（单聊可直接输入）发送 **商机ID**、**客户名称** 或探讨问题。\n"
+    "- **连续记忆追问**：在同一探讨会话中，继续 `@机器人` 提问将自动结合当前询问与历史会话记忆作答；如需切换新主题，点击回复消息底部的 **「开启新的探讨」** 按钮即可开启新会话。"
 )
+TOPIC_PER_SESSION_GUIDANCE_TEXT = NEW_SESSION_STARTED_TEXT
 
 
-def build_topic_per_session_guidance_card() -> str:
-    """当用户输入 `/new`、`/reset` 或 `新建会话` 时返回的纯「一话题一会话」创建话题引导卡（Card Schema 2.0）。"""
+def build_new_session_started_card(*, chat_type: str | None = None) -> str:
+    """当用户点击底部「开启新的探讨」按钮或发送 `/new` / `开启新的探讨` 指令时返回的新会话确认卡片（Card Schema 2.0）。"""
+    is_p2p = isinstance(chat_type, str) and chat_type.strip().lower() == "p2p"
+    scope_label = "当前私聊" if is_p2p else "当前群组"
+    ask_hint = "直接发送 **商机ID**、**客户名称** 或探讨问题" if is_p2p else "在群内 `@机器人` 发送 **商机ID**、**客户名称** 或探讨问题"
     card = {
         "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
-            "template": "wathet",
-            "title": {"tag": "plain_text", "content": "💡 当前采用「一话题一会话」模式"},
+            "template": "green",
+            "title": {"tag": "plain_text", "content": "✅ 已开启新的探讨"},
         },
         "body": {
             "elements": [
                 {
                     "tag": "markdown",
-                    "content": TOPIC_PER_SESSION_GUIDANCE_TEXT,
+                    "content": (
+                        f"**{scope_label}已开启全新的探讨会话**（上一段历史会话记忆已隔离重置）。\n\n"
+                        f"- **发起新探讨**：请{ask_hint}，系统将基于全新上下文为您研判解答。\n"
+                        "- **多轮记忆协同**：后续提问会自动结合本轮探讨的历史会话记忆连续回答；随时点击回复消息底部的 **「开启新的探讨」** 按钮即可再次开启新会话。"
+                    ),
                 }
             ]
         },
     }
     return json.dumps(card, ensure_ascii=False)
+
+
+def build_topic_per_session_guidance_card() -> str:
+    """向后兼容别名：返回开启新探讨会话确认卡（Card Schema 2.0）。"""
+    return build_new_session_started_card()
 
 
 def build_status_card(
@@ -975,10 +990,10 @@ def build_status_card(
     thread_id: str | None,
     chat_id: str,
     chat_type: str | None,
-    topic_id: str | None,
+    topic_id: str | None = None,
 ) -> str:
-    """完全脱敏的当前话题会话与个人海尔 CRM 凭证状态卡片（Card Schema 2.0，绝不回显任何凭证字符）。"""
-    del chat_id, chat_type
+    """完全脱敏的当前群组/单聊活跃会话与个人海尔 CRM 凭证状态卡片（Card Schema 2.0，绝不回显任何凭证字符）。"""
+    del chat_id, topic_id
     authenticated = bool(vault_status and vault_status.get("authenticated"))
     remaining_sec = int(vault_status.get("remaining_seconds", 0)) if isinstance(vault_status, dict) else 0
     remaining_min = max(1, remaining_sec // 60) if authenticated and remaining_sec > 0 else 0
@@ -988,16 +1003,20 @@ def build_status_card(
         if authenticated
         else "⚪ **未认证**（发送 `/auth` 即可开启仅本人可见的专属安全认证）"
     )
-    mode_line = "纯「一话题一会话」（每个话题为一个独立会话，在同一话题内 `@机器人` 即延续该会话多轮追问，个人凭证严隔离）"
-    topic_line = f"`{topic_id}`" if topic_id else "当前顶层新话题"
-    thread_line = f"`{thread_id}`" if thread_id else "待首条商机提问时自动绑定当前话题"
+    is_p2p = isinstance(chat_type, str) and chat_type.strip().lower() == "p2p"
+    mode_line = (
+        "单聊连续会话记忆（基于当前询问与历史会话记忆回答，点击回复底部「开启新的探讨」即可开启新会话）"
+        if is_p2p
+        else "群组共享会话记忆（不再拆分子话题；群内 `@机器人` 自动基于当前询问与历史会话记忆回答，点击回复底部「开启新的探讨」即可开启新会话，个人凭证严隔离）"
+    )
+    thread_line = f"`{thread_id}`" if thread_id else "待下一条提问时自动初始化新会话"
 
     card = {
         "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {
             "template": "blue",
-            "title": {"tag": "plain_text", "content": "📌 战略商机助手话题会话与凭证状态"},
+            "title": {"tag": "plain_text", "content": "📌 战略商机助手会话与凭证状态"},
         },
         "body": {
             "elements": [
@@ -1005,9 +1024,8 @@ def build_status_card(
                     "tag": "markdown",
                     "content": (
                         f"- **个人 CRM 凭证状态**：{auth_line}\n"
-                        f"- **当前飞书话题标识**：{topic_line}\n"
-                        f"- **当前话题会话 ID**：{thread_line}\n"
-                        f"- **会话隔离模式**：{mode_line}"
+                        f"- **当前活跃会话 ID**：{thread_line}\n"
+                        f"- **会话协作模式**：{mode_line}"
                     ),
                 },
             ]
@@ -1020,9 +1038,9 @@ def build_help_card(
     *,
     chat_id: str,
     chat_type: str | None,
-    topic_id: str | None,
+    topic_id: str | None = None,
 ) -> str:
-    """海尔政企战略商机智能分析助手使用指南卡片（Card Schema 2.0，纯「一话题一会话」模式）。"""
+    """海尔政企战略商机智能分析助手使用指南卡片（Card Schema 2.0，群组共享会话记忆 + 底部「开启新的探讨」模式）。"""
     del chat_id, chat_type, topic_id
     card = {
         "schema": "2.0",
@@ -1036,16 +1054,18 @@ def build_help_card(
                 {
                     "tag": "markdown",
                     "content": (
-                        "**1. 纯「一话题一会话」协作机制**\n"
-                        "- **创建话题即新会话**：每一个飞书话题对应一个独立商机分析会话，**每个用户均可随时创建新话题**（话题群直接创建话题并 `@机器人`；普通群发送新的顶层消息并 `@机器人` 即自动开启新话题）。\n"
-                        "  - 示例：`分析商机 SJ2026001`\n"
-                        "  - 示例：`分析客户 山东重工集团`\n"
-                        "- **话题内 `@机器人` 同会话追问**：在同一个话题下继续 `@机器人` 提问，即属于在同一个商机会话中进行追问（支持多位成员协同研讨并共享该话题上下文）；分析新商机请直接创建新话题。\n\n"
+                        "**1. 群组共享会话记忆与「开启新的探讨」机制**\n"
+                        "- **群内 `@机器人` 直接作答（不拆分子话题）**：在群组中 `@机器人` 提问，机器人将直接在群聊内基于您的询问与当前会话历史记忆进行回答。\n"
+                        "  - 示例：`@机器人 分析商机 SJ2026001`\n"
+                        "  - 示例：`@机器人 分析客户 山东重工集团`\n"
+                        "- **多人连续记忆追问**：同一群组内多位成员继续 `@机器人` 提问时，自动共享当前活跃探讨会话的历史记忆（个人海尔 CRM 凭证严格按每位发言人独立隔离）。\n"
+                        "- **一键开启新会话**：每条返回消息底部均附带 **「开启新的探讨」** 按钮，点击该按钮（或发送 `/new`、`开启新的探讨`）即可隔离旧记忆、开启全新的探讨会话。\n\n"
                         "**2. 常用指令**\n"
+                        "- `/new`（或点击卡片底部 `开启新的探讨`、发送 `开启新的探讨` / `/reset` / `新建会话`）：开启全新的探讨会话\n"
                         "- `/auth`（或 `绑定凭证`、`更新Token`）：弹出仅本人可见的专属加密认证卡片\n"
                         "- `/logout`（或 `注销凭证`、`退出登录`）：立即从运行内存中擦除个人凭证\n"
-                        "- `/status`（或 `状态`）：查看个人凭证有效状态（脱敏）与当前话题会话信息\n"
-                        "- `/compact`（或 `压缩上下文`、`压缩会话`）：主动将当前话题早期历史消息压缩为摘要（系统亦已内置全自动四级上下文压缩护栏）\n"
+                        "- `/status`（或 `状态`）：查看个人凭证有效状态（脱敏）与当前活跃会话信息\n"
+                        "- `/compact`（或 `压缩上下文`、`压缩会话`）：主动将当前会话早期历史消息压缩为摘要（系统亦已内置全自动上下文压缩护栏）\n"
                         "- `/help`（或 `帮助`）：查看本帮助指南\n\n"
                         "**3. 安全与数据口径红线**\n"
                         "- **零落盘凭证与仅本人可见**：个人单点登录凭证仅驻留内存（默认有效 20 小时），群聊认证卡片严格仅本人可见，绝不写入磁盘、日志或大模型提示词；严禁在聊天框直接粘贴明文凭证。\n"
@@ -1065,41 +1085,41 @@ def build_compact_result_card(
     removed_count: int = 0,
     preserved_count: int = 0,
 ) -> str:
-    """构建飞书话题上下文压缩结果反馈卡片（Card Schema 2.0）。"""
+    """构建飞书会话上下文压缩结果反馈卡片（Card Schema 2.0）。"""
     safe_tid = f"`{haier_redact_sensitive_text(thread_id)}`" if thread_id else "尚未初始化"
     if status == "compacted":
         template = "green"
-        title = "✅ 当前话题历史上下文压缩完成"
+        title = "✅ 当前会话历史上下文压缩完成"
         body_md = (
-            f"- **当前话题会话 ID**：{safe_tid}\n"
+            f"- **当前活跃会话 ID**：{safe_tid}\n"
             f"- **压缩效果**：已将 **{removed_count}** 条早期历史消息提炼为结构化记忆摘要，并完整保留最近 **{preserved_count}** 条活跃上下文。\n"
-            "- **继续追问**：您与团队成员可在当前话题内继续 `@机器人` 深入追问，核心商机结论不会丢失。"
+            "- **继续追问**：您与团队成员可在当前群组内继续 `@机器人` 深入追问，核心商机结论不会丢失。"
         )
     elif status == "already_compact":
         template = "blue"
-        title = "ℹ️ 当前话题上下文已处于精简状态"
+        title = "ℹ️ 当前会话上下文已处于精简状态"
         body_md = (
-            f"- **当前话题会话 ID**：{safe_tid}\n"
-            "- **状态说明**：当前话题历史消息体量较小，无需额外压缩（系统已在每次模型调用边界自动守护上下文窗口余量）。"
+            f"- **当前活跃会话 ID**：{safe_tid}\n"
+            "- **状态说明**：当前会话历史消息体量较小，无需额外压缩（系统已在每次模型调用边界自动守护上下文窗口余量）。"
         )
     elif status == "busy":
         template = "orange"
-        title = "⏳ 当前话题正在执行研判任务"
+        title = "⏳ 当前会话正在执行研判任务"
         body_md = (
-            f"- **当前话题会话 ID**：{safe_tid}\n"
-            "- **状态说明**：当前话题有正在运行中的分析任务（运行期间四级自动上下文压缩已实时生效）；如需手动归档压缩，请待本轮报告输出完成后再执行 `/compact`。"
+            f"- **当前活跃会话 ID**：{safe_tid}\n"
+            "- **状态说明**：当前会话有正在运行中的分析任务（运行期间四级自动上下文压缩已实时生效）；如需手动归档压缩，请待本轮报告输出完成后再执行 `/compact`。"
         )
     elif status == "no_thread":
         template = "blue"
-        title = "ℹ️ 当前话题暂无历史对话记录"
+        title = "ℹ️ 当前暂无活跃历史对话记录"
         body_md = (
-            "- **状态说明**：当前话题尚未积累多轮历史记录，无需手动压缩；直接发送 **商机ID** 或 **客户名称** 即可开始研判（全流程已内置自动上下文压缩护栏）。"
+            "- **状态说明**：当前会话尚未积累多轮历史记录，无需手动压缩；直接发送 **商机ID** 或 **客户名称**（群聊请 `@机器人`）即可开始研判。"
         )
     else:
         template = "blue"
         title = "🛡️ 自动上下文压缩护栏已就绪"
         body_md = (
-            f"- **当前话题会话 ID**：{safe_tid}\n"
+            f"- **当前活跃会话 ID**：{safe_tid}\n"
             "- **状态说明**：暂未执行离线检查点归档，但运行时四级自动上下文压缩与窗口自愈重试图层已全程开启，可直接继续提问。"
         )
 
@@ -1823,8 +1843,8 @@ def _build_haier_footer_elements(
     execution_trace_summary: str | None = None,
     allow_containers: bool = True,
 ) -> list[dict[str, Any]]:
-    """构建终版研判报告底部的数据核验摘要面板（已按业务体验要求移除底部冗余的认证与注销按钮）。"""
-    del chat_id, chat_type, show_reauth_button
+    """构建返回消息底部的数据核验摘要面板与「开启新的探讨」按钮（用于一键开启全新会话）。"""
+    del show_reauth_button
     footer: list[dict[str, Any]] = []
     if isinstance(execution_trace_summary, str) and execution_trace_summary.strip():
         clean_trace = haier_redact_sensitive_text(execution_trace_summary.strip())
@@ -1835,6 +1855,25 @@ def _build_haier_footer_elements(
                 footer.append(build_v2_callout_panel(clean_trace, tone="grey"))
             else:
                 footer.append({"tag": "markdown", "content": f"<font color='grey'>{clean_trace}</font>"})
+
+    new_discussion_payload = {
+        "action": "new_opportunity_session",
+        "chat_id": chat_id,
+        "chat_type": chat_type or "group",
+    }
+    footer.append({"tag": "hr"})
+    footer.append(
+        build_v2_action_buttons_row(
+            [
+                _build_v2_callback_button(
+                    text=NEW_DISCUSSION_BUTTON_TEXT,
+                    payload=new_discussion_payload,
+                    button_type="primary",
+                    name="start_new_discussion_btn",
+                )
+            ]
+        )
+    )
     return footer
 
 
@@ -3045,22 +3084,22 @@ _EMPTY_TERMINAL_FALLBACK_RE = re.compile(
 
 _EXACT_SYSTEM_FALLBACK_MAP: dict[str, str] = {
     "New conversation started.": (
-        "✅ **已开启全新战略商机分析会话**（历史上下文已隔离重置）。\n\n"
-        "请直接发送 **商机ID** 或 **客户名称**（群聊中请 `@机器人`）开始研判。"
+        "✅ **已开启新的探讨**（历史会话记忆已隔离重置）。\n\n"
+        "请直接发送 **商机ID**、**客户名称** 或探讨问题（群聊中请 `@机器人`）开始新的探讨。"
     ),
     "An error occurred while processing your request. Please try again.": (
         "⚠️ **提示：处理您的商机研判请求时发生临时异常**（可能由模型网关或网络波动引起），"
-        "请稍后在当前话题内重试。"
+        "请稍后在当前会话内重试。"
     ),
     "This conversation is already processing another request. Please wait for it to finish and try again.": (
-        "⏳ **当前话题正在处理上一条商机研判请求**，请等待上一条分析完成后再继续追问"
-        "（如需分析其他商机，可直接创建新话题发起）。"
+        "⏳ **当前会话正在处理上一条商机研判请求**，请等待上一条分析完成后再继续追问"
+        "（如需切换新主题，可待本轮完成后点击底部「开启新的探讨」按钮）。"
     ),
     "This message is already being processed. Its answer will appear in this conversation in DeerFlow.": (
-        "⏳ **该商机研判请求已在处理中**，分析完成后报告将直接回复在当前飞书话题内，请稍候。"
+        "⏳ **该商机研判请求已在处理中**，分析完成后报告将直接回复在当前聊天窗口内，请稍候。"
     ),
     "(No response from agent)": (
-        "⚠️ **智能体本轮未返回有效文本内容**，请在当前话题内重试或补充具体 **商机ID** / **客户名称**。"
+        "⚠️ **智能体本轮未返回有效文本内容**，请在当前会话内重试或补充具体 **商机ID** / **客户名称**。"
     ),
 }
 
@@ -3079,7 +3118,7 @@ def localize_feishu_system_fallback_text(text: str) -> str:
         return exact_hit
 
     if stripped.startswith("Queued behind another request in this conversation."):
-        return "⏳ **当前话题已有研判任务执行中，您的追问已进入队列**，上一条任务完成后将自动开始处理。"
+        return "⏳ **当前会话已有研判任务执行中，您的追问已进入队列**，上一条任务完成后将自动开始处理。"
 
     if (
         "Your message was not processed — please send it again." in stripped
@@ -3087,7 +3126,7 @@ def localize_feishu_system_fallback_text(text: str) -> str:
     ):
         return (
             "⚠️ **提示：当前会话绑定的模型配置已自动校准重置，刚才的消息尚未执行**"
-            "——请在当前话题内重新发送一次您的商机分析请求。"
+            "——请在当前会话内重新发送一次您的商机分析请求。"
         )
 
     step_match = _STEP_LIMIT_FALLBACK_RE.search(text)
@@ -3098,8 +3137,8 @@ def localize_feishu_system_fallback_text(text: str) -> str:
         limit_clause = f"（步数上限={limit_val}）" if limit_val else ""
         zh_notice = (
             f"⚠️ **提示：本轮研判执行步数已达系统安全上限{limit_clause}，在完成全部内容前提前中止。**\n"
-            "请在当前话题内直接回复 **「继续输出剩余研判报告」**（群聊请 `@机器人`），"
-            "系统将基于当前话题已采集的数据无缝续写。"
+            "请在当前会话内直接回复 **「继续输出剩余研判报告」**（群聊请 `@机器人`），"
+            "系统将基于当前会话已采集的数据无缝续写。"
         )
         if created_val:
             safe_created = _sanitize_terminal_line(created_val, max_chars=160)
@@ -3111,7 +3150,7 @@ def localize_feishu_system_fallback_text(text: str) -> str:
         prefix = text[: empty_term_match.start()].rstrip()
         zh_empty = (
             "⚠️ **提示：已完成内部商机台账与公开情报采集，但大模型本轮未返回最终研判正文。**\n"
-            "请在当前话题内回复 **「请基于已采集数据生成完整四模块研判报告」**（群聊请 `@机器人`）或稍后重试。"
+            "请在当前会话内回复 **「请基于已采集数据生成完整四模块研判报告」**（群聊请 `@机器人`）或稍后重试。"
         )
         return f"{prefix}\n\n{zh_empty}" if prefix else zh_empty
 
@@ -3132,26 +3171,26 @@ def localize_feishu_system_fallback_text(text: str) -> str:
             )
         ):
             return (
-                "⚠️ **提示：当前话题单次请求上下文超出模型网关窗口限制。**\n"
-                "请在当前话题发送 `/compact`（或 `压缩上下文`）归档历史消息后重试，或创建新飞书话题开启全新商机研判。"
+                "⚠️ **提示：当前会话单次请求上下文超出模型网关窗口限制。**\n"
+                "请发送 `/compact`（或 `压缩上下文`）归档历史消息后重试，或点击底部 **「开启新的探讨」** 按钮开启全新会话。"
             )
         safe_snippet = _sanitize_terminal_line(raw_detail, max_chars=160)
         return (
-            "⚠️ **提示：调用海尔大模型网关时返回异常**，请稍后在当前话题内重试。"
+            "⚠️ **提示：调用海尔大模型网关时返回异常**，请稍后在当前会话内重试。"
             + (f"\n（网关摘要：`{safe_snippet}`）" if safe_snippet else "")
         )
 
     if stripped.startswith("The configured LLM provider "):
         if "circuit breaker" in stripped.casefold() or "unavailable" in stripped.casefold():
-            return "⚠️ **提示：大模型网关暂时繁忙或连接波动**，系统保护机制已触发，请稍候片刻后在当前话题重试。"
+            return "⚠️ **提示：大模型网关暂时繁忙或连接波动**，系统保护机制已触发，请稍候片刻后在当前会话重试。"
         if "throttling" in stripped.casefold() or "burst-rate" in stripped.casefold():
-            return "⚠️ **提示：大模型网关触发并发速率限制**，请稍候数秒后在当前话题重试。"
+            return "⚠️ **提示：大模型网关触发并发速率限制**，请稍候数秒后在当前会话重试。"
         if "empty response" in stripped.casefold():
-            return "⚠️ **提示：大模型网关本轮返回空响应**，请在当前话题内重新发送请求继续研判。"
+            return "⚠️ **提示：大模型网关本轮返回空响应**，请在当前会话内重新发送请求继续研判。"
         if "authentication" in stripped.casefold() or "quota" in stripped.casefold():
             return "⚠️ **提示：大模型网关密钥鉴权或配额受限**，请联系管理员检查服务端模型网关配置（`AI_API_KEY`）。"
 
     if stripped.startswith("The model's streaming response was interrupted"):
-        return "⚠️ **提示：大模型流式生成响应中途发生网络中断**，请在当前话题内重试。"
+        return "⚠️ **提示：大模型流式生成响应中途发生网络中断**，请在当前会话内重试。"
 
     return text

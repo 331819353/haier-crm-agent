@@ -8,6 +8,15 @@ from deerflow.agents.human_input import read_human_input_response
 from deerflow.utils.messages import UNTRUSTED_INPUT_KEY
 
 _SUMMARY_MESSAGE_NAME = "summary"
+_FRAMEWORK_INJECTED_HUMAN_MESSAGE_NAMES: frozenset[str] = frozenset(
+    {
+        _SUMMARY_MESSAGE_NAME,
+        "progress_hint",
+        "loop_warning",
+        "budget_warning",
+        "todo_reminder",
+    }
+)
 
 
 def is_genuine_user_message(message: object) -> bool:
@@ -18,7 +27,7 @@ def is_genuine_user_message(message: object) -> bool:
     """
     if not isinstance(message, HumanMessage):
         return False
-    if message.name == _SUMMARY_MESSAGE_NAME:
+    if message.name in _FRAMEWORK_INJECTED_HUMAN_MESSAGE_NAMES:
         return False
     if message.additional_kwargs.get("hide_from_ui") and read_human_input_response(message.additional_kwargs) is None:
         return False

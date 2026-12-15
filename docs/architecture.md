@@ -16,9 +16,9 @@
 2. **本地上传文件严格屏蔽（数据源屏蔽，Rule 5 & Step 0）**：
    - 事实依据严格限定为两类：**海尔政企 CRM `opportunity` MCP 内部台账**（唯一内部事实源，通过统一社会信用代码聚合客户名下全量商机）+ **五维外部网络公开情报**（政策、业务、人事、标讯、竞争）。
    - 飞书接入层、DeerFlow 网关层、Agent 提示词层三道防线联动，**一律拦截、剥离并忽略用户在飞书会话中发送或引用的任何本地文件、图片、音视频及富文本内嵌附件**。
-3. **纯「一话题一会话」多人协同不串台、个人凭证严隔离**：
-   - 全渠道（普通群聊、话题群、单聊）统一采用 **纯「一话题一会话」（Topic-per-Session）** 会话模型：**每一个话题即为一个独立新会话，每一个话题下支持多用户共同交互追问，每个用户均可随时创建新话题发起新商机分析，不再支持通过 `/new` 指令或按钮新建/重置会话**。
-   - 同一话题（`feishu_thread_id` / `root_id`）内领导与客户经理多轮协同追问共享该商机的 DeerFlow 分析上下文，但每次底层调用海尔 CRM MCP 时，**严格使用当前发言人自己的内存态 Token（认证卡片仅点击者本人可见）**，绝不跨用户借用凭证。
+3. **群组共享会话记忆（无子话题平铺对话）+「开启新的探讨」一键新会话 + 个人凭证严隔离**：
+   - 全渠道（飞书群组与单聊）不再采用飞书子话题拆分（`reply_in_thread=False`），统一采用 **群组共享会话记忆（Chat-Scoped Active Session）** 模型：**同一个群组内当有 `@机器人` 询问时，直接基于当前询问和历史会话记忆在群内回答，并在返回消息底部附带「开启新的探讨」按钮（及 `/new`、`开启新的探讨` 指令）用于一键开启全新会话**。
+   - 同一群组内领导与客户经理多轮 `@机器人` 协同追问共享当前活跃会话的 DeerFlow 分析记忆，但每次底层调用海尔 CRM MCP 时，**严格使用当前发言人自己的内存态 Token（认证卡片仅点击者本人可见）**，绝不跨用户借用凭证。
 4. **免公网 IP 开箱即用 + 企业级网关可扩展**：
    - 默认采用 `lark-oapi` **WebSocket 长连接（`lark.ws.Client`）** 同时接收消息事件（`im.message.receive_v1`）与交互卡片回调（`card.action.trigger`），无需公网域名、反向代理或内网穿透；同时保留可选的 **FastAPI Webhook 适配器** 供生产 DMZ 部署切换。
 
@@ -33,7 +33,7 @@ flowchart TB
         U2["决策领导层 (User B)"]
         CardAuth["Card 2.0 密码掩码与海尔 IAMA 认证卡 (仅本人可见)"]
         CardRolling["真实运行日志终端卡片 (ThreadExecutionLogBus + text 滚动窗口 + <=1 QPS 刷新)"]
-        CardReport["四模块商机研判终版报告卡片 (高危红头 + 口径说明 + 真实运行统计)"]
+        CardReport["四模块商机研判终版报告卡片 (高危红头 + 口径说明 + 底部开启新的探讨按钮)"]
     end
 
     subgraph Ingress["飞书接入与安全网关层 (channels)"]
@@ -41,7 +41,7 @@ flowchart TB
         Dedup["FeishuEventDeduplicator (event_id 内存幂等去重 & <3s 快速响应)"]
         TokenGuard["PlaintextTokenGuard (正则拦截聊天框误发 JWT/Bearer 明文)"]
         FileShield["LocalFileShield (拦截本地附件消息 & 剥离富文本内嵌媒体)"]
-        Router["TopicRouter (纯一话题一会话: feishu_thread_id / root_id / msg_id)"]
+        Router["ChatSessionRouter (群组共享活跃会话记忆: topic_id=None + 开启新的探讨重置)"]
         WorkLog["HaierRollingWorkLog (消费 ThreadExecutionLogBus 真实日志与 SSE 帧)"]
     end
 
@@ -257,69 +257,66 @@ class HaierTokenProvider(Protocol):
 
 ---
 
-## 5. 纯「一话题一会话」会话架构与多用户协同凭证隔离
+## 5. 群组共享会话记忆架构、「开启新的探讨」按钮与多用户协同凭证隔离
 
 ### 5.1 核心设计原则
 
-围绕政企大客户战区真实协作习惯，系统全面采用 **纯「一话题一会话」（Topic-per-Session）+ 发送者级严格凭证隔离（Token-per-Sender）** 双轴正交模型：
+围绕政企大客户战区群组直观协作习惯，系统全面采用 **群组共享会话记忆（无子话题平铺对话）+ 底部「开启新的探讨」按钮重置 + 发送者级严格凭证隔离（Token-per-Sender）** 模型：
 
-1. **每一个话题为一个独立新会话**：无论是飞书话题群中的独立话题（`feishu_thread_id = omt_xxx`），还是普通群聊或单聊中发送顶层新消息后由机器人通过 `reply_in_thread=True` 自动开启的新话题（`root_id = top_level_msg_id`），**每一个话题均唯一绑定一个独立的 DeerFlow `thread_id`**，不同商机话题之间零上下文串扰。
-2. **每个用户均可创建话题**：任何授权客户经理或决策领导均可在话题群直接创建新话题并 `@机器人`，或在普通群/单聊顶层发送新消息来开启全新的商机研判会话。
-3. **同一个话题内 `@机器人` 属于同一会话连续追问**：客户经理首次 `@机器人` 开启某战略客户商机话题（或在中途已有话题内首次 `@机器人`）后，系统通过双向话题锚点（`omt_xxx` / `root_id` / `msg_id` / `reply_card_id`）绑定会话；此后多位战区领导、行业专家进入该话题内继续 **`@机器人` 提问**，均 100% 命中同一 `topic_id` 并复用同一个 DeerFlow `thread_id` 分析上下文（群内及话题内未 `@机器人` 的同事间讨论一律静默忽略，严守 6 项最小飞书权限）。
-4. **不再支持指令或按钮新建/重置会话**：系统已移除报告与帮助卡片上的新建会话按钮，并在通道入口拦截 `/new`、`/reset`、`新建会话`、`新商机` 等历史口令（绝不重置或换绑当前话题会话），统一返回简体中文引导提示引导用户直接**创建新话题**开启新会话。
+1. **不再采用飞书子话题（`reply_in_thread=False`）**：所有回复卡片直接在群聊主消息流（或单聊窗口）中平铺展示，无需点进右侧话题侧边栏查看。
+2. **群内 `@` 询问自动结合历史会话记忆回答**：同一个飞书群组（`chat_id`）默认绑定一个当前活跃的 DeerFlow `thread_id`（`topic_id=None`）。当群内任意授权成员 `@机器人` 询问时，机器人自动基于当前询问与该群组活跃会话的历史记忆连续作答（未 `@机器人` 的群内日常讨论一律静默忽略，严守 6 项最小飞书权限）。
+3. **返回消息底部附带「开启新的探讨」按钮**：每条最终返回卡片（多页报告挂载于末页卡片底部）均渲染 **`开启新的探讨`** 按钮（`action="new_opportunity_session"`），同时兼容 `@机器人 /new`、`@机器人 开启新的探讨` 指令；点击后立即解绑旧会话映射并下发「✅ 已开启新的探讨」确认卡片，下一次 `@机器人` 提问即自动分配全新的 DeerFlow `thread_id`。
 
 | 维度 | 作用域主键（Key） | 生命周期与隔离语义 |
 | :--- | :--- | :--- |
-| **分析对话上下文** (`deerflow_thread_id`) | **全渠道统一按话题绑定**：`feishu:{chat_id}:{topic_id}`<br>（其中 `topic_id = feishu_thread_id or root_id or parent_id or msg_id`） | **一话题一会话**。创建新话题（或发送顶层新消息触发 `reply_in_thread=True`）即自动分配全新 DeerFlow 会话 ID；任何成员在该话题内回复均延续并共享该商机上下文；创建另一个新话题即自然开启新会话，绝不串台。 |
-| **海尔 CRM 认证凭证** (`haier_token_key`) | **永远固定为当前发言人**：`sender_open_id` (`data.event.sender.sender_id.open_id`) | **一人一票，仅本人可见，绝不混用**。领导 B 在客户经理 A 创建的话题内追问时，若触发新的 `opportunity` MCP 工具调用，底层通过 `runtime.context["channel_user_id"]` 提取的是**领导 B 自己的 `open_id`** 去查 `InMemoryTokenVault`（若领导 B 未认证，仅向领导 B 本人弹出专属认证卡），严格遵守海尔政企 CRM 行级数据权限。 |
+| **分析对话上下文** (`deerflow_thread_id`) | **按群组 / 私聊绑定活跃会话**：`feishu:{chat_id}`（`topic_id=None`） | **群组共享活跃会话记忆**。群内成员 `@机器人` 连续追问自动共享当前活跃会话记忆；点击返回消息底部的 **「开启新的探讨」** 按钮（或发送 `/new`）即一键重置映射并开启全新会话。 |
+| **海尔 CRM 认证凭证** (`haier_token_key`) | **永远固定为当前发言人**：`sender_open_id` (`data.event.sender.sender_id.open_id`) | **一人一票，仅本人可见，绝不混用**。领导 B 在群组内继续 `@机器人` 追问时，若触发新的 `opportunity` MCP 工具调用，底层通过 `runtime.context["channel_user_id"]` 提取的是**领导 B 自己的 `open_id`** 去查 `InMemoryTokenVault`（若领导 B 未认证，仅向领导 B 本人弹出专属认证卡），严格遵守海尔政企 CRM 行级数据权限。 |
 
-### 5.2 多用户同话题协同与多话题隔离时序
+### 5.2 群组共享会话记忆与「开启新的探讨」时序
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor AM as 客户经理 A (ou_aaa)
     actor VP as 决策领导 B (ou_bbb)
-    participant FS as 飞书会话 (普通群 / 话题群 / 单聊)
-    participant Bot as FeishuChannel (纯一话题一会话路由)
+    participant FS as 飞书群组 (oc_group)
+    participant Bot as FeishuChannel (群组共享会话路由)
     participant Vault as InMemoryTokenVault
     participant DF as DeerFlow + Haier MCP
 
-    AM->>FS: 创建新话题 1 (msg_id=om_100): "@机器人 分析商机 SJ2026001"
-    FS->>Bot: im.message.receive_v1 (sender=ou_aaa, topic_id=om_100)
-    Bot->>Vault: get_secret("ou_aaa") -> None (未认证)
-    Bot->>Pending: 暂存请求 req_1 (topic_id=om_100, query="分析商机 SJ2026001")
-    Bot->>FS: POST /ephemeral/v1/send (仅 ou_aaa 本人可见的专属密码/认证按钮临时卡)
-    AM->>Bot: 完成专属认证 (卡片 2.0 提交或 /api/haier-auth/callback)
-    Bot->>Vault: 存入 Vault["ou_aaa"] = SecretToken(exp) & 销毁临时卡
-    Bot->>FS: ReplyMessage(message_id=om_100, reply_in_thread=True) 开启话题 1 并推送进度卡
+    AM->>FS: 群内提问 (msg_id=om_100): "@机器人 分析商机 SJ2026001"
+    FS->>Bot: im.message.receive_v1 (sender=ou_aaa, topic_id=None)
+    Bot->>Vault: get_secret("ou_aaa") -> SecretToken
+    Bot->>FS: ReplyMessage(message_id=om_100, reply_in_thread=False) 群内推送进度卡
     Bot->>DF: channel_user_id="ou_aaa", run(df_sess_01, "分析商机 SJ2026001")
     DF->>Vault: 按 ou_aaa 读取个人凭证调用海尔 CRM MCP + 五维外部检索
     DF-->>Bot: 返回四模块标准研判报告 (含口径说明)
-    Bot->>FS: PatchMessage 渲染完整报告卡 (附业务数据核验摘要，无底部冗余按钮)
+    Bot->>FS: PatchMessage 渲染终版报告卡 (底部附带 [开启新的探讨] 按钮)
 
-    VP->>FS: 在话题 1 内 @机器人 继续追问 (thread_id=omt_xxx / root_id=om_100): "@机器人 细化一下高层拜访资源建议"
-    FS->>Bot: im.message.receive_v1 (sender=ou_bbb, thread_id="omt_xxx")
-    Bot->>Bot: 双向话题锚点命中话题 1 -> 共享复用同一会话 df_sess_01
+    VP->>FS: 群内继续 @机器人 追问: "@机器人 细化一下高层拜访资源建议"
+    FS->>Bot: im.message.receive_v1 (sender=ou_bbb, topic_id=None)
+    Bot->>Bot: 命中当前群组活跃会话 -> 共享历史记忆 df_sess_01
     Bot->>DF: channel_user_id="ou_bbb", run(df_sess_01, "细化一下高层拜访资源建议")
     Note over DF,Vault: 严格校验并使用 Vault["ou_bbb"]，绝不借用 ou_aaa 的凭证！
-    DF-->>Bot: 返回针对性追问建议
-    Bot->>FS: ReplyMessage(reply_in_thread=True) 在话题 1 内回复
+    DF-->>Bot: 基于历史会话记忆返回针对性建议
+    Bot->>FS: 群内直接回复卡片 (reply_in_thread=False, 底部附带 [开启新的探讨] 按钮)
 
-    VP->>FS: 创建新话题 2 (msg_id=om_300): "@机器人 分析浪潮集团商机"
-    FS->>Bot: im.message.receive_v1 (sender=ou_bbb, topic_id=om_300)
-    Bot->>Bot: 新话题 om_300 -> 分配全新独立会话 df_sess_02 (与话题 1 完全隔离)
+    VP->>FS: 点击卡片底部 [开启新的探讨] 按钮
+    FS->>Bot: card.action.trigger (action="new_opportunity_session", chat_id="oc_group")
+    Bot->>Bot: 清理 feishu:oc_group 旧会话绑定，隔离历史记忆
+    Bot->>FS: Toast 提示 + 发送「✅ 已开启新的探讨」确认卡片
 ```
 
-### 5.3 辅助指令与卡片快捷按钮（已禁用指令新建会话）
+### 5.3 辅助指令与卡片快捷按钮
 
 | 指令 / 卡片按钮 | 适用场景 | 行为定义 |
 | :--- | :--- | :--- |
-| `/auth`、`绑定凭证`、`更新Token` 或点击 **`[🔐 点击进行海尔认证（仅本人可见）]`** | 任意话题 / 单聊 | 仅向当前触发者/点击者本人推送专属海尔政企 CRM 认证卡片（普通群发仅本人可见临时卡，话题群自动走一对一私聊专属卡），保护个人凭证隐私。 |
-| `/logout`、`退出登录`、`注销凭证` 或点击 **`[🔒 注销凭证]`** | 任意话题 / 单聊 | 立即从 `InMemoryTokenVault` 中彻底擦除当前操作人（`sender_open_id`）的内存凭证，返回脱敏确认提示（不影响同话题内其他成员的登录态）。 |
-| `/status`、`状态` | 任意话题 / 单聊 | 返回当前用户的认证状态（仅展示：`已认证 / 未认证` 及剩余有效分钟数，**绝不回显任何凭证字符**）、当前飞书话题标识及绑定的会话 ID。 |
-| `/help`、`帮助` | 任意话题 / 单聊 | 发送纯「一话题一会话」使用指南卡片（说明如何通过创建话题开启新会话、同话题多人协同追问及数据口径红线）。 |
-| `/new`、`/reset`、`新建会话`、`新商机`（已禁用重置） | 任意话题 / 单聊 | **不再重置或换绑任何会话**；在通道层直接拦截并回复引导提示：`💡 当前采用「一话题一会话」模式，已不再支持通过指令新建会话。请直接创建新话题并 @机器人（或发送新的顶层消息自动开启新话题）来发起新的商机分析会话；同一话题下支持多人协同追问。` |
+| 点击返回消息底部的 **`[开启新的探讨]`** 或发送 `/new`、`开启新的探讨`、`/reset`、`新建会话` | 群聊 / 单聊 | 立即隔离重置当前群组（或单聊）绑定的历史会话映射并发送「✅ 已开启新的探讨」确认卡片；下一次 `@机器人` 询问将在全新 DeerFlow 会话中执行。 |
+| `/auth`、`绑定凭证`、`更新Token` 或点击 **`[🔐 点击进行海尔认证（仅本人可见）]`** | 群聊 / 单聊 | 仅向当前触发者/点击者本人推送专属海尔政企 CRM 认证卡片（群聊优先发仅本人可见临时卡，不支持时自动走一对一私聊专属卡），保护个人凭证隐私。 |
+| `/logout`、`退出登录`、`注销凭证` 或点击 **`[🔒 注销凭证]`** | 群聊 / 单聊 | 立即从 `InMemoryTokenVault` 中彻底擦除当前操作人（`sender_open_id`）的内存凭证，返回脱敏确认提示（不影响群内其他成员的登录态）。 |
+| `/status`、`状态` | 群聊 / 单聊 | 返回当前用户的认证状态（仅展示：`已认证 / 未认证` 及剩余有效分钟数，**绝不回显任何凭证字符**）及当前群组/单聊活跃会话 ID。 |
+| `/compact`、`压缩上下文`、`压缩会话` | 群聊 / 单聊 | 主动将当前活跃会话早期历史消息压缩为结构化摘要（超大存量会话自动走零阻塞确定性 Checkpoint 压缩落盘）。 |
+| `/help`、`帮助` | 群聊 / 单聊 | 发送使用指南卡片（说明群组 `@` 历史会话记忆机制、「开启新的探讨」按钮用法及数据口径红线）。 |
 
 ---
 
@@ -406,10 +403,10 @@ sequenceDiagram
         │   │   ├── compliance_middleware.py   # HaierComplianceMiddleware (本地上传文件封锁、绑定 thread_id 并推送 [llm]/[tool] 日志)
         │   │   └── llm.py                     # 海尔 AI 模型网关 (DeepSeek-V4-Flash) 环境变量感知封装
         │   └── channels/                      # 【模块组 B：飞书原生长连接通道、真实运行日志终端渲染与 Card 2.0 交互层】
-        │       ├── commands.py                # 拦截 /new(引导创建新话题)，支持 /auth(绑定凭证)、/logout(注销凭证)、/status(状态)、/help(帮助)
+        │       ├── commands.py                # 支持 /new 与「开启新的探讨」重置会话，以及 /auth、/logout、/status、/compact、/help
         │       ├── manager.py                 # ChannelManager 流式运行编排：订阅 ThreadExecutionLogBus 队列与 <=1 QPS 实时推送
-        │       ├── feishu_haier.py            # HaierRollingWorkLog 真实终端日志汇聚器、LocalFileShield、Card 2.0 认证卡与高危红头分片
-        │       └── feishu.py                  # FeishuChannel 核心：bot/v3/info 自发现、全渠道一话题一会话路由、open_haier_auth 与网页回调续跑编排
+        │       ├── feishu_haier.py            # HaierRollingWorkLog、LocalFileShield、Card 2.0 认证卡、高危红头分片与底部「开启新的探讨」按钮
+        │       └── feishu.py                  # FeishuChannel 核心：bot/v3/info 自发现、群组无子话题共享会话记忆路由与新会话重置编排
         └── tests/
             └── haier_crm/                     # 【模块组 C：安全红线、国内情报过滤、真实运行日志流与飞书全链路测试套件】
                 └── test_*.py                  # 覆盖零落盘脱敏、MCP 多人凭证隔离、海外站点拦截、真实日志按线程隔离滚动与全栈简中校验
@@ -420,5 +417,5 @@ sequenceDiagram
 | 模块分组 | 代码路径边界 | 核心职责与安全合规验收项 |
 | :--- | :--- | :--- |
 | **海尔认证、真实日志总线、MCP 与国内情报层** | `deer-flow/backend/app/haier_crm/**`<br>`deer-flow/config.yaml`<br>`deer-flow/extensions_config.json`<br>`deer-flow/skills/public/**` | 1. 维护纯内存态 `InMemoryTokenVault`、`SecretToken` 反序列化锁死与全量密钥日志脱敏。<br>2. 维护按 `thread_id` 隔离的 `ThreadExecutionLogBus`（`live_log.py`），在 `[llm]`、`[tool]`、`[mcp]`、`[cn_search]`、`[cn_fetch]` 各子步骤实时发射带真实参数、状态码、字节数与毫秒耗时的脱敏执行日志。<br>3. 按 `runtime.context["channel_user_id"]` 动态取票调用海尔政企 CRM MCP；通过 `cn_web_tools.py` 直连检索与抓取中国大陆境内公开权威网站（硬过滤海外站点、防 SSRF、兼容 `UTF-8`/`GB18030` 解码）。 |
-| **飞书原生接入、真实终端日志与 Card 2.0 可视化渲染层** | `deer-flow/backend/app/channels/manager.py`<br>`deer-flow/backend/app/channels/feishu_haier.py`<br>`deer-flow/backend/app/channels/feishu.py`<br>`deer-flow/backend/app/channels/commands.py`<br>`docs/architecture.md`<br>`docs/feishu-bot-setup-guide.md` | 1. 启动期安装日志脱敏并自发现 `bot_open_id`，强制群聊 `@机器人` 过滤与全渠道纯「一话题一会话」路由隔离。<br>2. 执行 `PlaintextTokenGuard` 与 `LocalFileShield`（拒绝下载附件、剥离富文本内嵌图片）。<br>3. 全链路统一输出飞书 Card Schema 2.0：包括群内“仅对你可见”认证卡、`<= 1 QPS` 实时运行日志滚动终端（12 行/5 行窗口）、GFM Markdown -> 原生 `table` / `interactive_container`（「口径说明」与高危预警面板）/ `header.text_tag_list` / `column_set` 回调按钮可视化 AST 编译、组件级 24KB/4 表无损分片及 `230099` 自动安全降级重试。 |
+| **飞书原生接入、真实终端日志与 Card 2.0 可视化渲染层** | `deer-flow/backend/app/channels/manager.py`<br>`deer-flow/backend/app/channels/feishu_haier.py`<br>`deer-flow/backend/app/channels/feishu.py`<br>`deer-flow/backend/app/channels/commands.py`<br>`docs/architecture.md`<br>`docs/feishu-bot-setup-guide.md` | 1. 启动期安装日志脱敏并自发现 `bot_open_id`，强制群聊 `@机器人` 过滤与群组无子话题（`reply_in_thread=False`）共享历史会话记忆路由。<br>2. 执行 `PlaintextTokenGuard` 与 `LocalFileShield`（拒绝下载附件、剥离富文本内嵌图片）。<br>3. 全链路统一输出飞书 Card Schema 2.0：包括群内“仅对你可见”认证卡、`<= 1 QPS` 实时运行日志滚动终端、GFM Markdown -> 原生 `table` / `interactive_container` / `header.text_tag_list` / 底部 **`开启新的探讨`** 按钮可视化 AST 编译、组件级 24KB/4 表无损分片及 `230099` 自动安全降级重试。 |
 | **安全与端到端质量验证层** | `deer-flow/backend/tests/haier_crm/**` | 通过自动化测试严格验证：全盘零明文凭证残留、同话题多用户并发调用 MCP 零串票、四层本地文件屏蔽、中国大陆公开情报检索与海外站点硬拦截、真实运行日志流零预设话术及按会话隔离、以及 100% 简体中文规范。 |

@@ -13,13 +13,17 @@ import os
 from typing import Any
 
 from langchain_core.language_models import LanguageModelInput
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, BaseMessage
 
 from app.haier_crm.context_guard import (
     estimate_message_tokens,
     estimate_text_tokens,
     estimate_tools_tokens,
+    extract_overflow_limit_and_usage,
+    is_haier_context_overflow_error,
+    record_learned_provider_context_window,
     resolve_effective_context_window,
+    resolve_pre_llm_input_token_threshold,
 )
 from deerflow.models.assistant_payload_replay import restore_assistant_payloads, restore_reasoning_content
 from deerflow.models.patched_openai import PatchedChatOpenAI
@@ -144,6 +148,54 @@ class EnvAwareChatOpenAI(PatchedChatOpenAI):
             units.append(unit)
         return units
 
+    @staticmethod
+    def _repair_wire_tool_pairing(raw_msgs: list[Any]) -> None:
+        """校验并修复传输层字典消息中 ``assistant(tool_calls)`` 与 ``tool`` 的严格一一配对关系。"""
+        if not raw_msgs or not all(isinstance(m, dict) for m in raw_msgs):
+            return
+        repaired: list[dict[str, Any]] = []
+        idx = 0
+        n = len(raw_msgs)
+        while idx < n:
+            m = raw_msgs[idx]
+            tcs = m.get("tool_calls") if m.get("role") == "assistant" else None
+            if isinstance(tcs, list) and tcs:
+                declared_ids: list[str] = []
+                for tc in tcs:
+                    if isinstance(tc, dict):
+                        tc_id = str(tc.get("id") or "").strip()
+                        if tc_id and tc_id not in declared_ids:
+                            declared_ids.append(tc_id)
+                repaired.append(m)
+                idx += 1
+                if not declared_ids:
+                    continue
+                matched: dict[str, dict[str, Any]] = {}
+                while idx < n and raw_msgs[idx].get("role") == "tool":
+                    tm = raw_msgs[idx]
+                    t_id = str(tm.get("tool_call_id") or "").strip()
+                    if t_id in declared_ids and t_id not in matched:
+                        matched[t_id] = tm
+                    idx += 1
+                for tc_id in declared_ids:
+                    if tc_id in matched:
+                        repaired.append(matched[tc_id])
+                    else:
+                        repaired.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "content": "[该工具历史输出已随上下文窗口自动归档压缩]",
+                            }
+                        )
+                continue
+            if m.get("role") == "tool":
+                idx += 1
+                continue
+            repaired.append(m)
+            idx += 1
+        raw_msgs[:] = repaired
+
     def _compact_wire_messages_in_place(self, raw_msgs: list[Any], *, target_msg_tokens: int) -> None:
         """在 HTTP 传输序列化前对任意消息数的请求执行无损协议结构收敛（覆盖单消息摘要、双消息记忆更新/目标评估及多轮直调）。"""
 
@@ -237,6 +289,7 @@ class EnvAwareChatOpenAI(PatchedChatOpenAI):
                     **msg_dict,
                     "content": self._truncate_wire_text_to_tokens(msg_dict["content"], allowed_for_this_text),
                 }
+        self._repair_wire_tool_pairing(raw_msgs)
 
     def _enforce_wire_payload_headroom(self, payload: dict[str, Any]) -> None:
         """在底层传输序列化边界守护 ``prompt_tokens + max_tokens <= context_window``。
@@ -259,10 +312,11 @@ class EnvAwareChatOpenAI(PatchedChatOpenAI):
         msg_tokens = sum(estimate_message_tokens(m) for m in raw_msgs)
         wire_input_tokens = 12 + tools_tokens + msg_tokens
 
-        max_safe_input = max(256, int(window * 0.88))
+        max_safe_input = resolve_pre_llm_input_token_threshold(window)
         if wire_input_tokens > max_safe_input:
             target_msg_tokens = max(128, max_safe_input - tools_tokens - 16)
             self._compact_wire_messages_in_place(raw_msgs, target_msg_tokens=target_msg_tokens)
+            self._repair_wire_tool_pairing(raw_msgs)
             wire_input_tokens = 12 + tools_tokens + sum(estimate_message_tokens(m) for m in raw_msgs)
 
         for max_key in ("max_tokens", "max_completion_tokens"):
@@ -274,6 +328,46 @@ class EnvAwareChatOpenAI(PatchedChatOpenAI):
                     clamped = max(128, min(declared_cap, max(256, safe_total_ceiling - wire_input_tokens), remaining))
                     if clamped < declared_cap:
                         payload[max_key] = clamped
+
+    def _learn_smaller_window_on_overflow(self, exc: BaseException) -> bool:
+        """当直连调用捕获网关上下文超限错误时，自动学习真实窗口并返回是否发现了更小的窗口上限。"""
+        if not is_haier_context_overflow_error(exc):
+            return False
+        model_label = str(getattr(self, "model_name", None) or getattr(self, "model", None) or DEFAULT_HAIER_AI_MODEL)
+        prev_window = resolve_effective_context_window(self, model_label=model_label)
+        provider_limit, _, _ = extract_overflow_limit_and_usage(exc)
+        if provider_limit is None:
+            return False
+        learned = record_learned_provider_context_window(model_label, provider_limit)
+        return learned is not None and learned < prev_window
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        try:
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        except BaseException as exc:
+            if self._learn_smaller_window_on_overflow(exc):
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            raise
+
+    async def _agenerate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        try:
+            return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        except BaseException as exc:
+            if self._learn_smaller_window_on_overflow(exc):
+                return await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+            raise
 
     def _get_request_payload(
         self,

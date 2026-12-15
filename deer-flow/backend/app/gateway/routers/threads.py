@@ -635,6 +635,10 @@ class ThreadCompactRequest(BaseModel):
     keep: ContextSize | None = Field(default=None, description="Optional retention policy for this compaction only")
     agent_name: str | None = Field(default=None, max_length=128, description="Optional legacy agent hint for model selection; memory policy is bound to checkpoint metadata")
     model_name: str | None = Field(default=None, max_length=128, description="Optional model to summarize with; resolved request override -> custom-agent model -> default, mirroring run model selection")
+    deterministic_fallback: bool = Field(
+        default=False,
+        description="Use zero-LLM deterministic compaction for oversized historical threads or when LLM summary generation fails",
+    )
 
 
 class ThreadCompactResponse(BaseModel):
@@ -1942,16 +1946,56 @@ async def compact_thread(thread_id: ThreadId, body: ThreadCompactRequest, reques
             # Migrate an older share copy under this reservation before its
             # copied turns can reach the memory flush.
             memory_flush = await prepare_share_copy_compaction(request, thread_id, accessor, read_config, as_node="manual_compaction", metadata_timeout=_THREAD_METADATA_SETUP_TIMEOUT_SECONDS)
-            result = await compact_thread_context(
-                accessor,
-                thread_id,
-                keep=keep,
-                force=body.force,
-                user_id=get_effective_user_id(),
-                agent_name=body.agent_name,
-                model_name=body.model_name,
-                memory_flush=memory_flush,
-            )
+            if body.deterministic_fallback:
+                from app.haier_crm.context_guard import (
+                    deterministic_compact_thread_checkpoint,
+                    should_prefer_deterministic_thread_compaction,
+                )
+
+                if await should_prefer_deterministic_thread_compaction(accessor, thread_id):
+                    result = await deterministic_compact_thread_checkpoint(
+                        accessor,
+                        thread_id,
+                        force=body.force,
+                    )
+                else:
+                    try:
+                        result = await compact_thread_context(
+                            accessor,
+                            thread_id,
+                            keep=keep,
+                            force=body.force,
+                            user_id=get_effective_user_id(),
+                            agent_name=body.agent_name,
+                            model_name=body.model_name,
+                            memory_flush=memory_flush,
+                        )
+                    except ContextCompactionFailed:
+                        result = await deterministic_compact_thread_checkpoint(
+                            accessor,
+                            thread_id,
+                            force=body.force,
+                        )
+                    else:
+                        if not result.compacted and body.force:
+                            det_result = await deterministic_compact_thread_checkpoint(
+                                accessor,
+                                thread_id,
+                                force=True,
+                            )
+                            if det_result.compacted:
+                                result = det_result
+            else:
+                result = await compact_thread_context(
+                    accessor,
+                    thread_id,
+                    keep=keep,
+                    force=body.force,
+                    user_id=get_effective_user_id(),
+                    agent_name=body.agent_name,
+                    model_name=body.model_name,
+                    memory_flush=memory_flush,
+                )
     except ConflictError:
         raise HTTPException(status_code=409, detail="Thread has a run in flight. Compact after the run finishes.") from None
     except ContextCompactionPendingWork as exc:

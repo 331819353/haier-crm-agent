@@ -31,6 +31,7 @@ import math
 import os
 import re
 import threading
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -45,11 +46,27 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_FALLBACK_CONTEXT_WINDOW = 128_000
 DEFAULT_INPUT_SAFETY_RATIO = 0.86
+DEFAULT_PRE_LLM_TOKEN_THRESHOLD = 52_000
+DEFAULT_STATE_COMPACT_TRIGGER_TOKENS = 14_000
+DEFAULT_STATE_COMPACT_TARGET_TOKENS = 9_200
+DEFAULT_STATE_COMPACT_TRIGGER_MESSAGES = 14
+DEFAULT_STATE_COMPACT_MAX_KEPT_MESSAGES = 11
+DEFAULT_MANUAL_DETERMINISTIC_FASTPATH_TOKENS = 20_000
+DEFAULT_MANUAL_DETERMINISTIC_FASTPATH_MESSAGES = 28
 MIN_REPORT_OUTPUT_RESERVE_TOKENS = 4_096
 MIN_TOOL_STEP_OUTPUT_RESERVE_TOKENS = 2_048
 MIN_EMERGENCY_OUTPUT_TOKENS = 1_024
 
 _HAIER_COMPACT_NOTE_KEY = "haier_auto_compaction_note"
+_FRAMEWORK_NON_USER_NAMES: frozenset[str] = frozenset(
+    {
+        "summary",
+        "progress_hint",
+        "loop_warning",
+        "budget_warning",
+        "todo_reminder",
+    }
+)
 
 _CJK_AND_FULLWIDTH_RE = re.compile(r"[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]")
 
@@ -125,6 +142,21 @@ class CompactionOutcome:
     final_tokens: int
     effective_window: int
     target_input_budget: int
+    stages_applied: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StateCompactionOutcome:
+    """存量超大 Thread 持久化状态（``state['messages']``）零阻塞主动压缩结果元数据。"""
+
+    messages: list[BaseMessage]
+    summary_text: str | None
+    compacted: bool
+    original_tokens: int
+    final_tokens: int
+    original_message_count: int
+    final_message_count: int
+    removed_message_count: int
     stages_applied: tuple[str, ...] = ()
 
 
@@ -450,18 +482,14 @@ def _snap_newline_after(text: str, pos: int) -> int:
     return nl + 1 if nl >= 0 else pos
 
 
-def digest_tool_message_smart(tool_msg: ToolMessage, *, max_chars: int) -> ToolMessage:
-    """在严守业务溯源元数据（CRM 快照日期/聚合统计头、公开情报渠道名与可信度）的前提下压缩 ``ToolMessage``。"""
-    raw_text = _extract_content_text(tool_msg.content)
+def _digest_plain_tool_text(raw_text: str, *, tool_name: str, max_chars: int) -> str | None:
     if len(raw_text) <= max_chars:
-        return tool_msg
-
+        return None
     max_chars = max(160, max_chars)
     omitted_placeholder_reserve = 64
     usable = max(96, max_chars - omitted_placeholder_reserve)
-    tool_name = str(getattr(tool_msg, "name", "") or "")
 
-    # 政企 CRM-MCP 快照与国内权威情报结果头部集中存放快照日期、全量聚合统计、渠道名与可信度，头部配比 75% / 尾部 25%
+    # 政企 CRM-MCP 快照与国内权威情报结果头部集中存放快照日期、全量聚合统计、渠道名与可信度，头部配比 78% / 尾部 22%
     head_ratio = 0.78 if tool_name in {"opportunity_mcp_query", "web_search", "web_fetch"} else 0.68
     head_budget = max(64, int(usable * head_ratio))
     tail_budget = max(32, usable - head_budget)
@@ -470,13 +498,43 @@ def digest_tool_message_smart(tool_msg: ToolMessage, *, max_chars: int) -> ToolM
     tail_start = _snap_newline_after(raw_text, max(head_end, len(raw_text) - tail_budget))
     elided = max(0, tail_start - head_end)
     if elided == 0:
-        return tool_msg
-
-    compacted_text = (
+        return None
+    return (
         f"{raw_text[:head_end].rstrip()}\n"
         f"[...已自动压缩中间 {elided} 字符明细以适配模型上下文窗口，关键统计头与首尾事实已完整保留...]\n"
         f"{raw_text[tail_start:].lstrip()}"
     )
+
+
+def digest_tool_message_smart(tool_msg: ToolMessage, *, max_chars: int) -> ToolMessage:
+    """在严守业务溯源元数据与 ``ToolErrorHandlingMiddleware`` JSON 信封结构完整性的前提下压缩 ``ToolMessage``。"""
+    raw_text = _extract_content_text(tool_msg.content)
+    if len(raw_text) <= max_chars:
+        return tool_msg
+
+    tool_name = str(getattr(tool_msg, "name", "") or "")
+    # 兼容 ToolErrorHandlingMiddleware 包装后的 {"deerflow_tool_meta": ..., "content": "..."} 信封，避免截断破坏合法 JSON
+    if raw_text.startswith('{"deerflow_tool_meta":'):
+        try:
+            parsed = json.loads(raw_text)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict) and "deerflow_tool_meta" in parsed and isinstance(parsed.get("content"), str):
+            inner_raw = parsed["content"]
+            shell_copy = {**parsed, "content": ""}
+            shell_overhead = len(json.dumps(shell_copy, ensure_ascii=False)) + 32
+            inner_budget = max(160, max_chars - shell_overhead)
+            compacted_inner = _digest_plain_tool_text(inner_raw, tool_name=tool_name, max_chars=inner_budget)
+            if compacted_inner is None:
+                return tool_msg
+            rebuilt_envelope = json.dumps({**parsed, "content": compacted_inner}, ensure_ascii=False)
+            content_cls = type(tool_msg.content) if isinstance(tool_msg.content, str) and type(tool_msg.content) is not str else str
+            wrapped_content = content_cls(rebuilt_envelope) if content_cls is not str else rebuilt_envelope
+            return tool_msg.model_copy(update={"content": wrapped_content})
+
+    compacted_text = _digest_plain_tool_text(raw_text, tool_name=tool_name, max_chars=max_chars)
+    if compacted_text is None:
+        return tool_msg
     return tool_msg.model_copy(update={"content": compacted_text})
 
 
@@ -774,14 +832,62 @@ def _truncate_message_text_to_token_budget(msg: BaseMessage, *, target_tokens: i
     return msg.model_copy(update={"content": best_text})
 
 
+def is_haier_genuine_user_turn_message(msg: Any) -> bool:
+    """严格判定消息是否为真实用户发起的会话轮次消息（排除一切框架提示、循环警告、记忆与压缩摘要块）。"""
+    if not isinstance(msg, HumanMessage):
+        return False
+    if getattr(msg, "name", None) in _FRAMEWORK_NON_USER_NAMES:
+        return False
+    if _is_compaction_note(msg) or _is_durable_context_snapshot(msg) or _is_durable_context_update(msg):
+        return False
+    kwargs = getattr(msg, "additional_kwargs", None) or {}
+    if kwargs.get("dynamic_context_reminder") or kwargs.get("slash_skill_activation") or kwargs.get("tool_receipt_context"):
+        return False
+    return is_genuine_user_message(msg)
+
+
 def _find_active_user_index(messages: Sequence[BaseMessage], *, start_from: int) -> int:
     for idx in range(len(messages) - 1, start_from - 1, -1):
-        if is_genuine_user_message(messages[idx]):
+        if is_haier_genuine_user_turn_message(messages[idx]):
             return idx
     for idx in range(len(messages) - 1, start_from - 1, -1):
-        if isinstance(messages[idx], HumanMessage) and not _is_compaction_note(messages[idx]):
+        msg = messages[idx]
+        if (
+            isinstance(msg, HumanMessage)
+            and getattr(msg, "name", None) not in _FRAMEWORK_NON_USER_NAMES
+            and not _is_compaction_note(msg)
+            and not _is_durable_context_snapshot(msg)
+            and not _is_durable_context_update(msg)
+        ):
             return idx
     return start_from
+
+
+def resolve_pre_llm_input_token_threshold(
+    effective_window: int,
+    *,
+    desired_out_reserve: int = 0,
+) -> int:
+    """计算每次 LLM 调用前的输入 Token 预检压缩阈值。
+
+    支持通过环境变量 ``HAIER_PRE_LLM_TOKEN_THRESHOLD``（或 ``HAIER_PRE_LLM_MAX_INPUT_TOKENS``）显式配置；
+    未显式配置时，对声明 ``>64k`` 的大模型默认以 ``52000`` tokens 作为前置主动压缩水位线
+    （既避免 10 万+ Token 慢首字延迟与注意力稀释，又天然兼容实际部署为 64k 窗口的企业网关），
+    对中小窗口模型则按 ``min(window * 0.86, window - desired_out_reserve)`` 精确卡控。
+    """
+    window_budget = max(256, min(int(effective_window * DEFAULT_INPUT_SAFETY_RATIO), effective_window - desired_out_reserve))
+    for env_key in ("HAIER_PRE_LLM_TOKEN_THRESHOLD", "HAIER_PRE_LLM_MAX_INPUT_TOKENS"):
+        raw = os.getenv(env_key, "").strip()
+        if raw:
+            try:
+                parsed = int(raw)
+                if parsed >= 256:
+                    return max(256, min(window_budget, parsed))
+            except ValueError:
+                pass
+    if effective_window > 64_000:
+        return max(256, min(window_budget, DEFAULT_PRE_LLM_TOKEN_THRESHOLD))
+    return window_budget
 
 
 def compute_safe_output_max_tokens(
@@ -832,7 +938,7 @@ def compact_model_request_to_budget(
     desired_out_reserve = min(desired_out_reserve, max(128, int(window * 0.28)))
 
     if target_input_budget is None:
-        budget = max(256, min(int(window * DEFAULT_INPUT_SAFETY_RATIO), window - desired_out_reserve))
+        budget = resolve_pre_llm_input_token_threshold(window, desired_out_reserve=desired_out_reserve)
     else:
         budget = max(128, target_input_budget)
 
@@ -1189,4 +1295,572 @@ def build_emergency_overflow_retry_request(
         effective_window=effective_win,
         target_input_budget=tight_target,
         stages_applied=(*outcome.stages_applied, f"emergency_retry_{retry_step}"),
+    )
+
+
+def precheck_and_compact_model_request(
+    request: Any,
+    *,
+    effective_window: int | None = None,
+    precheck_token_threshold: int | None = None,
+    model_label: str = "",
+) -> CompactionOutcome:
+    """在每次发起 LLM 调用前预检完整请求 Token 数，一旦超过预检阈值立即先执行四级渐进式压缩再放行调用。"""
+    return compact_model_request_to_budget(
+        request,
+        effective_window=effective_window,
+        target_input_budget=precheck_token_threshold,
+        model_label=model_label,
+    )
+
+
+def _parse_positive_guard_env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+        return parsed if parsed >= minimum else default
+    except ValueError:
+        return default
+
+
+def _has_broken_tool_pairing(messages: Sequence[BaseMessage]) -> bool:
+    idx = 0
+    n = len(messages)
+    while idx < n:
+        msg = messages[idx]
+        if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
+            declared_ids = [
+                str(tc.get("id") or "").strip()
+                for tc in msg.tool_calls
+                if isinstance(tc, Mapping) and str(tc.get("id") or "").strip()
+            ]
+            idx += 1
+            seen_ids: list[str] = []
+            while idx < n and isinstance(messages[idx], ToolMessage):
+                seen_ids.append(str(getattr(messages[idx], "tool_call_id", "") or "").strip())
+                idx += 1
+            if seen_ids != declared_ids:
+                return True
+            continue
+        if isinstance(msg, ToolMessage):
+            return True
+        idx += 1
+    return False
+
+
+def _ensure_unique_message_ids(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
+    seen_ids: set[str] = set()
+    normalized: list[BaseMessage] = []
+    for msg in messages:
+        raw_id = getattr(msg, "id", None)
+        clean_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else ""
+        if not clean_id or clean_id in seen_ids:
+            new_id = f"haier_msg_{uuid.uuid4().hex}"
+            seen_ids.add(new_id)
+            normalized.append(msg.model_copy(update={"id": new_id}))
+        else:
+            seen_ids.add(clean_id)
+            normalized.append(msg)
+    return normalized
+
+
+def compact_thread_state_messages(
+    messages: Sequence[BaseMessage],
+    *,
+    existing_summary_text: str | None = None,
+    force: bool = False,
+    allow_active_turn_compaction: bool = False,
+    trigger_tokens: int | None = None,
+    target_tokens: int | None = None,
+    trigger_messages: int | None = None,
+    max_kept_messages: int | None = None,
+    model_label: str = "",
+) -> StateCompactionOutcome:
+    """对存量超大历史 Thread 的持久化消息序列（``state['messages']``）执行零阻塞确定性压缩落盘。
+
+    解决仅在 ``ModelRequest`` 临时副本上做压缩导致历史超大 Thread 在 Checkpoint 中持续膨胀、
+    进而在 ``DeerFlowSummarizationMiddleware`` 触发数十轮串行分块摘要阻塞超时的问题：
+    - 在 ``before_agent``（早于 ``DeerFlowSummarizationMiddleware.before_model``）及手动 ``/compact`` 兜底路径直接调用；
+    - 完整保留框架 ``DynamicContextMiddleware`` 最新日期/记忆锚点与 ``DurableContext`` 快照、当前用户活跃提问及 ``tool_call_id`` 成对合法性；
+    - 将历史冗余工具输出、历史思维链与超预算旧轮次持久化折叠为紧凑中文研讨摘要，使存量超大 Thread 一次自愈瘦身。
+    """
+    raw_list = _ensure_unique_message_ids(list(messages or ()))
+    orig_count = len(raw_list)
+    orig_tokens = sum(estimate_message_tokens(m) for m in raw_list)
+    if orig_count <= 1:
+        return StateCompactionOutcome(
+            messages=raw_list,
+            summary_text=existing_summary_text,
+            compacted=False,
+            original_tokens=orig_tokens,
+            final_tokens=orig_tokens,
+            original_message_count=orig_count,
+            final_message_count=orig_count,
+            removed_message_count=0,
+        )
+
+    eff_window = resolve_effective_context_window(None, model_label=model_label)
+    eff_trigger_tokens = (
+        trigger_tokens
+        if (isinstance(trigger_tokens, int) and trigger_tokens >= 256)
+        else _parse_positive_guard_env_int("HAIER_STATE_COMPACT_TRIGGER_TOKENS", DEFAULT_STATE_COMPACT_TRIGGER_TOKENS, minimum=256)
+    )
+    eff_target_tokens = (
+        target_tokens
+        if (isinstance(target_tokens, int) and target_tokens >= 192)
+        else _parse_positive_guard_env_int("HAIER_STATE_COMPACT_TARGET_TOKENS", DEFAULT_STATE_COMPACT_TARGET_TOKENS, minimum=192)
+    )
+    eff_trigger_tokens = min(eff_trigger_tokens, max(512, int(eff_window * 0.62)))
+    eff_target_tokens = min(eff_target_tokens, max(384, int(eff_window * 0.45)), max(192, eff_trigger_tokens - 64))
+
+    eff_trigger_msgs = (
+        trigger_messages
+        if (isinstance(trigger_messages, int) and trigger_messages >= 4)
+        else _parse_positive_guard_env_int("HAIER_STATE_COMPACT_TRIGGER_MESSAGES", DEFAULT_STATE_COMPACT_TRIGGER_MESSAGES, minimum=4)
+    )
+    eff_max_kept_msgs = (
+        max_kept_messages
+        if (isinstance(max_kept_messages, int) and max_kept_messages >= 3)
+        else _parse_positive_guard_env_int("HAIER_STATE_COMPACT_MAX_KEPT_MESSAGES", DEFAULT_STATE_COMPACT_MAX_KEPT_MESSAGES, minimum=3)
+    )
+
+    # 提取需要保留原 ID 的框架锚点消息（仅保留最新一条日期提醒、记忆注入块与 Durable 快照）
+    static_sys_msgs: list[BaseMessage] = []
+    date_reminder_indices: list[int] = []
+    memory_reminder_indices: list[int] = []
+    durable_snapshot_indices: list[int] = []
+
+    for idx, msg in enumerate(raw_list):
+        kwargs = getattr(msg, "additional_kwargs", None) or {}
+        if isinstance(msg, SystemMessage):
+            if kwargs.get("dynamic_context_reminder"):
+                date_reminder_indices.append(idx)
+            else:
+                static_sys_msgs.append(msg)
+        elif isinstance(msg, HumanMessage) and kwargs.get("dynamic_context_reminder") and str(msg.id or "").endswith("__memory"):
+            memory_reminder_indices.append(idx)
+        elif _is_durable_context_snapshot(msg):
+            durable_snapshot_indices.append(idx)
+
+    pinned_indices: set[int] = set()
+    for idx, msg in enumerate(raw_list):
+        if isinstance(msg, SystemMessage) and not (getattr(msg, "additional_kwargs", None) or {}).get("dynamic_context_reminder"):
+            pinned_indices.add(idx)
+    latest_date_msg = raw_list[date_reminder_indices[-1]] if date_reminder_indices else None
+    latest_mem_msg = raw_list[memory_reminder_indices[-1]] if memory_reminder_indices else None
+    latest_durable_msg = raw_list[durable_snapshot_indices[-1]] if durable_snapshot_indices else None
+
+    all_special_indices = (
+        pinned_indices
+        | set(date_reminder_indices)
+        | set(memory_reminder_indices)
+        | set(durable_snapshot_indices)
+    )
+    conv_msgs: list[BaseMessage] = [m for i, m in enumerate(raw_list) if i not in all_special_indices]
+
+    active_idx = _find_active_user_index(conv_msgs, start_from=0)
+    history_msgs: list[BaseMessage] = list(conv_msgs[:active_idx])
+    active_msgs: list[BaseMessage] = list(conv_msgs[active_idx:])
+
+    broken_hist_pairing = _has_broken_tool_pairing(history_msgs)
+    stale_framework_dups = len(date_reminder_indices) > 1 or len(memory_reminder_indices) > 1 or len(durable_snapshot_indices) > 1
+
+    if not force:
+        if not history_msgs and not allow_active_turn_compaction:
+            return StateCompactionOutcome(
+                messages=raw_list,
+                summary_text=existing_summary_text,
+                compacted=False,
+                original_tokens=orig_tokens,
+                final_tokens=orig_tokens,
+                original_message_count=orig_count,
+                final_message_count=orig_count,
+                removed_message_count=0,
+            )
+        should_trigger = (
+            orig_tokens > eff_trigger_tokens
+            or (bool(history_msgs) and orig_count >= eff_trigger_msgs)
+            or broken_hist_pairing
+        )
+        if not should_trigger:
+            return StateCompactionOutcome(
+                messages=raw_list,
+                summary_text=existing_summary_text,
+                compacted=False,
+                original_tokens=orig_tokens,
+                final_tokens=orig_tokens,
+                original_message_count=orig_count,
+                final_message_count=orig_count,
+                removed_message_count=0,
+            )
+
+    pinned_head: list[BaseMessage] = [
+        *static_sys_msgs,
+        *([latest_date_msg] if latest_date_msg is not None else []),
+        *([latest_mem_msg] if latest_mem_msg is not None else []),
+    ]
+    durable_slot: list[BaseMessage] = [latest_durable_msg] if latest_durable_msg is not None else []
+
+    def _state_tokens(msgs: Sequence[BaseMessage]) -> int:
+        return sum(estimate_message_tokens(m) for m in msgs)
+
+    stages: list[str] = []
+    if stale_framework_dups:
+        stages.append("state_dedup_framework_anchors")
+
+    # ── Stage S0：剥离历史思维链与重复 <durable_context_update> ──
+    s0_changed = False
+    for i, m in enumerate(history_msgs):
+        stripped_m, ch = _strip_ai_reasoning_content(m)
+        if ch:
+            history_msgs[i] = stripped_m
+            s0_changed = True
+    hist_update_indices = [i for i, m in enumerate(history_msgs) if _is_durable_context_update(m)]
+    active_has_update = any(_is_durable_context_update(m) for m in active_msgs)
+    if hist_update_indices and (active_has_update or len(hist_update_indices) > 1):
+        keep_hist_upd = set() if active_has_update else {hist_update_indices[-1]}
+        drop_upd = set(hist_update_indices) - keep_hist_upd
+        if drop_upd:
+            history_msgs = [m for i, m in enumerate(history_msgs) if i not in drop_upd]
+            s0_changed = True
+    if s0_changed:
+        stages.append("state_stage0_strip_reasoning_and_updates")
+
+    # ── Stage S1：压缩历史 ToolMessage、冗长工具参数与历史长篇四模块 AIMessage 报告 ──
+    if history_msgs and (
+        force or _state_tokens([*pinned_head, *durable_slot, *history_msgs, *active_msgs]) > eff_target_tokens
+    ):
+        for cap_chars in (900, 380):
+            s1_changed = False
+            for i, m in enumerate(history_msgs):
+                if not force and _state_tokens([*pinned_head, *durable_slot, *history_msgs, *active_msgs]) <= eff_target_tokens:
+                    break
+                if isinstance(m, ToolMessage):
+                    d = digest_tool_message_smart(m, max_chars=cap_chars)
+                    if d is not m:
+                        history_msgs[i] = d
+                        s1_changed = True
+                elif isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
+                    shrunk_ai = _compact_oversized_tool_call_args_on_ai(m, max_arg_chars=500)
+                    if shrunk_ai is not m:
+                        history_msgs[i] = shrunk_ai
+                        s1_changed = True
+            if s1_changed and "state_stage1_history_tool_digest" not in stages:
+                stages.append("state_stage1_history_tool_digest")
+            if not force and _state_tokens([*pinned_head, *durable_slot, *history_msgs, *active_msgs]) <= eff_target_tokens:
+                break
+
+        if force or _state_tokens([*pinned_head, *durable_slot, *history_msgs, *active_msgs]) > eff_target_tokens:
+            s1b_changed = False
+            for i, m in enumerate(history_msgs):
+                if not force and _state_tokens([*pinned_head, *durable_slot, *history_msgs, *active_msgs]) <= eff_target_tokens:
+                    break
+                if isinstance(m, AIMessage) and not getattr(m, "tool_calls", None):
+                    d_ai = digest_ai_report_message_smart(m, max_chars=1000)
+                    if d_ai is not m:
+                        history_msgs[i] = d_ai
+                        s1b_changed = True
+            if s1b_changed:
+                stages.append("state_stage1b_history_report_digest")
+
+    # ── Stage S2：按原子配对淘汰超预算/超条数旧历史轮次，沉淀持久化历史研讨摘要 ──
+    updated_summary_text = existing_summary_text.strip() if isinstance(existing_summary_text, str) and existing_summary_text.strip() else None
+    if history_msgs:
+        hist_units = _group_atomic_units(history_msgs)
+        dropped_hist_units: list[list[BaseMessage]] = []
+
+        def _hist_over_cap(units_list: Sequence[Sequence[BaseMessage]], extra_note: BaseMessage | None = None) -> bool:
+            flat = [m for u in units_list for m in u]
+            candidate = [*pinned_head, *durable_slot, *([extra_note] if extra_note is not None else []), *flat, *active_msgs]
+            if _state_tokens(candidate) > eff_target_tokens:
+                return True
+            if len(candidate) > eff_max_kept_msgs and len(units_list) > 0:
+                return True
+            return False
+
+        while hist_units and _hist_over_cap(hist_units):
+            dropped_hist_units.append(hist_units.pop(0))
+
+        if force and not dropped_hist_units and len(hist_units) > 2:
+            while len(hist_units) > 2:
+                dropped_hist_units.append(hist_units.pop(0))
+
+        if dropped_hist_units:
+            stages.append("state_stage2_history_turn_eviction")
+            seed_units: list[Sequence[BaseMessage]] = list(dropped_hist_units)
+            if updated_summary_text and not any(_is_compaction_note(m) for u in dropped_hist_units for m in u):
+                seed_units.insert(
+                    0,
+                    [
+                        HumanMessage(
+                            content=updated_summary_text[:360],
+                            additional_kwargs={"hide_from_ui": True, _HAIER_COMPACT_NOTE_KEY: True},
+                        )
+                    ],
+                )
+            hist_note = _summarize_dropped_units_brief(
+                seed_units,
+                label="历史多轮研讨自动压缩摘要",
+                max_chars=1200,
+            )
+            if hist_note is not None:
+                hist_note = hist_note.model_copy(update={"id": f"haier_state_compact_{uuid.uuid4().hex[:12]}"})
+                updated_summary_text = _extract_content_text(hist_note.content).strip()
+                while hist_units and _hist_over_cap(hist_units, extra_note=hist_note):
+                    hist_units.pop(0)
+                history_msgs = [hist_note, *[m for u in hist_units for m in u]]
+            else:
+                history_msgs = [m for u in hist_units for m in u]
+
+    # ── Stage S3：当允许压缩活跃轮次（手动 /compact 或单轮中段状态超大）时收敛已完成工具批次 ──
+    if (allow_active_turn_compaction or force) and len(active_msgs) > 2:
+        over_active_budget = (
+            _state_tokens([*pinned_head, *durable_slot, *history_msgs, *active_msgs]) > eff_target_tokens
+            or (force and len(active_msgs) > 4)
+        )
+        if over_active_budget:
+            user_anchor = active_msgs[0]
+            has_terminal_answer = isinstance(active_msgs[-1], AIMessage) and not (
+                getattr(active_msgs[-1], "tool_calls", None)
+                or (getattr(active_msgs[-1], "additional_kwargs", None) or {}).get("tool_calls")
+            )
+            terminal_tail: list[BaseMessage] = [active_msgs[-1]] if has_terminal_answer else []
+            middle_msgs: list[BaseMessage] = list(active_msgs[1:-1] if has_terminal_answer else active_msgs[1:])
+
+            for i, m in enumerate(middle_msgs):
+                if isinstance(m, AIMessage):
+                    sm, _ = _strip_ai_reasoning_content(m)
+                    middle_msgs[i] = _compact_oversized_tool_call_args_on_ai(sm, max_arg_chars=600) if isinstance(sm, AIMessage) else sm
+
+            for cap_chars in (1400, 480):
+                s3_digested = False
+                for i, m in enumerate(middle_msgs):
+                    if not force and _state_tokens([*pinned_head, *durable_slot, *history_msgs, user_anchor, *middle_msgs, *terminal_tail]) <= eff_target_tokens:
+                        break
+                    if isinstance(m, ToolMessage):
+                        d = digest_tool_message_smart(m, max_chars=cap_chars)
+                        if d is not m:
+                            middle_msgs[i] = d
+                            s3_digested = True
+                if s3_digested and "state_stage3a_active_tool_digest" not in stages:
+                    stages.append("state_stage3a_active_tool_digest")
+                if not force and _state_tokens([*pinned_head, *durable_slot, *history_msgs, user_anchor, *middle_msgs, *terminal_tail]) <= eff_target_tokens:
+                    break
+
+            mid_units = _group_atomic_units(middle_msgs)
+            dropped_mid_units: list[list[BaseMessage]] = []
+            keep_min_units = 0 if terminal_tail else 1
+            while len(mid_units) > keep_min_units and (
+                _state_tokens([*pinned_head, *durable_slot, *history_msgs, user_anchor, *[m for u in mid_units for m in u], *terminal_tail]) > eff_target_tokens
+                or (force and len(mid_units) > max(1, keep_min_units))
+            ):
+                dropped_mid_units.append(mid_units.pop(0))
+
+            if dropped_mid_units:
+                stages.append("state_stage3b_active_batch_fold")
+                mid_note = _summarize_dropped_units_brief(
+                    dropped_mid_units,
+                    label="前序已采集内部台账与公开情报持久化归档摘要",
+                    max_chars=1200,
+                )
+                kept_mid_flat = [m for u in mid_units for m in u]
+                if mid_note is not None:
+                    mid_note = mid_note.model_copy(update={"id": f"haier_turn_compact_{uuid.uuid4().hex[:12]}"})
+                    if updated_summary_text is None:
+                        updated_summary_text = _extract_content_text(mid_note.content).strip()
+                    active_msgs = [user_anchor, mid_note, *kept_mid_flat, *terminal_tail]
+                else:
+                    active_msgs = [user_anchor, *kept_mid_flat, *terminal_tail]
+            else:
+                active_msgs = [user_anchor, *middle_msgs, *terminal_tail]
+
+    # ── Stage S4：对过大的 Durable 快照执行预算裁剪 ──
+    if durable_slot and _state_tokens([*pinned_head, *durable_slot, *history_msgs, *active_msgs]) > eff_target_tokens:
+        shrunk_durable = _truncate_message_text_to_token_budget(
+            durable_slot[0],
+            target_tokens=max(96, eff_target_tokens // 5),
+        )
+        if shrunk_durable is not durable_slot[0]:
+            durable_slot = [shrunk_durable]
+            stages.append("state_stage4_durable_snapshot_trim")
+
+    repaired_conv = _repair_tool_call_pairing([*history_msgs, *active_msgs])
+    if broken_hist_pairing and "state_repair_tool_pairing" not in stages:
+        stages.append("state_repair_tool_pairing")
+
+    assembled_state = _ensure_unique_message_ids([*pinned_head, *durable_slot, *repaired_conv])
+    final_tokens = _state_tokens(assembled_state)
+    final_count = len(assembled_state)
+    did_compact = bool(stages) or final_count < orig_count or final_tokens < orig_tokens
+
+    if not did_compact:
+        return StateCompactionOutcome(
+            messages=raw_list,
+            summary_text=existing_summary_text,
+            compacted=False,
+            original_tokens=orig_tokens,
+            final_tokens=orig_tokens,
+            original_message_count=orig_count,
+            final_message_count=orig_count,
+            removed_message_count=0,
+        )
+
+    return StateCompactionOutcome(
+        messages=assembled_state,
+        summary_text=updated_summary_text,
+        compacted=True,
+        original_tokens=orig_tokens,
+        final_tokens=final_tokens,
+        original_message_count=orig_count,
+        final_message_count=final_count,
+        removed_message_count=max(0, orig_count - final_count),
+        stages_applied=tuple(stages),
+    )
+
+
+async def should_prefer_deterministic_thread_compaction(
+    accessor: Any,
+    thread_id: str,
+) -> bool:
+    """判断存量 Thread 是否已膨胀至直接采用零阻塞确定性状态压缩更优的水位（避免数十轮串行摘要阻塞超时）。"""
+    read_config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+    snapshot = await accessor.aget(read_config)
+    channel_values = getattr(snapshot, "values", None) or {}
+    messages = channel_values.get("messages")
+    if not isinstance(messages, list) or len(messages) < 2:
+        return False
+    fast_tokens = _parse_positive_guard_env_int(
+        "HAIER_MANUAL_COMPACT_FASTPATH_TOKENS",
+        DEFAULT_MANUAL_DETERMINISTIC_FASTPATH_TOKENS,
+        minimum=2048,
+    )
+    fast_msgs = _parse_positive_guard_env_int(
+        "HAIER_MANUAL_COMPACT_FASTPATH_MESSAGES",
+        DEFAULT_MANUAL_DETERMINISTIC_FASTPATH_MESSAGES,
+        minimum=6,
+    )
+    if len(messages) >= fast_msgs:
+        return True
+    total_tokens = sum(estimate_message_tokens(m) for m in messages)
+    return total_tokens >= fast_tokens
+
+
+async def deterministic_compact_thread_checkpoint(
+    accessor: Any,
+    thread_id: str,
+    *,
+    force: bool = True,
+) -> Any:
+    """对存量超大历史 Thread 执行零 LLM 阻塞的确定性 Checkpoint 持久化压缩（供飞书 ``/compact`` 快速自愈与异常兜底使用）。"""
+    from langgraph.types import Overwrite
+
+    from deerflow.runtime.checkpoint_history import recent_checkpoint_history
+    from deerflow.runtime.context_compaction import (
+        ContextCompactionPendingWork,
+        ThreadCompactionResult,
+        _checkpoint_agent_binding,
+    )
+    from deerflow.runtime.context_keys import (
+        CHECKPOINT_AGENT_NAME_METADATA_KEY,
+        DEFAULT_AGENT_NAME_METADATA_VALUE,
+    )
+    from deerflow.runtime.goal import _call_checkpointer_method
+
+    read_config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+    snapshot = await accessor.aget(read_config)
+    snapshot_config = snapshot.config or {}
+    checkpoint_id = snapshot_config.get("configurable", {}).get("checkpoint_id")
+    if not checkpoint_id:
+        raise LookupError(f"Thread {thread_id} checkpoint not found")
+
+    checkpoint_tuple = await _call_checkpointer_method(accessor, "aget_tuple", "get_tuple", read_config)
+    if checkpoint_tuple is None:
+        raise ContextCompactionPendingWork(
+            "Thread checkpoint is unavailable. Cannot verify pending execution before compacting."
+        )
+    pending_sends = (checkpoint_tuple.checkpoint.get("channel_values") or {}).get("__pregel_tasks")
+    pending_writes = getattr(checkpoint_tuple, "pending_writes", ()) or ()
+    interrupted_task_ids = {
+        write[0]
+        for write in pending_writes
+        if isinstance(write, (list, tuple)) and len(write) >= 2 and write[1] == "__interrupt__"
+    }
+    resumed_task_ids = {
+        write[0]
+        for write in pending_writes
+        if isinstance(write, (list, tuple)) and len(write) >= 2 and write[1] == "__resume__"
+    }
+    history_checked = False
+    history_pending = False
+    async for historical_tuple in recent_checkpoint_history(getattr(accessor, "checkpointer", None), read_config):
+        history_checked = True
+        writes = list(getattr(historical_tuple, "pending_writes", ()) or ())
+        if any(isinstance(write, (list, tuple)) and len(write) >= 2 and write[1] == "__resume__" for write in writes):
+            break
+        if any(isinstance(write, (list, tuple)) and len(write) >= 2 and write[1] == "__interrupt__" for write in writes):
+            history_pending = True
+            break
+    pending_next = getattr(snapshot, "next", None) or ()
+    snapshot_interrupts = bool(pending_next) and any(
+        getattr(task, "interrupts", None) or () for task in (getattr(snapshot, "tasks", None) or ())
+    )
+    if pending_sends or snapshot_interrupts or history_pending or (
+        not history_checked and interrupted_task_ids - resumed_task_ids
+    ):
+        raise ContextCompactionPendingWork(
+            "Thread has resumable pending execution. Resume the paused run before compacting."
+        )
+
+    channel_values = snapshot.values or {}
+    messages = channel_values.get("messages")
+    if not isinstance(messages, list) or len(messages) < 2:
+        return ThreadCompactionResult(thread_id=thread_id, compacted=False, reason="not_enough_messages")
+
+    raw_summary = channel_values.get("summary_text")
+    existing_summary = raw_summary if isinstance(raw_summary, str) else None
+    det_outcome = compact_thread_state_messages(
+        messages,
+        existing_summary_text=existing_summary,
+        force=force,
+        allow_active_turn_compaction=True,
+    )
+    if not det_outcome.compacted:
+        return ThreadCompactionResult(
+            thread_id=thread_id,
+            compacted=False,
+            reason="not_enough_messages",
+            total_tokens=det_outcome.final_tokens,
+        )
+
+    binding_known, checkpoint_agent_name = _checkpoint_agent_binding(getattr(snapshot, "metadata", None))
+    update_config = dict(snapshot.config)
+    if binding_known:
+        update_config["metadata"] = {
+            CHECKPOINT_AGENT_NAME_METADATA_KEY: (
+                DEFAULT_AGENT_NAME_METADATA_VALUE if checkpoint_agent_name is None else checkpoint_agent_name
+            )
+        }
+    update_payload: dict[str, Any] = {
+        "messages": Overwrite(list(det_outcome.messages)),
+    }
+    if det_outcome.summary_text is not None:
+        update_payload["summary_text"] = det_outcome.summary_text
+    updated_config = await accessor.aupdate(
+        update_config,
+        update_payload,
+        as_node="manual_compaction",
+    )
+    new_checkpoint_id = updated_config.get("configurable", {}).get("checkpoint_id")
+    effective_removed = det_outcome.removed_message_count if det_outcome.removed_message_count > 0 else 1
+
+    return ThreadCompactionResult(
+        thread_id=thread_id,
+        compacted=True,
+        removed_message_count=effective_removed,
+        preserved_message_count=det_outcome.final_message_count,
+        summary_updated=bool(det_outcome.summary_text),
+        checkpoint_id=new_checkpoint_id,
+        total_tokens=det_outcome.final_tokens,
     )
