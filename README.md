@@ -50,7 +50,7 @@ haier-crm-agent/
 ├── .env.example                                  # 环境变量脱敏配置模板（仅含占位符，零真实密钥）
 ├── start.sh                                      # Podman 启动、检查、日志和停止命令
 ├── Containerfile                                 # 使用 uv.lock 构建带 PostgreSQL 驱动的 Python 网关镜像
-├── compose.yaml                                  # 单进程网关和 PostgreSQL 17（pgvector 0.8.2）
+├── compose.yaml                                  # 单进程网关，加入已有的 mock-data 网络
 ├── compose.dev.yaml                              # 开发热重载配置
 ├── deploy/gateway.py                             # 容器内读取配置和密码，启动网关
 ├── README.md                                     # 项目说明与部署运维指南
@@ -107,7 +107,7 @@ haier-crm-agent/
 
 ### 1. 准备环境
 
-在项目根目录执行以下命令。主机需要 Podman、支持 `up --wait` 的 Compose 提供程序和 OpenSSL。macOS 上先挂载 `/Volumes/SBHui`，脚本会检查挂载点并在需要时启动已有的默认虚拟机。
+在项目根目录执行以下命令。主机需要 Podman 和支持 `up --wait` 的 Compose 提供程序。macOS 上先挂载 `/Volumes/SBHui`，脚本会检查挂载点并在需要时启动已有的默认虚拟机。
 
 ```bash
 podman compose version
@@ -115,7 +115,11 @@ cp -n .env.example .env
 chmod 600 .env
 ```
 
-在 `.env` 填写飞书、模型和海尔 IAM 凭证。网关只读挂载该文件。首次启动会生成 `.podman-secrets/` 下的两个随机密码，分别用于 PostgreSQL 初始化和网关登录。请保留这两个文件，部署时无需手填数据库连接串。
+在 `.env` 填写飞书、模型和海尔 IAM 凭证。网关只读挂载该文件和主机已有的 `~/.config/local-mock-db/connections.env`（权限 `600`）。后端只解析 `MOCK_PGVECTOR_*`，无需将数据库密码或连接串复制到项目中。
+
+外部环境提供已有的 `mock-data` 网络、PostgreSQL 17 实例 `mock-pgvector:5432`、数据库 `mock_data` 和应用账号 `mock_app`。`public` 中已启用 pgvector 0.8.2。网关需要创建项目 Schema 以及维护其中表和索引的权限。配置缺失、数据库不存在或连接失败时，启动会报错，项目不会创建数据库或切换到其他数据源。
+
+项目 Schema 只在 [deer-flow/config.yaml](deer-flow/config.yaml) 的 `database.postgres_schema` 中配置，当前值为 `feishurobot`。填写单个小写标识符，驱动自动追加 `public` 以访问向量扩展。切换 Schema 后需重新启动网关，旧 Schema 中的数据不会自动搬迁。
 
 ### 2. 启动和检查
 
@@ -126,11 +130,13 @@ curl -fsS http://127.0.0.1:8001/health/ready
 ./start.sh --logs
 ```
 
-脚本使用 `podman build` 构建网关，再通过 `podman compose` 在后台运行 `postgres` 和 `gateway`。首次启动从空库建表，不导入备份，也不挂载旧的 `deer-flow/.deer-flow`。数据库使用 `docker.io/pgvector/pgvector:0.8.2-pg17`，只在项目网络内监听。初始化会在 `deerflow` 库启用 `vector` 扩展，数据保存在 `feishurobot_pg17data` 卷。工作文件和内部密钥保存在独立的 `feishurobot_runtime` 卷。
+脚本只构建网关，使用 `podman compose up --no-deps` 启动 `gateway`。项目不管理数据库实例、账号、扩展和数据卷，不导入备份。工作文件和内部密钥保存在 `feishurobot_runtime` 卷。
 
+- **项目表和索引**　首次启动时，网关在已有数据库中创建配置指定的 Schema 和所需的表、索引、约束及版本记录。后续启动复用已有数据，按版本执行 DeerFlow 和 LangGraph 迁移。开发和普通模式共用项目 Schema。
+- **数据访问**　应用、飞书事件去重、LangGraph Checkpointer 和 Store 共用 `feishurobot,public` 搜索路径。单进程网关在进程内分发实时事件，无需 Redis。
 - **检查服务**　`/health/ready` 应返回 `status=ready`、`database=ok` 和 `checkpointer=ok`。如修改了 `GATEWAY_PORT`，请使用相应端口。飞书长连接需另查网关日志中的 `connected to wss://`。按 `Ctrl+C` 可退出日志查看，容器继续运行。
 - **开发调试**　`./start.sh --dev` 在同一项目中挂载 `deer-flow/backend/app` 并开启热重载。运行 `./start.sh` 切回普通模式。
-- **停止和更新配置**　`./start.sh --stop` 只停止并移除本项目容器与网络，保留数据卷。修改 `.env` 或配置文件后执行 `./start.sh --stop && ./start.sh`，让容器重新挂载最新文件。重启会清空内存中的个人登录凭证。
+- **停止和更新配置**　`./start.sh --stop` 只停止并移除网关，保留工作卷、共用网络和数据服务。修改 `.env`、共用凭证或配置文件后执行 `./start.sh --stop && ./start.sh`，让容器重新挂载最新文件。重启会清空内存中的个人登录凭证。
 - **单实例**　同一个 `FEISHU_APP_ID` 只运行一个网关。旧版主机进程或其他机器上的同一应用需要先停用，避免分流飞书消息和认证回调。
 
 ### 3. 飞书交互指令与按钮一览

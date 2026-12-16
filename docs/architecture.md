@@ -373,7 +373,9 @@ sequenceDiagram
 
 系统直接深度集成于上游 **ByteDance DeerFlow v2.3.0 (`deer-flow/backend`)** 原生 `Gateway + ChannelService` 架构中（复用 `lark-oapi` 独立事件循环长连接、LangGraph 线程持久化映射以及 `runtime.context["channel_user_id"]` 运行时非落盘身份传递），无需额外部署割裂的旁路进程。
 
-根目录的 Podman Compose 项目包含 `postgres` 和 `gateway` 两个服务。PostgreSQL 17 初始化脚本创建普通应用角色并启用 `vector` 扩展。数据库版本、扩展和角色权限通过健康检查后，网关从只读密码文件构造内网连接串并在空库中创建业务表、会话表和 LangGraph 表。后续启动复用项目数据卷。单个网关进程在内存中分发实时事件，关闭本地全文索引和历史归档。个人单点登录凭证仅在该进程内有效。
+根目录的 Podman Compose 项目只管理 `gateway`。外部环境维护网络 `mock-data` 和 PostgreSQL 17 实例。网关从只读挂载的 `connections.env` 读取 PostgreSQL 凭证，核对 `mock-pgvector:5432/mock_data`、应用账号和 `public` 中已有的向量扩展。连接失败或目标库不存在时直接报错。
+
+网关根据 `deer-flow/config.yaml` 的 `database.postgres_schema` 初始化项目 Schema，当前配置为 `feishurobot`。首次启动时，DeerFlow 和 LangGraph 创建各自的表、索引、约束和版本记录，后续启动按版本迁移。应用 ORM、飞书事件去重、LangGraph Checkpointer 和 Store 使用 `feishurobot,public` 搜索路径。单个网关进程在内存中分发实时事件，关闭本地全文索引和历史归档。个人单点登录凭证仅在该进程内有效。
 
 ### 8.1 最终代码目录结构
 
@@ -383,7 +385,7 @@ sequenceDiagram
 ├── .env.example                               # 环境变量模板（零真实凭证）
 ├── start.sh                                   # Podman 启停和健康检查
 ├── Containerfile                              # 基于 Python 3.12 构建单进程网关
-├── compose.yaml                               # PostgreSQL 17（pgvector 0.8.2） 与 Gateway 服务
+├── compose.yaml                               # 单进程 Gateway 与外部 mock-data 网络
 ├── deploy/gateway.py                          # 加载密钥、校验数据库配置并启动网关
 ├── docs/
 │   ├── feishu-bot-setup-guide.md              # 飞书机器人零基础创建、6项最小权限一键导入与长连接配置说明书

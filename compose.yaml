@@ -1,43 +1,6 @@
 name: feishurobot
 
 services:
-  postgres:
-    image: docker.io/pgvector/pgvector:0.8.2-pg17
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: deerflow
-      POSTGRES_PASSWORD_FILE: /run/secrets/pg_bootstrap
-      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
-    # 仅在容器内读取应用密码，复用 DeerFlow 的初始化 SQL 创建独立的非超级用户。
-    entrypoint:
-      - /bin/sh
-      - -ec
-      - |
-        DEER_FLOW_POSTGRES_PASSWORD="$$(cat /run/secrets/pg_app)"
-        export DEER_FLOW_POSTGRES_PASSWORD
-        exec docker-entrypoint.sh postgres
-    volumes:
-      - pg17data:/var/lib/postgresql/data
-      - ./.podman-secrets/pg_bootstrap:/run/secrets/pg_bootstrap:ro
-      - ./.podman-secrets/pg_app:/run/secrets/pg_app:ro
-      - ./deer-flow/docker/postgres-init.sql:/docker-entrypoint-initdb.d/10-deerflow.sql:ro
-      - ./deploy/pgvector.sql:/docker-entrypoint-initdb.d/20-pgvector.sql:ro
-    # 通过 TCP 验证应用角色和权限，防止临时初始化实例被误判为就绪。数据库不映射主机端口。
-    healthcheck:
-      test:
-        - CMD-SHELL
-        - >-
-          PGPASSWORD="$$(cat /run/secrets/pg_app)" psql -X -h 127.0.0.1 -U deerflow -d deerflow -Atqc
-          "SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole)
-          AND current_setting('server_version_num')::int / 10000 = 17
-          AND EXISTS (SELECT FROM pg_extension WHERE extname = 'vector')
-          FROM pg_roles WHERE rolname = current_user"
-          | grep -qx t
-      interval: 5s
-      timeout: 4s
-      retries: 5
-      start_period: 30s
-
   gateway:
     image: localhost/feishurobot-gateway:local
     build:
@@ -45,12 +8,14 @@ services:
       dockerfile: Containerfile
     restart: unless-stopped
     stop_grace_period: 30s
-    depends_on:
-      postgres:
-        condition: service_healthy
+    networks:
+      - mock-data
     ports:
       - "${GATEWAY_HOST:-127.0.0.1}:${GATEWAY_PORT:-8001}:${GATEWAY_PORT:-8001}"
     environment:
+      # 使用外部实例和已有数据库，网关只维护本项目 Schema 内的表、索引和迁移记录。
+      PGHOST: mock-pgvector
+      DEER_FLOW_POSTGRES_EXTERNAL: "1"
       GATEWAY_PORT: "${GATEWAY_PORT:-8001}"
       HAIER_SERVER_IP: "${HAIER_SERVER_IP:-${FEISHU_HOST_IP:-127.0.0.1}}"
       DEER_FLOW_DATE_TIMEZONE: "${DEER_FLOW_DATE_TIMEZONE:-Asia/Shanghai}"
@@ -61,11 +26,17 @@ services:
       DEER_FLOW_ENV_FILE: /run/secrets/feishu_env
     volumes:
       - ./.env:/run/secrets/feishu_env:ro
-      - ./.podman-secrets/pg_app:/run/secrets/pg_app:ro
+      # 凭证只挂载到后端。源文件缺失时立即报错，禁止自动创建空目录。
+      - type: bind
+        source: ${HOME}/.config/local-mock-db/connections.env
+        target: /run/secrets/connections.env
+        read_only: true
+        bind:
+          create_host_path: false
       - ./deer-flow/config.yaml:/app/config.yaml:ro
       - ./deer-flow/extensions_config.json:/app/extensions_config.json:ro
       - ./deer-flow/skills:/app/skills:ro
-      # 全新的运行目录用于工作文件和内部密钥，与旧部署的本地数据完全隔离。
+      # 仅保存网关工作文件和内部密钥。
       - runtime:/app/.deer-flow
     healthcheck:
       test:
@@ -78,6 +49,9 @@ services:
       retries: 5
       start_period: 60s
 
+networks:
+  mock-data:
+    external: true
+
 volumes:
-  pg17data:
   runtime:

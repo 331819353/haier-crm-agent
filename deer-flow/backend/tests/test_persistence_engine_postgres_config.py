@@ -218,6 +218,35 @@ async def test_init_engine_postgres_uses_hardened_kwargs(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_external_postgres_bootstraps_schema_without_creating_database(monkeypatch) -> None:
+    """仅拦截驱动和迁移调用，验证项目照常初始化结构，但缺库时不连接管理库或尝试建库。"""
+    monkeypatch.setenv("DEER_FLOW_POSTGRES_EXTERNAL", "1")
+    monkeypatch.setitem(sys.modules, "asyncpg", ModuleType("asyncpg"))
+    engine = MagicMock()
+    engine.dispose = AsyncMock()
+    connection = engine.begin.return_value.__aenter__.return_value
+    missing = _PostgresError("3D000", "database does not exist")
+    with (
+        patch.object(engine_mod, "create_async_engine", return_value=engine) as create_engine,
+        patch.object(engine_mod, "async_sessionmaker"),
+        patch.object(engine_mod, "_auto_create_postgres_db") as create_database,
+        patch("deerflow.persistence.bootstrap.bootstrap_schema", side_effect=missing) as bootstrap,
+    ):
+        try:
+            with pytest.raises(_PostgresError) as error:
+                await engine_mod.init_engine(backend="postgres", url="postgresql://postgres.invalid/mock_data", postgres_schema="example_project_2")
+            assert error.value is missing
+            assert create_engine.call_args.kwargs["connect_args"]["server_settings"]["search_path"] == "example_project_2,public"
+            connection.execute.assert_awaited_once()
+            assert str(connection.execute.await_args.args[0]) == "CREATE SCHEMA IF NOT EXISTS example_project_2"
+            bootstrap.assert_awaited_once_with(engine, backend="postgres", postgres_schema="example_project_2")
+            create_database.assert_not_awaited()
+            create_engine.assert_called_once()
+        finally:
+            await engine_mod.close_engine()
+
+
+@pytest.mark.asyncio
 async def test_init_engine_postgres_retry_uses_hardened_kwargs(monkeypatch) -> None:
     url = "postgresql+asyncpg://user:password@localhost/deerflow"
     initial_engine = MagicMock()

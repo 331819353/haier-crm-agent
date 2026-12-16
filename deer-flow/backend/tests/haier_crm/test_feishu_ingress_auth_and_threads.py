@@ -1515,7 +1515,10 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
         assert app_cfg.database.backend == "postgres"
         assert checkpoint is not None and checkpoint.type == "postgres"
         assert checkpoint.connection_string == app_cfg.database.postgres_url == "postgresql://deerflow@postgres.invalid/deerflow"
+        assert checkpoint.postgres_schema == app_cfg.database.postgres_schema
+        assert app_cfg.database.postgres_schema
         assert app_cfg.run_events.backend == "db"
+        assert app_cfg.agent_storage.backend == "db"
         assert app_cfg.dedupe_storage.backend == "postgres"
         assert app_cfg.stream_bridge.type == "memory"
         assert not app_cfg.task_continuity.enabled
@@ -1546,19 +1549,40 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
 
         assert hasattr(gateway_app_mod, "app")
 
-    def test_podman_deployment_uses_isolated_pgvector_17(self):
-        """核对实际部署清单，避免重新引入旧数据目录、额外数据库或主机数据库端口。"""
+    def test_gateway_reads_schema_from_project_config(self, monkeypatch):
+        """只解析配置，验证更换项目名称无需修改网关，且空值、共享区域或多段搜索路径会被拒绝。"""
+        from runpy import run_path
+
+        import yaml
+
+        monkeypatch.setenv("DEER_FLOW_POSTGRES_EXTERNAL", "1")
+        project_schema = run_path(str(REPO_ROOT / "deploy" / "gateway.py"))["project_schema"]
+        config = yaml.safe_load((DEERFLOW_ROOT / "config.yaml").read_text(encoding="utf-8"))
+        assert project_schema(config) == config["database"]["postgres_schema"]
+        config["database"]["postgres_schema"] = "example_project_2"
+        assert project_schema(config) == "example_project_2"
+        for invalid in (None, "", "public", "pg_catalog", "information_schema", "demo,public", "Demo"):
+            config["database"]["postgres_schema"] = invalid
+            with pytest.raises(SystemExit, match="database.postgres_schema"):
+                project_schema(config)
+
+    def test_podman_deployment_uses_external_postgres(self):
+        """验证普通和开发部署都只启动网关，通过已有网络和只读凭证连接外部数据库。"""
         import yaml
 
         deployment = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
-        services = deployment["services"]
-        assert set(services) == {"gateway", "postgres"}
-        postgres = services["postgres"]
-        assert postgres["image"] == "docker.io/pgvector/pgvector:0.8.2-pg17"
-        assert not postgres.get("ports")
-        assert "pg17data:/var/lib/postgresql/data" in postgres["volumes"]
-        gateway = services["gateway"]
-        assert gateway["depends_on"]["postgres"]["condition"] == "service_healthy"
+        dev = yaml.safe_load((REPO_ROOT / "compose.dev.yaml").read_text(encoding="utf-8"))
+        for manifest in (deployment, dev):
+            assert set(manifest["services"]) == {"gateway"}
+            assert not manifest["services"]["gateway"].get("depends_on")
+        assert deployment["networks"]["mock-data"]["external"] is True
+        assert set(deployment["volumes"]) == {"runtime"}
+        gateway = deployment["services"]["gateway"]
+        assert gateway["networks"] == ["mock-data"]
+        assert gateway["environment"]["PGHOST"] == "mock-pgvector"
+        assert gateway["environment"]["DEER_FLOW_POSTGRES_EXTERNAL"] == "1"
+        credentials = next(m for m in gateway["volumes"] if isinstance(m, dict) and m["target"] == "/run/secrets/connections.env")
+        assert credentials["read_only"] and not credentials["bind"]["create_host_path"]
         assert "runtime:/app/.deer-flow" in gateway["volumes"]
         assert not any("deer-flow/.deer-flow" in mount for mount in gateway["volumes"])
 

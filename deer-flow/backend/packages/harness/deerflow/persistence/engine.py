@@ -16,6 +16,7 @@ import logging
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from deerflow.persistence.json_compat import dumps_json_safe
+from deerflow.persistence.postgres_schema import is_external_postgres
 from deerflow.utils.file_io import await_drained
 
 # Recycle pooled Postgres connections before stale idle sockets can hang
@@ -284,7 +285,8 @@ async def init_engine(
         await _ensure_postgres_schema()
         await bootstrap_schema(_engine, backend=backend, postgres_schema=postgres_schema)
     except Exception as exc:
-        if backend == "postgres" and _is_missing_database_error(exc):
+        # 外部数据库只允许在项目 Schema 内建表和迁移。目标库不存在时直接报告连接错误。
+        if backend == "postgres" and not is_external_postgres() and _is_missing_database_error(exc):
             # Database not yet created -- attempt to auto-create it, then retry.
             # Any other bootstrap failure is re-raised untouched: a
             # CREATE DATABASE attempt would replace it with "already exists"

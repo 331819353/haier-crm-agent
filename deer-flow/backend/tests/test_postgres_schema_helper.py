@@ -17,6 +17,16 @@ from deerflow.persistence.postgres_schema import (
 )
 
 
+def test_shared_service_search_path_keeps_vector_visible(monkeypatch):
+    """Both drivers must resolve application tables before the existing public vector extension."""
+    monkeypatch.setenv("DEER_FLOW_POSTGRES_EXTERNAL", "1")
+    schema = "example_project_2"
+    assert build_asyncpg_connect_args(schema) == {"server_settings": {"search_path": "example_project_2,public"}}
+    dsn = dsn_with_search_path("postgresql://mock_app@postgres.invalid/mock_data", schema)
+    assert parse_qs(urlsplit(dsn).query)["options"] == ["-c search_path=example_project_2,public"]
+    assert create_schema_sql(schema) == 'CREATE SCHEMA IF NOT EXISTS "example_project_2"'
+
+
 class TestBuildAsyncpgConnectArgs:
     def test_sets_search_path_for_schema(self):
         assert build_asyncpg_connect_args("deerflow") == {"server_settings": {"search_path": "deerflow"}}

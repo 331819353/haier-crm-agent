@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# 管理本项目的 Podman 部署，保留单进程飞书长连接和独立的 PostgreSQL 数据卷。
+# Podman 只管理单进程飞书网关，共用数据服务由主机维护。
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 export PATH="${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
 export PODMAN_COMPOSE_WARNING_LOGS=false
+# 保留已停止的历史容器，即使宿主环境配置了自动清理。
+export COMPOSE_REMOVE_ORPHANS=false
 action="${1:-start}"
 compose_files=(-f compose.yaml)
 
-# 列出支持的操作。停止时仅移除本项目容器与网络，数据卷继续保留。
+# 列出支持的操作。只停止网关，不改变共用网络和数据服务。
 show_usage() {
   cat <<'USAGE'
 用法：./start.sh [--dev | --status | --logs | --stop | --help]
-  无参数     构建网关，后台启动 PostgreSQL 和飞书机器人，等待就绪
+  无参数     构建并启动网关，连接已有的外部 PostgreSQL
   --dev      在同一个网关容器中启用业务代码热重载
   --status   查看本项目的容器、健康状态和端口
   --logs     跟踪最近 100 行网关日志，Ctrl+C 退出查看
-  --stop     停止本项目，保留数据库和运行目录
+  --stop     停止并移除网关，保留运行目录和共用服务
 USAGE
 }
 
@@ -26,7 +28,7 @@ compose_project() {
 
 # 从 Podman 直接读取健康状态，避免部分 Compose 提供程序只显示容器已启动。
 show_status() {
-  podman ps -a --filter label=com.docker.compose.project=feishurobot \
+  podman ps -a --filter label=com.docker.compose.project=feishurobot --filter label=com.docker.compose.service=gateway \
     --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
 }
 
@@ -72,30 +74,18 @@ detect_host_ip() {
   fi
 }
 
-# 首次部署生成独立的管理员和应用密码，已有密码保持不变，避免重启后无法连接原卷。
-prepare_secrets() {
-  local file
-  umask 077
-  mkdir -p .podman-secrets
-  for file in .podman-secrets/pg_bootstrap .podman-secrets/pg_app; do
-    if [[ ! -e "$file" ]]; then
-      (set -C; openssl rand -hex 32 > "$file")
-    fi
-    if [[ ! -s "$file" ]]; then
-      echo "密码文件为空，请检查 $file。" >&2
-      exit 1
-    fi
-  done
-}
-
-# 由 Podman 原生构建并复用本地缓存。Compose 负责依赖顺序、端口和后台生命周期。
+# 由 Podman 原生构建并复用本地缓存。Compose 只操作网关，不清理历史容器或数据卷。
 start_project() {
   if [[ ! -f .env ]]; then
     echo "请先复制 .env.example 为 .env，填写飞书、模型及海尔 IAM 配置。" >&2
     exit 1
   fi
+  # 只校验本机连接文件。外部实例的运行状态由数据库管理员负责。
+  if [[ ! -r "$HOME/.config/local-mock-db/connections.env" || ! -s "$HOME/.config/local-mock-db/connections.env" ]]; then
+    echo "未找到可读的外部 PostgreSQL 连接配置 connections.env。" >&2
+    exit 1
+  fi
   podman image ls
-  prepare_secrets
   FEISHU_HOST_IP="$(detect_host_ip)"
   export FEISHU_HOST_IP
   if [[ "$action" == --dev ]]; then
@@ -103,9 +93,9 @@ start_project() {
   fi
   compose_project config --quiet
   podman build --pull=missing --layers -t localhost/feishurobot-gateway:local -f Containerfile .
-  if ! compose_project up -d --no-build --pull missing --wait --wait-timeout 180; then
+  if ! compose_project up -d --no-deps --no-build --pull never --wait --wait-timeout 180 gateway; then
     show_status
-    echo "服务未就绪，请使用 ./start.sh --logs 或 podman compose logs postgres 检查原因。" >&2
+    echo "服务未就绪，请使用 ./start.sh --logs 检查外部数据库连接及表结构。" >&2
     exit 1
   fi
   show_status
@@ -120,7 +110,7 @@ case "$action" in
 esac
 ensure_podman
 case "$action" in
-  --stop|stop) compose_project down ;;
+  --stop|stop) compose_project rm --stop --force gateway ;;
   --status|status) show_status ;;
   --logs|logs) compose_project logs --tail=100 --follow gateway ;;
   *) start_project ;;

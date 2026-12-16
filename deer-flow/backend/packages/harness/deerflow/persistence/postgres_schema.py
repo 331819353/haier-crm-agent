@@ -19,10 +19,21 @@ defense-in-depth; connection-argument helpers only assemble driver payloads.
 
 from __future__ import annotations
 
+import os
 import re
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from deerflow.utils.file_io import await_drained
+
+
+def is_external_postgres() -> bool:
+    """使用外部已有数据库时仍初始化项目结构，但不连接管理库创建数据库。"""
+    return os.getenv("DEER_FLOW_POSTGRES_EXTERNAL") == "1"
+
+
+def _search_path(schema: str) -> str:
+    """共享库优先解析项目表，再从 public 解析 pgvector，其他部署保留原有隔离行为。"""
+    return f"{schema},public" if is_external_postgres() else schema
 
 
 def build_asyncpg_connect_args(schema: str) -> dict:
@@ -32,7 +43,7 @@ def build_asyncpg_connect_args(schema: str) -> dict:
     """
     if not schema:
         return {}
-    return {"server_settings": {"search_path": schema}}
+    return {"server_settings": {"search_path": _search_path(schema)}}
 
 
 def build_psycopg_options(schema: str) -> str | None:
@@ -42,7 +53,7 @@ def build_psycopg_options(schema: str) -> str | None:
     """
     if not schema:
         return None
-    return f"-c search_path={schema}"
+    return f"-c search_path={_search_path(schema)}"
 
 
 def _split_libpq_options(options: str) -> list[str]:
