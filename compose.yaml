@@ -8,6 +8,8 @@ services:
       dockerfile: Containerfile
     restart: unless-stopped
     stop_grace_period: 30s
+    # 远程数据库默认通过桥接网络访问。本地容器服务可在 .env 指定其所在网络。
+    network_mode: "${PODMAN_NETWORK:-bridge}"
     ports:
       - "${GATEWAY_HOST:-127.0.0.1}:${GATEWAY_PORT:-8001}:${GATEWAY_PORT:-8001}"
     environment:
@@ -36,12 +38,6 @@ services:
       timeout: 7s
       retries: 5
       start_period: 60s
-
-networks:
-  # 网关只加入 .env 指定的已有网络，不创建或管理数据服务网络。
-  default:
-    external: true
-    name: ${PODMAN_NETWORK:-podman}
 
 volumes:
   runtime:

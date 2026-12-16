@@ -1575,20 +1575,22 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
                 configure()
 
     def test_podman_deployment_uses_external_postgres(self):
-        """验证普通和开发部署都只启动网关，通过已有网络和只读凭证连接外部数据库。"""
+        """验证普通和开发部署都只启动网关，部署模板不预选任何主机的数据库或专用网络。"""
         import yaml
+        from dotenv import dotenv_values
 
+        template = dotenv_values(REPO_ROOT / ".env.example", interpolate=False)
+        assert template["DATABASE_URL"] == template["PODMAN_NETWORK"] == ""
         deployment = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
         dev = yaml.safe_load((REPO_ROOT / "compose.dev.yaml").read_text(encoding="utf-8"))
         for manifest in (deployment, dev):
             assert set(manifest["services"]) == {"gateway"}
             assert not manifest["services"]["gateway"].get("depends_on")
-        network = deployment["networks"]["default"]
-        assert network["external"] is True and "PODMAN_NETWORK" in network["name"]
+        assert "networks" not in deployment
+        assert deployment["services"]["gateway"]["network_mode"] == "${PODMAN_NETWORK:-bridge}"
         assert set(deployment["volumes"]) == {"runtime"}
         gateway = deployment["services"]["gateway"]
-        assert "./.env:/run/secrets/feishu_env:ro" in gateway["volumes"]
-        assert not any("connections.env" in str(mount) for mount in gateway["volumes"])
+        assert [m for m in gateway["volumes"] if "/run/secrets/" in str(m)] == ["./.env:/run/secrets/feishu_env:ro"]
         assert "DATABASE_URL" not in gateway["environment"]
         assert "runtime:/app/.deer-flow" in gateway["volumes"]
         assert not any("deer-flow/.deer-flow" in mount for mount in gateway["volumes"])

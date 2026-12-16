@@ -373,7 +373,7 @@ sequenceDiagram
 
 系统直接深度集成于上游 **ByteDance DeerFlow v2.3.0 (`deer-flow/backend`)** 原生 `Gateway + ChannelService` 架构中（复用 `lark-oapi` 独立事件循环长连接、LangGraph 线程持久化映射以及 `runtime.context["channel_user_id"]` 运行时非落盘身份传递），无需额外部署割裂的旁路进程。
 
-根目录的 Podman Compose 项目只管理 `gateway`。数据库实例、账号、扩展和网络均由外部维护。网关从只读挂载的项目 `.env` 读取 `DATABASE_URL` 和 `POSTGRES_SCHEMA`，Compose 通过 `PODMAN_NETWORK` 选择已有网络。项目无需访问主机上的其他服务凭证或管理数据库容器。
+根目录的 Podman Compose 项目只管理 `gateway`。数据库实例、账号、扩展和网络均由外部维护。网关从只读挂载的项目 `.env` 读取 `DATABASE_URL` 和 `POSTGRES_SCHEMA`，默认使用桥接网络访问远程数据库。只有依赖特定容器网络时才需要设置 `PODMAN_NETWORK`。项目无需访问主机上的其他服务凭证或管理数据库容器。
 
 `deer-flow/config.yaml` 将同一组连接参数传给应用 ORM、飞书事件去重、LangGraph Checkpointer 和 Store。首次启动时，网关在已有数据库中初始化指定的项目 Schema、表、索引、约束和版本记录，后续按版本迁移。搜索路径先匹配项目 Schema，再访问 `public` 中的向量类型。单个网关进程在内存中分发实时事件，关闭本地全文索引和历史归档。个人单点登录凭证仅在该进程内有效。
 
@@ -385,7 +385,7 @@ sequenceDiagram
 ├── .env.example                               # 环境变量模板（零真实凭证）
 ├── start.sh                                   # Podman 启停和健康检查
 ├── Containerfile                              # 基于 Python 3.12 构建单进程网关
-├── compose.yaml                               # 单进程 Gateway 与 .env 指定的外部网络
+├── compose.yaml                               # 单进程 Gateway，支持选择容器网络
 ├── deploy/gateway.py                          # 加载密钥、校验数据库配置并启动网关
 ├── docs/
 │   ├── feishu-bot-setup-guide.md              # 飞书机器人零基础创建、6项最小权限一键导入与长连接配置说明书

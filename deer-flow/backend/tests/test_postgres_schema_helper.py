@@ -22,7 +22,7 @@ def test_shared_service_search_path_keeps_vector_visible(monkeypatch):
     monkeypatch.setenv("DEER_FLOW_POSTGRES_EXTERNAL", "1")
     schema = "example_project_2"
     assert build_asyncpg_connect_args(schema) == {"server_settings": {"search_path": "example_project_2,public"}}
-    dsn = dsn_with_search_path("postgresql://mock_app@postgres.invalid/mock_data", schema)
+    dsn = dsn_with_search_path("postgresql://app@postgres.invalid/existing_database", schema)
     assert parse_qs(urlsplit(dsn).query)["options"] == ["-c search_path=example_project_2,public"]
     assert create_schema_sql(schema) == 'CREATE SCHEMA IF NOT EXISTS "example_project_2"'
 

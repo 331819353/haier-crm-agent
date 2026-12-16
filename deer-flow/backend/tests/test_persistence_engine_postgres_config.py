@@ -234,7 +234,7 @@ async def test_external_postgres_bootstraps_schema_without_creating_database(mon
     ):
         try:
             with pytest.raises(_PostgresError) as error:
-                await engine_mod.init_engine(backend="postgres", url="postgresql://postgres.invalid/mock_data", postgres_schema="example_project_2")
+                await engine_mod.init_engine(backend="postgres", url="postgresql://postgres.invalid/existing_database", postgres_schema="example_project_2")
             assert error.value is missing
             assert create_engine.call_args.kwargs["connect_args"]["server_settings"]["search_path"] == "example_project_2,public"
             connection.execute.assert_awaited_once()

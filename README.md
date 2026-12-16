@@ -121,9 +121,11 @@ chmod 600 .env
 | --- | --- |
 | `DATABASE_URL` | 已有 PostgreSQL 的完整连接串。使用网关容器可访问的地址，用户名、密码中的特殊字符须做 URL 编码。 |
 | `POSTGRES_SCHEMA` | 项目专用的单个小写 Schema 名称，例如 `feishurobot`。驱动会自动在搜索路径末尾追加 `public`，用于访问向量扩展。 |
-| `PODMAN_NETWORK` | 网关加入的已有 Podman 网络。本机共用服务使用 `mock-data`。 |
+| `PODMAN_NETWORK` | 可选。留空使用默认桥接网络。仅在通过容器名访问数据服务时填写该服务所在的网络。 |
 
-[配置文件](deer-flow/config.yaml) 直接引用 `$DATABASE_URL` 和 `$POSTGRES_SCHEMA`。外部服务提供已有 PostgreSQL 17 数据库、账号和向量扩展。网关需要创建项目 Schema 以及维护其中表和索引的权限。连接失败时不会另建数据库。切换 Schema 不会自动搬迁原有数据。
+[配置文件](deer-flow/config.yaml) 直接引用 `$DATABASE_URL` 和 `$POSTGRES_SCHEMA`。各环境自行提供已有的 PostgreSQL 数据库和账号。网关需要创建项目 Schema 以及维护其中表和索引的权限。连接失败时不会另建数据库。切换 Schema 不会自动搬迁原有数据。
+
+**在不同主机部署**　每台主机保留自己的 `.env`。macOS 本机通过容器名访问共用服务时，将主机部分设为该服务名，并填写 `PODMAN_NETWORK`。Rocky Linux 通过内网访问外部 PostgreSQL 时，将 `DATABASE_URL` 设为该环境的地址、端口、账号、密码和库名，`PODMAN_NETWORK` 留空。两边都可以单独指定 `POSTGRES_SCHEMA`。切换环境无需修改源码、Compose 清单或网关镜像。
 
 ### 2. 启动和检查
 
