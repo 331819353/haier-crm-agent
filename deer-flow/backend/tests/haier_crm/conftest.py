@@ -9,13 +9,16 @@ import contextvars
 import hashlib
 import hmac
 import json
+import os
 import socket
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 
@@ -66,13 +69,68 @@ def make_test_jwt(
     return f"{header_b64}.{payload_b64}.{sig_b64}"
 
 
+
+def _dotenv_values() -> dict[str, str]:
+    """只读解析项目根目录的 ``.env``（不打印任何值），供测试获取真实数据库配置。"""
+    cached = getattr(_dotenv_values, "_cache", None)
+    if cached is not None:
+        return cached
+    entries: dict[str, str] = {}
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / ".env"
+        if candidate.is_file():
+            for raw_line in candidate.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip().strip("'\"")
+                if key:
+                    entries.setdefault(key, value)
+            break
+    _dotenv_values._cache = entries  # type: ignore[attr-defined]
+    return entries
+
+
+def _live_database_dsn() -> str | None:
+    """返回真实可用的 PostgreSQL DSN，没有则返回 None。
+
+    优先级：显式环境变量 ``DEERFLOW_TEST_POSTGRES_URL`` / ``TEST_POSTGRES_URI``；
+    其次根据项目 ``.env`` 或环境中的 ``DATABASE_*`` 拼装。只负责拼装，不做连通性探测，
+    以便单元测试保持离线；需要真库的用例自行 skip。
+    """
+    for key in ("DEERFLOW_TEST_POSTGRES_URL", "TEST_POSTGRES_URI"):
+        value = (os.getenv(key) or "").strip()
+        if value:
+            return value
+
+    dotenv = _dotenv_values()
+
+    def _setting(key: str, default: str = "") -> str:
+        return (os.getenv(key) or dotenv.get(key) or default).strip()
+
+    host = _setting("DATABASE_HOST")
+    name = _setting("DATABASE_NAME")
+    user = _setting("DATABASE_USER")
+    if not (host and name and user):
+        return None
+    port = _setting("DATABASE_PORT", "5432")
+    password = _setting("DATABASE_PASSWORD")
+    credentials = f"{quote(user, safe='')}:{quote(password, safe='')}" if password else quote(user, safe='')
+    return f"postgresql://{credentials}@{host}:{port}/{name}"
+
+
 @pytest.fixture(autouse=True)
 def reset_haier_singletons(monkeypatch):
     """确保每个测试用例执行前后内存凭证、票据、挂起队列与海尔认证环境变量均彻底隔离重置。"""
     monkeypatch.setenv("FEISHU_APP_ID", "cli_unit_test_offline")
     monkeypatch.setenv("FEISHU_APP_SECRET", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
-    # 网关在加载认证路由时会解析完整配置。只提供离线占位值，测试中不启动或连接数据库。
-    monkeypatch.setenv("DEER_FLOW_POSTGRES_DSN", "postgresql://deerflow@postgres.invalid/deerflow")
+    # 网关在加载认证路由时会解析完整配置。默认只提供离线占位值，测试中不启动或连接数据库。
+    # 需要真实 PostgreSQL 的在线用例通过 TEST_POSTGRES_URI / DEERFLOW_TEST_POSTGRES_URL
+    # 显式接管（见 _live_database_dsn），避免单元测试无意连库拖慢或产生依赖。
+    _offline_dsn = "postgresql://deerflow@postgres.invalid/deerflow"
+    monkeypatch.setenv("DEER_FLOW_POSTGRES_DSN", _offline_dsn)
     monkeypatch.setenv("POSTGRES_SCHEMA", "feishurobot")
     for env_key in (
         "HAIER_CN_WEB_USE_ENV_PROXY",

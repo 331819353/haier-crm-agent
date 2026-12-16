@@ -203,6 +203,15 @@ class TestLeadAgentAssembly:
             sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
         )
         monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
+        # ``load_agent_soul`` reads the agent store resolved from config.yaml,
+        # which points at whatever database this machine configured. These cases
+        # only exercise assembly wiring, so stub the soul lookup instead of
+        # requiring a reachable PostgreSQL (the CI checkout has none).
+        monkeypatch.setattr(
+            "deerflow.agents.lead_agent.prompt.load_agent_soul",
+            lambda agent_name, *, user_id=None: None,
+            raising=False,
+        )
         monkeypatch.setattr(
             lead_agent_module,
             "create_chat_model",

@@ -31,6 +31,32 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 DEERFLOW_ROOT = Path(__file__).resolve().parents[3]
 
 
+def _skip_unless_live_database(dotenv_vals: dict[str, str]) -> str:
+    """在线端到端用例必须先有可连的持久化后端，返回可用的 DSN。
+
+    config.yaml 现在默认 ``database.backend: postgres``，装配 lead agent 时会真正
+    探测数据库。与 conftest 使用同一份 DSN 推导逻辑，保证“测试实际使用的连接”和
+    这里的连通性检查一致，避免出现检查通过但内部仍用占位主机的情况。
+    """
+    from .conftest import _live_database_dsn
+
+    dsn = _live_database_dsn()
+    if not dsn:
+        pytest.skip("未配置 TEST_POSTGRES_URI / DATABASE_*，跳过需要真实 PostgreSQL 的在线端到端实测")
+
+    try:
+        import psycopg
+    except ImportError:  # pragma: no cover - 未安装 postgres extra
+        pytest.skip("未安装 psycopg（postgres extra），跳过需要真实 PostgreSQL 的在线端到端实测")
+
+    try:
+        conn = psycopg.connect(dsn, connect_timeout=5)
+    except Exception:  # noqa: BLE001 - 任何连接失败都视为不可用
+        pytest.skip("配置的 PostgreSQL 当前不可连接，跳过需要真实数据库的在线端到端实测")
+    conn.close()
+    return dsn
+
+
 def _load_dotenv_dict(dotenv_path: Path) -> dict[str, str]:
     """只读解析本地 .env 字典（绝不打印或回显任何密钥值）。"""
     entries: dict[str, str] = {}
@@ -498,6 +524,14 @@ class TestReportConvergenceAndE2EStability:
         live_api_key = (dotenv_vals.get("AI_API_KEY") or os.getenv("AI_API_KEY") or "").strip()
         if not live_api_key or live_api_key.startswith("<") or set(live_api_key.lower()) == {"x"}:
             pytest.skip("当前环境未提供真实 AI_API_KEY，跳过在线模型网关端到端报告生成实测")
+
+        # 装配 lead agent 会读取 config.yaml（backend: postgres）并探测持久化后端。
+        # 只有在提供了真实可连的 PostgreSQL 时才跑这条在线端到端用例，否则跳过，
+        # 避免把“数据库不可达”误报成报告生成缺陷。
+        live_dsn = _skip_unless_live_database(dotenv_vals)
+        # autouse fixture 默认给离线占位值，这里显式指向真实数据库，
+        # 让 agent 装配时的持久化探测真正走通。
+        monkeypatch.setenv("DEER_FLOW_POSTGRES_DSN", live_dsn)
 
         live_base_url = (dotenv_vals.get("AI_BASE_URL") or "https://modelapi.haier.net/model/v1").strip()
         live_model = (dotenv_vals.get("AI_BUSINESS_MODEL") or "DeepSeek-V4-Flash").strip()
@@ -1171,10 +1205,15 @@ class TestReportConvergenceAndE2EStability:
         assert seen_tokens[1] < seen_tokens[0]
         assert "青岛海尔生物医疗" in str(res.result[-1].content)
 
-    def test_tightened_config_yaml_loads_cleanly_with_bounded_sandbox_memory_and_summarization(self):
+    def test_tightened_config_yaml_loads_cleanly_with_bounded_sandbox_memory_and_summarization(self, monkeypatch):
         """验证生产 config.yaml 全部防上下文膨胀预算项（沙箱读盘、国内检索、持久摘要、记忆注入、产物句柄上限）均通过 AppConfig 严格校验。"""
         from deerflow.config.app_config import AppConfig
         from deerflow.config.memory_config import MemoryConfig
+
+        # config.yaml 的 database 段用 $DEER_FLOW_POSTGRES_DSN / $POSTGRES_SCHEMA 引用。
+        # 本用例只验证配置能否干净解析，不连库，因此给出离线占位值即可。
+        monkeypatch.setenv("DEER_FLOW_POSTGRES_DSN", "postgresql://deerflow@postgres.invalid/deerflow")
+        monkeypatch.setenv("POSTGRES_SCHEMA", "feishurobot")
 
         cfg_path = DEERFLOW_ROOT / "config.yaml"
         raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}

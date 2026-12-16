@@ -18,6 +18,11 @@ import pytest
 # 网关在 pytest 收集模块时就会读取项目配置，此时普通 fixture 尚未运行。
 # 给离线测试提供无凭证的占位地址。实际 PostgreSQL 集成测试仍由 TEST_POSTGRES_URI 控制。
 os.environ.setdefault("DATABASE_URL", "postgresql://deerflow@postgres.invalid/deerflow")
+# config.yaml 的 database 段用 $DEER_FLOW_POSTGRES_DSN / $POSTGRES_SCHEMA 引用。
+# 纯配置解析类用例（不连库）在收集阶段就需要这些变量存在，否则 AppConfig.resolve_env_variables
+# 会直接抛 ValueError。这里只补离线占位值；需要真实库的用例用 TEST_POSTGRES_URI 显式接管。
+os.environ.setdefault("DEER_FLOW_POSTGRES_DSN", os.environ["DATABASE_URL"])
+os.environ.setdefault("POSTGRES_SCHEMA", "feishurobot")
 
 # Make 'app' and 'deerflow' importable from any working directory
 sys.path.insert(0, str(Path(__file__).parent.parent))

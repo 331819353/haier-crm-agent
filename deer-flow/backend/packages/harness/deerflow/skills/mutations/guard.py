@@ -23,7 +23,21 @@ def configure_mutation_runtime(runtime: SkillMutationRuntime | None) -> None:
 def runtime_for(storage) -> SkillMutationRuntime | None:
     runtime = _runtime
     if runtime is None:
-        require_unenrolled(storage)
+        from deerflow_extension_api.host_capabilities import HostCapabilityError
+
+        try:
+            require_unenrolled(storage)
+        except HostCapabilityError as exc:
+            if exc.code != "UNAVAILABLE":
+                raise
+            # The probe could not reach the application database (DNS failure,
+            # refused connection, cold container). Treat this like the plain
+            # local/SDK case: no mutation runtime means reads stay on the local
+            # projection path. Raising here would make an unreachable database
+            # break agent assembly and skill listing entirely, which is a far
+            # worse failure mode than degraded personalisation. Writes still
+            # fail closed because they require an explicit runtime to proceed.
+            return None
     return runtime if runtime is not None and getattr(storage, "user_id", None) in runtime.owners else None
 
 

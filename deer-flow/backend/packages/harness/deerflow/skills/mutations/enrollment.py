@@ -60,6 +60,14 @@ def require_unenrolled(storage, *, global_scope: bool = False) -> None:
         # Unavailable enrollment is not proof that a write is unmanaged. Do not
         # expose a DB URL or driver diagnostics in the public exception.
         raise HostCapabilityError("UNAVAILABLE", "Cannot verify durable skill enrollment") from exc
+    except Exception as exc:  # noqa: BLE001
+        # Drivers may raise their own connection errors (for example psycopg's
+        # OperationalError on DNS/refused connections) that are neither
+        # SQLAlchemyError nor OSError because the failure happens inside the
+        # DBAPI connect, before SQLAlchemy can wrap it. Enrollment probing must
+        # stay fail-closed, so any connection-time failure maps to UNAVAILABLE
+        # instead of crashing the caller (which would surface raw driver text).
+        raise HostCapabilityError("UNAVAILABLE", "Cannot verify durable skill enrollment") from exc
     finally:
         if engine is not None:
             engine.dispose()
