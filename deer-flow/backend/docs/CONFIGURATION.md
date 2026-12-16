@@ -979,6 +979,7 @@ agent_storage:
 - `backend: file` — the historical layout under `{base_dir}/users/{user_id}/agents/`. Single-node by construction: an agent created on one node is not visible to other nodes without a shared mount.
 - `backend: db` — one row per agent in the shared SQL persistence layer (a new `agents` table), so every node in a multi-instance deployment sees the same agents. Requires `database.backend` to be `sqlite` or `postgres`; the Gateway **fails fast at startup** if it is `memory` (a per-process database cannot share definitions).
 - `agent_storage` is restart-required (the backend is captured at Gateway lifespan startup).
+- Lead assembly uses one runtime configuration for the named agent definition and its SOUL. With `backend: db`, an unavailable store stops that operation, even when a local definition has the same name. Check database connectivity and pool capacity before retrying. Synchronous PostgreSQL connections default to a five-second connection timeout unless the DSN sets `connect_timeout` or the environment sets `PGCONNECT_TIMEOUT`.
 - In a multi-worker Postgres deployment (`GATEWAY_WORKERS > 1`), leaving `agent_storage.backend: file` logs a startup warning — agents written to one node's local disk are invisible to the others, which is exactly the divergence the `db` backend fixes.
 
 Managed subagents also follow this backend selection. With `file`, their directory

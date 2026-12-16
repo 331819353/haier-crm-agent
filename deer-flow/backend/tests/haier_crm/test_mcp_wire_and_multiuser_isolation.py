@@ -196,6 +196,7 @@ class FakeMCPToolCallRequest:
 class TestWireLevelStreamableHTTPMCPAndIsolation:
     """基于本地真实 TCP Streamable-HTTP MCP 服务端验证零静态凭证启动、10 字段返回与多用户隔离。"""
 
+    @pytest.mark.integration
     @pytest.mark.asyncio
     async def test_works_without_static_startup_token_and_returns_all_10_haier_fields(
         self,
@@ -240,6 +241,7 @@ class TestWireLevelStreamableHTTPMCPAndIsolation:
         assert authed_wire_calls, "应当在协议层捕获到真实 HTTP MCP 请求"
         assert all(r.auth_header == f"Bearer {jwt_a}" for r in authed_wire_calls)
 
+    @pytest.mark.integration
     @pytest.mark.asyncio
     async def test_langgraph_runtime_channel_user_id_resolution_without_contextvar(
         self,
@@ -274,6 +276,7 @@ class TestWireLevelStreamableHTTPMCPAndIsolation:
         assert matching
         assert all(r.auth_header == f"Bearer {jwt_runtime}" for r in matching)
 
+    @pytest.mark.integration
     @pytest.mark.asyncio
     async def test_concurrent_same_group_thread_calls_strictly_isolate_per_user_tokens(
         self,
@@ -333,6 +336,7 @@ class TestWireLevelStreamableHTTPMCPAndIsolation:
             else:
                 pytest.fail(f"协议层出现未预期的商机号: {opp_id}")
 
+    @pytest.mark.integration
     @pytest.mark.asyncio
     async def test_unauthenticated_peer_in_same_thread_cannot_borrow_other_users_tokens(
         self,
@@ -363,6 +367,7 @@ class TestWireLevelStreamableHTTPMCPAndIsolation:
         new_requests = mock_haier_mcp_server.recorded_requests[before_count:]
         assert all(r.auth_header != f"Bearer {jwt_a}" for r in new_requests)
 
+    @pytest.mark.integration
     @pytest.mark.asyncio
     async def test_http_401_auto_revokes_vault_token_and_prompts_reauth(
         self,
@@ -394,6 +399,7 @@ class TestWireLevelStreamableHTTPMCPAndIsolation:
         assert jwt_401 not in out
         assert any(kw in out for kw in ("401", "过期", "失效", "重新认证", "/auth", "授权", "认证"))
 
+    @pytest.mark.integration
     @pytest.mark.asyncio
     async def test_http_403_preserves_vault_token_and_forbids_data_fabrication(
         self,
@@ -489,6 +495,7 @@ class TestHaierCRMMCPInterceptor:
 class TestTenUserInstantaneousHighConcurrency:
     """验证 10 人瞬时高并发全链路吞吐、共享 MCP 连接池严格个人凭证隔离、Singleflight 同词合并与飞书限流退避自愈。"""
 
+    @pytest.mark.integration
     @pytest.mark.asyncio
     async def test_ten_simultaneous_users_shared_mcp_pool_strict_token_isolation_and_schema_cache(
         self,
@@ -577,6 +584,7 @@ class TestTenUserInstantaneousHighConcurrency:
         finally:
             set_haier_mcp_shared_pool_transport(None)
 
+    @pytest.mark.integration
     @pytest.mark.asyncio
     async def test_ten_simultaneous_users_end_to_end_feishu_channel_manager_parallel_execution_and_live_log_isolation(
         self,

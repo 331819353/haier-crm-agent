@@ -1,0 +1,5 @@
+# 仅为桥接网络和命名网络发布端口。host 模式由 start.sh 省略本文件。
+services:
+  gateway:
+    ports:
+      - "${GATEWAY_HOST:-127.0.0.1}:${GATEWAY_PORT:-8001}:${GATEWAY_PORT:-8001}"

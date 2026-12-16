@@ -13,6 +13,10 @@ from app.gateway.auth.models import User
 from app.gateway.authz import AuthContext
 from app.gateway.extension_agent_runs import GatewayAgentRunsHost
 
+# Wait for database-backed worker events rather than sleeping. Keep a finite
+# deadline for cold starts on a busy Podman VM, independent of production timers.
+PG_WORKER_TIMEOUT = 60
+
 
 async def _expire_grant(workers, task_id):
     """Move a grant's deadline behind the database clock, keeping the host clock honest."""
@@ -134,35 +138,37 @@ def test_runtime_handle_is_host_owned_redacted_and_released():
 
 
 @pytest_asyncio.fixture
-async def runtime(host, monkeypatch, tmp_path):
+async def runtime(host, monkeypatch, tmp_path, feishu_run_sessions, feishu_graph_connection):
+    """Run the real graph on isolated PostgreSQL state with the normal single-process event bridge."""
     import asyncio
 
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
     from langchain_core.messages import AIMessage, ToolMessage
-    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     from langgraph.graph import MessagesState, StateGraph
     from langgraph.runtime import Runtime
-    from langgraph.store.memory import InMemoryStore
+    from langgraph.store.postgres.aio import AsyncPostgresStore
     from langgraph.types import interrupt
 
     from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
-    from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
+    from deerflow.persistence.run import RunRepository
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
     from deerflow.runtime import RunManager
-    from deerflow.runtime.events.store.memory import MemoryRunEventStore
-    from deerflow.runtime.runs.store.memory import MemoryRunStore
+    from deerflow.runtime.events.store.db import DbRunEventStore
     from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 
     control, request, _ = host
     state = request.app.state
     state.agent_runs_host = control
-    state.checkpointer = InMemorySaver()
-    state.store = InMemoryStore()
-    state.thread_store = MemoryThreadMetaStore(state.store)
-    state.run_store = MemoryRunStore()
+    state.checkpointer = AsyncPostgresSaver(feishu_graph_connection)
+    state.store = AsyncPostgresStore(feishu_graph_connection)
+    state.thread_store = ThreadMetaRepository(feishu_run_sessions)
+    state.run_store = RunRepository(feishu_run_sessions)
     state.run_manager = RunManager(store=state.run_store)
-    state.run_event_store = MemoryRunEventStore()
+    state.run_event_store = DbRunEventStore(feishu_run_sessions)
     state.stream_bridge = MemoryStreamBridge()
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
     set_app_config(AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}}))
     entered = asyncio.Event()
     handles = []
@@ -222,6 +228,7 @@ async def runtime(host, monkeypatch, tmp_path):
         reset_app_config()
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_real_run_lifecycle_and_automatic_followup(runtime):
     runs, state, request, entered, handles = runtime
@@ -548,14 +555,14 @@ async def test_evidence_persistence_failure_prevents_execution(runtime, monkeypa
         await runs.configuration_evidence(thread_id=thread, run_id=run.run_id)
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
-async def test_peer_takeover_during_assembly_is_not_undone_by_evidence(runtime, monkeypatch, tmp_path):
+async def test_peer_takeover_during_assembly_is_not_undone_by_evidence(runtime, monkeypatch):
     """A peer reclaims the run while this worker assembles; evidence must not revive the row."""
     import asyncio
     from datetime import UTC, datetime, timedelta
 
     from sqlalchemy import update
-    from test_run_repository import _cleanup, _make_repo
 
     from deerflow.config.run_ownership_config import RunOwnershipConfig
     from deerflow.persistence.run.model import RunRow
@@ -563,8 +570,7 @@ async def test_peer_takeover_during_assembly_is_not_undone_by_evidence(runtime, 
     from deerflow.runtime.assembly_evidence import EVIDENCE_KEY
 
     runs, state, _, _, handles = runtime
-    repository = await _make_repo(tmp_path)
-    state.run_store = repository
+    repository = state.run_store
     await state.run_manager.shutdown()
     ownership = RunOwnershipConfig(heartbeat_enabled=True, lease_seconds=30, grace_seconds=1)
     state.run_manager = RunManager(store=repository, run_ownership_config=ownership, worker_id="worker-a")
@@ -607,7 +613,6 @@ async def test_peer_takeover_during_assembly_is_not_undone_by_evidence(runtime, 
         assert (await repository.get(run.run_id, user_id=None))["status"] == "error"
     finally:
         await state.run_manager.shutdown()
-        await _cleanup()
 
 
 @pytest.mark.asyncio
@@ -644,19 +649,18 @@ async def test_execution_fence_namespace_and_host_prerequisites(runtime):
         await runs.start(thread_id=thread_id, input={}, execution_fence=ExecutionFence("test.fenced", "workflow", "owner", 1))
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
-async def test_host_forwards_fence_to_atomic_admission(runtime, monkeypatch, tmp_path):
+async def test_host_forwards_fence_to_atomic_admission(runtime, monkeypatch):
     from deerflow_extension_api import ExecutionFence
     from sqlalchemy import insert
-    from test_run_repository import _cleanup, _make_repo
 
     from deerflow.config.run_ownership_config import RunOwnershipConfig
     from deerflow.persistence.extension_leases.model import ExtensionExecutionLeaseRow
     from deerflow.runtime import RunManager
 
     runs, state, request, _, _ = runtime
-    repository = await _make_repo(tmp_path)
-    state.run_store = repository
+    repository = state.run_store
     await state.run_manager.shutdown()
     state.run_manager = RunManager(store=repository, run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True))
     # Transport is irrelevant to this admission test; advertise its prerequisite
@@ -675,7 +679,6 @@ async def test_host_forwards_fence_to_atomic_admission(runtime, monkeypatch, tmp
         assert "execution fence" in str(failure.value)
     finally:
         await state.run_manager.shutdown()
-        await _cleanup()
 
 
 @pytest.mark.asyncio
@@ -799,35 +802,35 @@ async def test_restored_delegated_handle_is_plugin_scoped_with_extension_origin(
         runs.for_plugin("other")
 
 
+async def _stop_coordination(state):
+    """Drain an in-flight query before cancelling the coordinator on a shared test connection.
+
+    PostgreSQL drivers can invalidate the connection if cancellation interrupts SQL.
+    Stop between sessions so the gateway can still persist its shutdown and restart.
+    """
+    workers = state.coordination_workers
+    async with workers.repo._sessions.kw["gate"]:
+        await workers.close()
+
+
 @pytest_asyncio.fixture
-async def worker_gateway(runtime, tmp_path):
+async def worker_gateway(runtime, feishu_run_sessions):
+    """Use the same rollback-only repositories for the worker and HTTP transport."""
     import asyncio
 
     from httpx import ASGITransport, AsyncClient
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from app.gateway.coordination_workers import CoordinationWorkers
     from app.gateway.routers import coordination, thread_runs
-    from deerflow.persistence.bootstrap import bootstrap_schema
     from deerflow.persistence.channel_connections.sql import ChannelConnectionRepository
     from deerflow.persistence.coordination.workers import CoordinationWorkerRepository
-    from deerflow.persistence.run import RunRepository
     from deerflow.persistence.user.model import UserRow
-    from deerflow.runtime import RunManager
     from deerflow.runtime.user_context import reset_current_user, set_current_user
 
     runs, state, request, entered, _ = runtime
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'workers.db'}")
-    # Match the Gateway journal mode so concurrent readers do not block worker commits.
-    async with engine.connect() as connection:
-        await connection.exec_driver_sql("PRAGMA journal_mode=WAL")
-    await bootstrap_schema(engine, backend="sqlite")
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    async with factory.begin() as session:
+    factory = feishu_run_sessions
+    async with factory() as session, session.begin():
         session.add(UserRow(id=str(request.state.user.id), email=request.state.user.email))
-    state.run_store = RunRepository(factory)
-    await state.run_manager.shutdown()
-    state.run_manager = RunManager(store=state.run_store)
     state.coordination_workers = CoordinationWorkers(CoordinationWorkerRepository(factory), state.agent_runs_host, ChannelConnectionRepository(factory))
     state.release_worker = asyncio.Event()
     state.observed_worker_settings = []
@@ -845,9 +848,8 @@ async def worker_gateway(runtime, tmp_path):
         async with AsyncClient(transport=ASGITransport(app=authenticated), base_url="http://gateway") as client:
             yield client, runs, state, entered, str(request.state.user.id)
     finally:
-        await state.coordination_workers.close()
+        await _stop_coordination(state)
         await state.run_manager.shutdown()
-        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -885,10 +887,11 @@ async def test_managed_worker_task_list_requires_owner_read_access(worker_gatewa
     assert (await client.get(url)).status_code == 403
 
 
-async def _wait_for_worker(client, task_id, section, field, value):
+async def _wait_for_worker(client, task_id, section, field, value, *, timeout=12):
+    """Poll the real gateway, allowing a separate deadline for multi-worker database round trips."""
     import asyncio
 
-    async with asyncio.timeout(12):
+    async with asyncio.timeout(timeout):
         while True:
             response = await client.get(f"/api/coordination/tasks/{task_id}")
             response.raise_for_status()
@@ -1409,7 +1412,7 @@ async def _queue_behind_worker_question(worker_gateway):
     run_id = first["execution"]["run_id"]
     followup = "Format the result as a table"
     try:
-        await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.wait_for(entered.wait(), PG_WORKER_TIMEOUT)
         queued = await client.post(f"/api/threads/{thread}/runs/{run_id}/inputs", json={"mode": "queue", "request_id": "format", "text": followup})
         assert queued.raise_for_status().json()["status"] == "pending"
     finally:
@@ -1425,7 +1428,7 @@ async def _assert_worker_question_pending(worker_gateway, task_id, thread):
     client, _, state, _, owner = worker_gateway
     workers = state.coordination_workers
     if driver := workers._drivers.get((owner, task_id)):
-        await asyncio.wait_for(asyncio.shield(driver), 10)
+        await asyncio.wait_for(asyncio.shield(driver), PG_WORKER_TIMEOUT)
     (receipt,) = (await client.get(f"/api/threads/{thread}/inputs")).raise_for_status().json()["items"]
     assert receipt["status"] == "pending" and "run_id" not in receipt
     assert (await workers.repo.view(owner, task_id))["execution"]["status"] == "waiting_for_clarification"
@@ -1442,7 +1445,7 @@ async def _answer_worker(client, thread, key="answer"):
 
 async def _assert_worker_reply_order(worker_gateway, task_id, thread, followup, answer_id):
     client, _, state, _, owner = worker_gateway
-    await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    await _wait_for_worker(client, task_id, "task", "status", "succeeded", timeout=PG_WORKER_TIMEOUT)
     (receipt,) = (await client.get(f"/api/threads/{thread}/inputs")).raise_for_status().json()["items"]
     assert receipt["status"] == "applied" and receipt["run_id"] != answer_id
     runs, _ = await state.coordination_workers.authority(owner, task_id)
@@ -1494,11 +1497,12 @@ async def test_managed_worker_keeps_queued_text_until_clarification_is_answered(
     assert await _answer_worker(client, thread) == answer_id
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
-async def test_worker_recovers_question_saved_before_run_shutdown(worker_gateway, monkeypatch, tmp_path):
+async def test_worker_recovers_question_saved_before_run_shutdown(worker_gateway, monkeypatch, feishu_graph_connection):
     import asyncio
 
-    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
     from deerflow.persistence.coordination.workers import WORKER_CHECKPOINT_RUN, WORKER_SHUTDOWN
     from deerflow.runtime.runs import worker
@@ -1514,26 +1518,24 @@ async def test_worker_recovers_question_saved_before_run_shutdown(worker_gateway
             await release.wait()
         return await produced(*args, **kwargs)
 
-    path = str(tmp_path / "checkpoints.sqlite")
-    async with AsyncSqliteSaver.from_conn_string(path) as saver:
-        state.checkpointer = saver
-        monkeypatch.setattr(worker, "_produced_output_paths", pause_after_graph)
-        try:
-            task_id, thread, run_id, followup = await _queue_behind_worker_question(worker_gateway)
-            await asyncio.wait_for(saved.wait(), 10)
-            await state.coordination_workers.close()
-            await state.run_manager.shutdown()
-        finally:
-            release.set()
-        assert (await runs.wait_coordination_worker(thread_id=thread, run_id=run_id)).stop_reason == WORKER_SHUTDOWN
-    async with AsyncSqliteSaver.from_conn_string(path) as saver:
-        state.checkpointer = saver
-        checkpoint = await runs.get_state(thread_id=thread)
-        assert checkpoint["metadata"][WORKER_CHECKPOINT_RUN] == run_id and not checkpoint["next"]
-        await _restart_coordination(state)
-        await _assert_worker_question_pending(worker_gateway, task_id, thread)
-        answer_id = await _answer_worker(client, thread)
-        await _assert_worker_reply_order(worker_gateway, task_id, thread, followup, answer_id)
+    monkeypatch.setattr(worker, "_produced_output_paths", pause_after_graph)
+    try:
+        task_id, thread, run_id, followup = await _queue_behind_worker_question(worker_gateway)
+        await asyncio.wait_for(saved.wait(), PG_WORKER_TIMEOUT)
+        await _stop_coordination(state)
+        await state.run_manager.shutdown()
+    finally:
+        release.set()
+    assert (await runs.wait_coordination_worker(thread_id=thread, run_id=run_id)).stop_reason == WORKER_SHUTDOWN
+
+    # Recreate the saver while preserving only the checkpoint rows in the outer transaction.
+    state.checkpointer = AsyncPostgresSaver(feishu_graph_connection)
+    checkpoint = await runs.get_state(thread_id=thread)
+    assert checkpoint["metadata"][WORKER_CHECKPOINT_RUN] == run_id and not checkpoint["next"]
+    await _restart_coordination(state)
+    await _assert_worker_question_pending(worker_gateway, task_id, thread)
+    answer_id = await _answer_worker(client, thread)
+    await _assert_worker_reply_order(worker_gateway, task_id, thread, followup, answer_id)
 
 
 @pytest.mark.asyncio
@@ -1727,8 +1729,7 @@ async def test_coordinator_recovers_its_decision_and_runs_dependent_workers(work
     assert (await client.post(url, json={**body, "run": {"recursion_limit": 401}})).status_code == 409
     async with asyncio.timeout(8):
         if (driver := state.coordination_workers._drivers.get((owner, task_id))) is not None:
-            # Shield the driver so the outer timeout cannot cancel its SQLite
-            # query mid-transaction and leave the writer lock held.
+            # Let the driver finish the database operation before releasing its savepoint.
             await asyncio.shield(driver)
         assert (await runs.get(thread_id=first["assignment"]["thread_id"], run_id=planner_run)).status == "success"
     planned = (await client.get(f"{url}/{task_id}")).raise_for_status().json()
@@ -2115,12 +2116,13 @@ async def _restart_coordination(state):
     await state.coordination_workers.recover_once()
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("previous_outcome", ["completed", "shutdown", "cancel-takeover", "orphan-no-checkpoint"])
-async def test_managed_worker_restart_reconciles_the_persisted_task(worker_gateway, tmp_path, previous_outcome):
+async def test_managed_worker_restart_reconciles_the_persisted_task(worker_gateway, feishu_graph_connection, previous_outcome):
     import asyncio
 
-    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
     from deerflow.config.app_config import get_app_config
     from deerflow.runtime import ORPHAN_RECOVERY_STOP_REASON
@@ -2129,27 +2131,26 @@ async def test_managed_worker_restart_reconciles_the_persisted_task(worker_gatew
     client, runs, state, entered, _ = worker_gateway
     limit = get_app_config().max_recursion_limit
     settings = {"recursion_limit": limit + 100, "thinking_enabled": False, "is_plan_mode": True}
-    path = str(tmp_path / "checkpoints.sqlite")
-    async with AsyncSqliteSaver.from_conn_string(path) as saver:
-        if previous_outcome != "orphan-no-checkpoint":
-            state.checkpointer = saver
-        first = (await client.post("/api/coordination/tasks", json={"objective": "wait", "request_id": "restart", "run": settings})).raise_for_status().json()
-        task_id, run_id, thread = first["task"]["id"], first["execution"]["run_id"], first["assignment"]["thread_id"]
-        await asyncio.wait_for(entered.wait(), 10)
-        await state.coordination_workers.close()
-        if previous_outcome == "completed":
-            state.release_worker.set()
-            assert (await runs.wait_coordination_worker(thread_id=thread, run_id=run_id)).status == "success"
-        await state.run_manager.shutdown()
-        if previous_outcome == "cancel-takeover":
-            await state.run_store.update_status(run_id, "error", error="Run reclaimed by worker during cancellation", stop_reason=ORPHAN_RECOVERY_STOP_REASON)
-        elif previous_outcome == "orphan-no-checkpoint":
-            await state.run_store.update_status(run_id, "error", error=STARTUP_ORPHAN_RECOVERY_ERROR, stop_reason=ORPHAN_RECOVERY_STOP_REASON)
-    async with AsyncSqliteSaver.from_conn_string(path) as saver:
-        state.checkpointer = saver
-        await _restart_coordination(state)
+    first = (await client.post("/api/coordination/tasks", json={"objective": "wait", "request_id": "restart", "run": settings})).raise_for_status().json()
+    task_id, run_id, thread = first["task"]["id"], first["execution"]["run_id"], first["assignment"]["thread_id"]
+    await asyncio.wait_for(entered.wait(), PG_WORKER_TIMEOUT)
+    await _stop_coordination(state)
+    if previous_outcome == "completed":
         state.release_worker.set()
-        finished = await _wait_for_worker(client, task_id, "task", "status", "failed" if previous_outcome in ("cancel-takeover", "orphan-no-checkpoint") else "succeeded")
+        assert (await runs.wait_coordination_worker(thread_id=thread, run_id=run_id)).status == "success"
+    await state.run_manager.shutdown()
+    if previous_outcome == "cancel-takeover":
+        await state.run_store.update_status(run_id, "error", error="Run reclaimed by worker during cancellation", stop_reason=ORPHAN_RECOVERY_STOP_REASON)
+    elif previous_outcome == "orphan-no-checkpoint":
+        # Simulate losing this one checkpoint inside the isolated transaction.
+        await state.checkpointer.adelete_thread(thread)
+        await state.run_store.update_status(run_id, "error", error=STARTUP_ORPHAN_RECOVERY_ERROR, stop_reason=ORPHAN_RECOVERY_STOP_REASON)
+
+    # Recreate the saver while preserving only the checkpoint rows in the outer transaction.
+    state.checkpointer = AsyncPostgresSaver(feishu_graph_connection)
+    await _restart_coordination(state)
+    state.release_worker.set()
+    finished = await _wait_for_worker(client, task_id, "task", "status", "failed" if previous_outcome in ("cancel-takeover", "orphan-no-checkpoint") else "succeeded")
     assert finished["assignment"]["thread_id"] == thread
     assert finished["execution"]["turn"] == (2 if previous_outcome == "shutdown" else 1)
     assert state.observed_worker_settings == [(limit, False, True)] * finished["execution"]["turn"]
@@ -2217,6 +2218,7 @@ async def test_managed_worker_restart_finishes_a_previously_fenced_cancellation(
     assert finished["execution"]["status"] == "cancelled"
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_bound_channel_grant_is_invalid_after_reconnect_and_owner_can_reauthorize(worker_gateway):
     import asyncio
@@ -2244,6 +2246,7 @@ async def test_bound_channel_grant_is_invalid_after_reconnect_and_owner_can_reau
     assert (await client.get(url)).json()["authorization_required"] is True
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "delivery",
@@ -2260,7 +2263,8 @@ async def test_bound_channel_grant_is_invalid_after_reconnect_and_owner_can_reau
         "upload-rejected",
     ],
 )
-async def test_feishu_private_task_receipt_and_proactive_delivery(worker_gateway, monkeypatch, tmp_path, delivery):
+async def test_feishu_private_task_receipt_and_proactive_delivery(worker_gateway, monkeypatch, delivery):
+    """Deliver through the real gateway and isolated SQL stores with only the Feishu HTTP transport replaced."""
     import asyncio
     import json
     import threading
@@ -2277,7 +2281,7 @@ async def test_feishu_private_task_receipt_and_proactive_delivery(worker_gateway
 
     from app.channels.feishu import FeishuChannel
     from app.channels.service import ChannelService
-    from app.channels.store import JsonChannelStore
+    from app.channels.store import SqlChannelStore
     from app.scheduler.notification_delivery import NotificationDeliveryWorker
     from deerflow.config.paths import get_paths
     from deerflow.persistence.notification_deliveries import NotificationDeliveryRepository
@@ -2292,8 +2296,9 @@ async def test_feishu_private_task_receipt_and_proactive_delivery(worker_gateway
     sessions = connections.session_factory
     preferences = ImNotificationPreferencesRepository(sessions)
     outbox = NotificationDeliveryRepository(sessions)
-    channels = ChannelService(connection_repo=connections, require_bound_identity=True, store=JsonChannelStore(tmp_path / "im.json"), dispatch_coordination_task=tasks.dispatch_bound_channel)
-    channel = FeishuChannel(channels.bus, {"connection_repo": connections})
+    channels = ChannelService(connection_repo=connections, require_bound_identity=True, store=SqlChannelStore(sessions), dispatch_coordination_task=tasks.dispatch_bound_channel)
+    # The task receipt transport below reads classic Feishu card elements.
+    channel = FeishuChannel(channels.bus, {"connection_repo": connections, "haier_crm_enabled": False})
     channel._main_loop = loop = asyncio.get_running_loop()
     channel._running = True
     channel._thread = Mock()
@@ -2355,7 +2360,9 @@ async def test_feishu_private_task_receipt_and_proactive_delivery(worker_gateway
         return_value=AIMessage(content="", tool_calls=[{"name": "submit_task_decision", "id": "plan", "args": {"tasks": [{"key": "one", "objective": "wait"}, {"key": "two", "objective": "finish"}]}}])
     )
     monkeypatch.setattr("app.gateway.coordinator_agent.create_chat_model", lambda **_: model)
-    monkeypatch.setattr("app.gateway.coordination_workers.RECOVERY_INTERVAL", 0.05)
+    # Recovery is also event-driven. Polling every 50 ms competes with the
+    # coordinator for the same PostgreSQL connection during a cold start.
+    monkeypatch.setattr("app.gateway.coordination_workers.RECOVERY_INTERVAL", 1)
 
     message = SimpleNamespace(chat_id="oc_private", message_id="om_start", chat_type="p2p", message_type="text", content=json.dumps({"text": "/task start Write a report"}))
     event = SimpleNamespace(event=SimpleNamespace(message=message, sender=SimpleNamespace(sender_id=SimpleNamespace(open_id="ou_test"))))
@@ -2408,15 +2415,17 @@ async def test_feishu_private_task_receipt_and_proactive_delivery(worker_gateway
     tasks.start_recovery()
     try:
         await asyncio.to_thread(channel._on_message, event)
-        ack = await asyncio.wait_for(receipts.get(), 5)
+        # This uses a real coordinator and two workers over the Podman PostgreSQL
+        # connection. Wait on events, allowing for cold imports and database I/O.
+        ack = await asyncio.wait_for(receipts.get(), 15)
         task_id = ack.splitlines()[0].removeprefix("Task ID: ")
-        await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.wait_for(entered.wait(), PG_WORKER_TIMEOUT)
         await worker().run_once(now=datetime.now(UTC))
         assert sent == uploads == []
         if delivery == "muted-at-settlement":
             await preferences.patch(owner, {"feishu": False})
         state.release_worker.set()
-        final = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+        final = await _wait_for_worker(client, task_id, "task", "status", "succeeded", timeout=PG_WORKER_TIMEOUT)
         assert "channel_origin" not in final["task"]
         assert len(final["children"]) == 2
         planner = await state.run_store.get(final["execution"]["run_id"], user_id=owner)
@@ -2559,7 +2568,7 @@ async def test_managed_worker_background_cancellation_survives_grant_rotation(wo
     await asyncio.wait_for(entered.wait(), 10)
 
     await state.coordination_workers.repo.request_cancel(owner, task_id, expected_revision=first["task"]["revision"])
-    await state.coordination_workers.close()
+    await _stop_coordination(state)
 
     started, release = asyncio.Event(), asyncio.Event()
     original_cancel = type(runs).cancel

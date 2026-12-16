@@ -2,17 +2,17 @@ name: feishurobot
 
 services:
   gateway:
-    image: localhost/feishurobot-gateway:local
+    image: "${FEISHU_GATEWAY_IMAGE:-localhost/feishurobot-gateway:local}"
     build:
       context: .
       dockerfile: Containerfile
     restart: unless-stopped
     stop_grace_period: 30s
-    # 远程数据库默认通过桥接网络访问。本地容器服务可在 .env 指定其所在网络。
+    # host 直接使用宿主机的监听地址。其余网络由 compose.override.yaml 发布端口。
     network_mode: "${PODMAN_NETWORK:-bridge}"
-    ports:
-      - "${GATEWAY_HOST:-127.0.0.1}:${GATEWAY_PORT:-8001}:${GATEWAY_PORT:-8001}"
     environment:
+      PODMAN_NETWORK: "${PODMAN_NETWORK:-bridge}"
+      GATEWAY_HOST: "${GATEWAY_HOST:-127.0.0.1}"
       GATEWAY_PORT: "${GATEWAY_PORT:-8001}"
       HAIER_SERVER_IP: "${HAIER_SERVER_IP:-${FEISHU_HOST_IP:-127.0.0.1}}"
       DEER_FLOW_DATE_TIMEZONE: "${DEER_FLOW_DATE_TIMEZONE:-Asia/Shanghai}"
@@ -33,7 +33,7 @@ services:
         - CMD
         - python
         - -c
-        - "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ['GATEWAY_PORT'] + '/health/ready', timeout=5).close()"
+        - "from gateway import check_health; check_health()"
       interval: 10s
       timeout: 7s
       retries: 5

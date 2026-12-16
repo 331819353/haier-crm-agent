@@ -685,17 +685,6 @@ def _make_allowlist_exc(model: str):
     )
 
 
-async def _make_channel_connection_repo(tmp_path: Path):
-    from deerflow.persistence.channel_connections import ChannelConnectionRepository, ChannelCredentialCipher
-    from deerflow.persistence.engine import get_session_factory, init_engine
-
-    await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'channel-connections.db'}", sqlite_dir=str(tmp_path))
-    return ChannelConnectionRepository(
-        get_session_factory(),
-        cipher=ChannelCredentialCipher.from_key("test-channel-key"),
-    )
-
-
 def _make_stream_part(event: str, data):
     return SimpleNamespace(event=event, data=data)
 
@@ -7400,16 +7389,17 @@ class TestChannelManagerBoundIdentityPolicy:
                 CHANNEL_RUN_POLICY["webhook-fixture"] = original
 
 
+@pytest.mark.integration
 class TestChannelManagerConnectionRouting:
     def test_connection_scoped_conversations_do_not_share_threads(self, tmp_path, monkeypatch):
+        from support.feishu_postgres import run_with_channel_repository
+
         from app.channels.manager import ChannelManager
         from app.gateway.internal_auth import INTERNAL_OWNER_USER_ID_HEADER_NAME
-        from deerflow.persistence.engine import close_engine
 
         monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
 
-        async def go():
-            repo = await _make_channel_connection_repo(tmp_path)
+        async def go(repo):
             alice = await repo.upsert_connection(
                 owner_user_id="alice",
                 provider="slack",
@@ -7481,10 +7471,7 @@ class TestChannelManagerConnectionRouting:
             assert first_run_headers[INTERNAL_OWNER_USER_ID_HEADER_NAME] == "alice"
             assert second_run_headers[INTERNAL_OWNER_USER_ID_HEADER_NAME] == "bob"
 
-        try:
-            _run(go())
-        finally:
-            _run(close_engine())
+        _run(run_with_channel_repository(go))
 
 
 # ---------------------------------------------------------------------------
@@ -8375,6 +8362,11 @@ class TestDiscordChannel:
 
 
 class TestFeishuChannel:
+    """Exercise generic routing and classic cards without the CRM login gate.
+
+    The Haier suite covers the default authenticated channel and Card 2.0.
+    """
+
     @pytest.mark.parametrize(
         ("coordination_enabled", "text", "chat_type", "reply"),
         [
@@ -8401,7 +8393,7 @@ class TestFeishuChannel:
             client = _make_mock_langgraph_client()
             client.runs.stream.return_value = _make_async_iterator([_make_stream_part("values", {"messages": [{"type": "ai", "content": "Hello from agent!"}]})])
             manager._client = client
-            channel = FeishuChannel(bus, {})
+            channel = FeishuChannel(bus, {"haier_crm_enabled": False})
             channel._main_loop = asyncio.get_running_loop()
             channel._open_threadsafe_future_intake()
             event = MagicMock()
@@ -8452,7 +8444,7 @@ class TestFeishuChannel:
         async def go():
             bus = MessageBus()
             bus.publish_inbound = AsyncMock()
-            channel = FeishuChannel(bus, config={})
+            channel = FeishuChannel(bus, config={"haier_crm_enabled": False})
 
             reply_started = asyncio.Event()
             release_reply = asyncio.Event()
@@ -8494,7 +8486,7 @@ class TestFeishuChannel:
         async def go():
             bus = MessageBus()
             bus.publish_inbound = AsyncMock()
-            channel = FeishuChannel(bus, config={})
+            channel = FeishuChannel(bus, config={"haier_crm_enabled": False})
 
             reply_started = asyncio.Event()
             release_reply = asyncio.Event()
@@ -8537,7 +8529,7 @@ class TestFeishuChannel:
             bus = MessageBus()
             bus.publish_inbound = AsyncMock()
             store = JsonChannelStore(path=Path(tempfile.mkdtemp()) / "store.json")
-            channel = FeishuChannel(bus, config={"channel_store": store})
+            channel = FeishuChannel(bus, config={"channel_store": store, "haier_crm_enabled": False})
             channel._api_client = MagicMock()
 
             reply_started = asyncio.Event()
@@ -8613,7 +8605,7 @@ class TestFeishuChannel:
 
         async def go():
             bus = MessageBus()
-            channel = FeishuChannel(bus, config={})
+            channel = FeishuChannel(bus, config={"haier_crm_enabled": False})
 
             channel._api_client = MagicMock()
             channel._ReplyMessageRequest = ReplyMessageRequest
@@ -8684,7 +8676,7 @@ class TestFeishuChannel:
 
         async def go():
             bus = MessageBus()
-            channel = FeishuChannel(bus, config={})
+            channel = FeishuChannel(bus, config={"haier_crm_enabled": False})
 
             channel._api_client = MagicMock()
             channel._ReplyMessageRequest = ReplyMessageRequest
@@ -8766,7 +8758,7 @@ class TestFeishuChannel:
                 await super().set_thread_id(channel_name, chat_id, thread_id, topic_id=topic_id, user_id=user_id)
 
         store = RecordingStore(tmp_path / "store.json")
-        channel = FeishuChannel(MessageBus(), config={"channel_store": store})
+        channel = FeishuChannel(MessageBus(), config={"channel_store": store, "haier_crm_enabled": False})
         channel._api_client = MagicMock()
         channel._ReplyMessageRequest = ReplyMessageRequest
         channel._ReplyMessageRequestBody = ReplyMessageRequestBody
@@ -9107,7 +9099,8 @@ class TestFeishuCardSuccessChecks:
 
         async def go():
             bus = MessageBus()
-            channel = FeishuChannel(bus, config={})
+            # The generic fallback sends plain text, while CRM sends a Card 2.0 payload.
+            channel = FeishuChannel(bus, config={"haier_crm_enabled": False})
             channel._api_client = MagicMock()
 
             channel._running_card_ids["om-source-msg"] = "om-running-card"

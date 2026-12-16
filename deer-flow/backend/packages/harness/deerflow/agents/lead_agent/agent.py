@@ -60,7 +60,7 @@ from deerflow.authz.provider import AuthzDecision, AuthzRequest
 from deerflow.authz.runtime import resolve_authorization_provider
 from deerflow.authz.tool_filter import apply_tool_authorization
 from deerflow.config.agents_config import load_agent_config, validate_agent_name
-from deerflow.config.app_config import AppConfig, get_app_config
+from deerflow.config.app_config import AppConfig, get_app_config, pop_current_app_config, push_current_app_config
 from deerflow.config.computer_use_config import ComputerUseConfig
 from deerflow.config.memory_config import should_use_memory_tools
 from deerflow.config.subagents_config import (
@@ -1052,6 +1052,25 @@ def _assemble_lead_agent(
     app_config: AppConfig,
     skill_storage: SkillStorage | None = None,
 ) -> LeadAgentAssembly:
+    """Keep nested store lookups on the run's snapshot, including during prompt rendering.
+
+    Both entry points reach this boundary. Restore the enclosing request's
+    context even if a store fails or a tool rejects the agent definition.
+    """
+    push_current_app_config(app_config)
+    try:
+        return _assemble_from_snapshot(config, app_config=app_config, skill_storage=skill_storage)
+    finally:
+        pop_current_app_config()
+
+
+def _assemble_from_snapshot(
+    config: RunnableConfig,
+    *,
+    app_config: AppConfig,
+    skill_storage: SkillStorage | None,
+) -> LeadAgentAssembly:
+    """Resolve the agent, tools and prompt together under the selected runtime configuration."""
     # Lazy import to avoid circular dependency
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 

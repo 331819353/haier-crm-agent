@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 import json
-import os
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Event, get_ident
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, event, select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import event, select
 
 from deerflow.config.subagents_config import SubagentsAppConfig
-from deerflow.persistence.base import Base
 from deerflow.persistence.managed_subagents import (
     ManagedSubagentDefinition,
     ManagedSubagentExistsError,
@@ -25,7 +21,6 @@ from deerflow.persistence.managed_subagents.base import normalize_managed_subage
 from deerflow.persistence.managed_subagents.file import FileManagedSubagentStore
 from deerflow.persistence.managed_subagents.model import ManagedSubagentRow
 from deerflow.persistence.managed_subagents.sql import SqlManagedSubagentStore
-from deerflow.persistence.postgres_schema import dsn_with_search_path
 from deerflow.subagents import registry
 
 
@@ -46,38 +41,12 @@ def file_store(tmp_path, monkeypatch):
 
 
 @pytest.fixture()
-def sql_store(tmp_path, request):
-    if getattr(request, "param", "sqlite") == "sqlite":
-        store = SqlManagedSubagentStore(f"sqlite:///{tmp_path}/managed.db")
-        engine = store._Session.kw["bind"]
-        try:
-            Base.metadata.create_all(engine, tables=[ManagedSubagentRow.__table__])
-            yield store
-        finally:
-            engine.dispose()
-        return
-
-    uri = os.environ.get("TEST_POSTGRES_URI")
-    if not uri:
-        pytest.skip("requires TEST_POSTGRES_URI (managed subagents on PostgreSQL)")
-    schema = f"managed_subagents_{uuid.uuid4().hex}"
-    admin = create_engine(make_url(uri).set(drivername="postgresql+psycopg"))
-    with admin.begin() as connection:
-        connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-    url = make_url(dsn_with_search_path(uri, schema)).set(drivername="postgresql+psycopg")
-    store = SqlManagedSubagentStore(url.render_as_string(hide_password=False))
-    engine = store._Session.kw["bind"]
-    try:
-        Base.metadata.create_all(engine, tables=[ManagedSubagentRow.__table__])
-        yield store
-    finally:
-        engine.dispose()
-        with admin.begin() as connection:
-            connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-        admin.dispose()
+def sql_store(feishu_agent_db):
+    """Share the transaction with any registry observer constructed from this store's URL."""
+    return SqlManagedSubagentStore(feishu_agent_db.app_sync_sqlalchemy_url)
 
 
-@pytest.mark.parametrize("store_fixture", ["file_store", "sql_store"])
+@pytest.mark.parametrize("store_fixture", ["file_store", pytest.param("sql_store", marks=pytest.mark.integration)])
 def test_crud_and_signature(request, store_fixture):
     store = request.getfixturevalue(store_fixture)
     empty_signature = store.signature()
@@ -105,7 +74,7 @@ def test_crud_and_signature(request, store_fixture):
         store.get("researcher")
 
 
-@pytest.mark.parametrize("store_fixture", ["file_store", "sql_store"])
+@pytest.mark.parametrize("store_fixture", ["file_store", pytest.param("sql_store", marks=pytest.mark.integration)])
 def test_legacy_definition_without_reasoning_fields_keeps_defaults(request, store_fixture, tmp_path):
     store = request.getfixturevalue(store_fixture)
     legacy = {"name": "researcher", "description": "Research", "system_prompt": "Research the task."}
@@ -123,6 +92,7 @@ def test_legacy_definition_without_reasoning_fields_keeps_defaults(request, stor
     assert store.list() == [definition]
 
 
+@pytest.mark.integration
 def test_sql_signature_detects_update_behind_existing_max_timestamp(sql_store):
     sql_store.create(_definition("ahead"))
     sql_store.create(_definition("writer"))
@@ -140,6 +110,7 @@ def test_sql_signature_detects_update_behind_existing_max_timestamp(sql_store):
     assert sql_store.signature() != before
 
 
+@pytest.mark.integration
 def test_sql_signature_changes_when_the_clock_does_not_advance(sql_store, monkeypatch):
     """An update inside one clock tick must still invalidate peer snapshots."""
     sql_store.create(_definition())
@@ -171,7 +142,7 @@ def test_sql_signature_changes_when_the_clock_does_not_advance(sql_store, monkey
     assert sql_store.signature() != before
 
 
-@pytest.mark.parametrize("sql_store", ["sqlite", "postgresql"], indirect=True)
+@pytest.mark.integration
 def test_concurrent_sql_updates_invalidate_the_registry_after_each_commit(sql_store, monkeypatch):
     fixed = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -202,7 +173,7 @@ def test_concurrent_sql_updates_invalidate_the_registry_after_each_commit(sql_st
     def pause_before_write(_conn, _cursor, statement, _params, _context, _executemany):
         if get_ident() == reader_thread:
             return
-        if statement.startswith(("BEGIN IMMEDIATE", "UPDATE ")) or " FOR UPDATE" in statement:
+        if statement.startswith("UPDATE ") or " FOR UPDATE" in statement:
             writer_ready.set()
             if not resume_writer.wait(timeout=10):
                 raise TimeoutError("Second writer was not released")
@@ -232,7 +203,7 @@ def test_concurrent_sql_updates_invalidate_the_registry_after_each_commit(sql_st
     assert observer.signature()[0][1] == first_signature[0][1] + timedelta(microseconds=1)
 
 
-@pytest.mark.parametrize("store_fixture", ["file_store", "sql_store"])
+@pytest.mark.parametrize("store_fixture", ["file_store", pytest.param("sql_store", marks=pytest.mark.integration)])
 def test_duplicate_create_is_a_conflict(request, store_fixture):
     store = request.getfixturevalue(store_fixture)
     store.create(_definition())
@@ -261,16 +232,14 @@ def test_file_store_skips_one_corrupt_definition_without_hiding_valid_entries(fi
     assert [item.name for item in file_store.list()] == ["planner"]
 
 
-def test_store_factory_follows_agent_storage_backend(tmp_path):
+@pytest.mark.integration
+def test_store_factory_follows_agent_storage_backend(feishu_agent_db):
     file_config = SimpleNamespace(agent_storage=SimpleNamespace(backend="file"))
     assert isinstance(make_managed_subagent_store(file_config), FileManagedSubagentStore)
 
     db_config = SimpleNamespace(
         agent_storage=SimpleNamespace(backend="db"),
-        database=SimpleNamespace(
-            backend="sqlite",
-            app_sync_sqlalchemy_url=f"sqlite:///{tmp_path}/factory.db",
-        ),
+        database=feishu_agent_db,
     )
     assert isinstance(make_managed_subagent_store(db_config), SqlManagedSubagentStore)
 
@@ -300,7 +269,7 @@ def test_normalize_managed_subagent_name_accepts_valid_names(name: str):
     assert normalize_managed_subagent_name(name, for_creation=True) == name
 
 
-@pytest.mark.parametrize("store_fixture", ["file_store", "sql_store"])
+@pytest.mark.parametrize("store_fixture", ["file_store", pytest.param("sql_store", marks=pytest.mark.integration)])
 def test_store_rejects_windows_reserved_device_names(request, store_fixture):
     store = request.getfixturevalue(store_fixture)
     with pytest.raises(ValueError, match="reserved Windows device name"):

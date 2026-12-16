@@ -17,6 +17,8 @@ from deerflow.agents.memory.backends.deermem.deermem.core.paths import AGENT_NAM
 from deerflow.agents.memory.backends.deermem.deermem.core.paths import DEFAULT_AGENT_BUCKET, agent_facts_directory, validate_agent_name
 from deerflow.config.agents_api_config import AgentsApiConfig, get_agents_api_config, set_agents_api_config
 
+pytestmark = pytest.mark.usefixtures("file_agent_definitions")
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -749,19 +751,13 @@ class TestAgentsAPI:
         assert (bob_dir / "SOUL.md").read_text(encoding="utf-8") == "shared soul"
         assert alice_dir != bob_dir
 
-    def test_agent_package_round_trip_uses_configured_store_abstraction(self, agent_client, tmp_path):
-        from sqlalchemy import create_engine
-
+    @pytest.mark.integration
+    def test_agent_package_round_trip_uses_configured_store_abstraction(self, agent_client, feishu_agent_db):
+        """Exercise import and export against the PostgreSQL store on the same rollback-only connection."""
         import app.gateway.routers.agents as agents_router
-        from deerflow.persistence.agents.model import AgentRow
         from deerflow.persistence.agents.sql import SqlAgentStore
-        from deerflow.persistence.base import Base
 
-        url = f"sqlite:///{tmp_path}/agents.db"
-        engine = create_engine(url)
-        Base.metadata.create_all(engine, tables=[AgentRow.__table__])
-        engine.dispose()
-        store = SqlAgentStore(url)
+        store = SqlAgentStore(feishu_agent_db.app_sync_sqlalchemy_url)
         package = {
             "format": "deerflow.custom-agent",
             "version": 1,

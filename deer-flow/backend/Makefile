@@ -19,6 +19,38 @@ dev:
 gateway:
 	PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run --locked uvicorn app.gateway.app:app --host 127.0.0.1 --port 8001
 
+# Run the Feishu checks without live APIs, databases or an MCP test server.
+# Keep the full backend suite separate, including the integration cases.
+.PHONY: test-feishu
+test-feishu:
+	PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run --no-sync pytest -m "not live and not integration" \
+		tests/haier_crm tests/test_feishu_parser.py tests/test_feishu_notifications.py \
+		tests/test_feishu_card_size.py tests/test_feishu_upload_key_checks.py \
+		tests/test_feishu_card_delivery.py tests/test_feishu_card_interaction.py \
+		tests/test_channels.py::test_feishu_task_command_requires_exact_start_subcommand \
+		tests/test_channels.py::TestFeishuChannel tests/test_channels.py::TestFeishuCardSuccessChecks \
+		tests/test_channels.py::TestFeishuSendFileSuccessChecks tests/test_channels.py::TestFeishuSendRetry \
+		tests/blocking_io/test_feishu_receive_file.py tests/blocking_io/test_channel_outbound_files.py::test_feishu_outbound_uploads_do_not_block_event_loop \
+		tests/test_persistence_engine_postgres_config.py tests/test_agent_assembly_descriptor.py \
+		tests/test_agent_storage_backend.py::test_agent_postgres_connection_timeout_respects_operator_settings \
+		tests/test_custom_agent.py tests/test_lead_agent_model_resolution.py \
+		tests/test_setup_agent_tool.py tests/test_update_agent_tool.py \
+		tests/test_setup_agent_e2e_user_isolation.py tests/test_update_agent_e2e_user_isolation.py \
+		-q --tb=short --durations=10
+
+# Use only the existing shared PostgreSQL server. Each integration test rolls back its own schema.
+.PHONY: test-feishu-pg
+test-feishu-pg:
+	FEISHU_TEST_PG=1 PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run --locked --extra postgres pytest -m "integration and not live" \
+		tests/test_agent_storage_backend.py tests/test_agent_store_sql.py tests/test_managed_subagent_store.py \
+		tests/test_agent_display_name.py tests/test_custom_agent.py \
+		tests/test_feishu_card_delivery.py tests/test_feishu_card_interaction.py \
+		tests/test_additional_channel_connections.py tests/test_channels.py::TestChannelManagerConnectionRouting \
+		tests/test_channel_connections_repository.py::TestChannelConnectionRepository::test_failed_confirmation_rolls_back_the_code_and_ownership_transfer \
+		tests/test_channel_thread_binding_store.py tests/test_im_notification_preferences.py \
+		tests/test_extension_agent_runs.py \
+		-q --tb=short --durations=10
+
 # Run the same duration-balanced shards as CI and wait for every shard on failure.
 TEST_SHARD_TARGETS := $(addprefix test-shard-,1 2 3 4 5 6 7 8)
 TEST_JOBS ?= $(words $(TEST_SHARD_TARGETS))
@@ -37,8 +69,8 @@ test-blocking-io:
 
 # Run the backend unit-test suite as one shard of a parallel CI split.
 #   SPLITS = total number of shards; GROUP = 1-based shard index.
-# Duration-aware: `least_duration` balances the shards by real wall-clock cost
-# read from .test_durations. Shards only READ that file (no --store-durations),
+# Assign whole files before imports to avoid collecting every case eight times.
+# Both strategies read .test_durations without writing (--store-durations),
 # so concurrent CI jobs cannot race writes on it. Refresh it with
 # `make test-shard-durations` after a meaningful change to the test set.
 # `make test-shard SPLITS=8 GROUP=2` runs shard 2 of 8; a bare `make test-shard`
@@ -46,7 +78,7 @@ test-blocking-io:
 SPLITS ?= 1
 GROUP ?= 1
 DURATIONS_FILE ?= .test_durations
-TEST_SPLIT ?= cases
+TEST_SPLIT ?= files
 ifeq ($(TEST_SPLIT),files)
 SHARD_ARGS = -p scripts.pytest_file_shards --file-shard $(GROUP) $(SPLITS)
 else ifeq ($(TEST_SPLIT),cases)

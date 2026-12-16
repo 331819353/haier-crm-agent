@@ -34,14 +34,20 @@ import time
 from pathlib import Path
 
 args = sys.argv[1:]
-group = args[args.index('--group') + 1] if '--group' in args else '0'
+if '--file-shard' in args:
+    start = args.index('--file-shard') + 1
+    group, splits = args[start:start + 2]
+elif '--group' in args:
+    group = args[args.index('--group') + 1]
+    splits = args[args.index('--splits') + 1]
+else:
+    group = '0'
 Path(f'{group}.started').write_text(json.dumps(args), encoding='utf-8')
 if group == '0':
     sys.exit(0)
 if os.environ.get('EXPECT_PARALLEL') == '1':
     deadline = time.monotonic() + 10
-    splits = int(args[args.index('--splits') + 1])
-    while not all(Path(f'{other}.started').exists() for other in range(1, splits + 1)):
+    while not all(Path(f'{other}.started').exists() for other in range(1, int(splits) + 1)):
         if time.monotonic() > deadline:
             sys.exit('workers did not start concurrently')
         time.sleep(0.01)
@@ -84,17 +90,21 @@ def test_make_test_runs_all_shards_and_reports_any_failure(test_project: Path, f
         assert args[:3] == ["run", "pytest", "-m"]
         assert args[args.index("-m") + 1] == "not live and not bundled_extension and not benchmark"
         assert "--ignore=tests/blocking_io" in args
-        assert args[args.index("--splits") + 1] == str(len(SHARD_GROUPS))
-        assert args[args.index("--group") + 1] == str(group)
-        assert args[args.index("--splitting-algorithm") + 1] == "least_duration"
+        start = args.index("--file-shard") + 1
+        assert args[start : start + 2] == [str(group), str(len(SHARD_GROUPS))]
+        assert "--splits" not in args
         assert "--store-durations" not in args
 
 
 def test_ci_can_still_run_one_shard(test_project: Path) -> None:
-    result = run_make(test_project, "test-shard", "SPLITS=8", "GROUP=8", parallel=False)
+    """Retain per-case balancing as an explicit fallback for large test modules."""
+    result = run_make(test_project, "test-shard", "TEST_SPLIT=cases", "SPLITS=8", "GROUP=8", parallel=False)
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert {path.stem for path in test_project.glob("*.finished")} == {"8"}
+    args = json.loads((test_project / "8.started").read_text(encoding="utf-8"))
+    assert args[args.index("--splits") + 1] == "8"
+    assert args[args.index("--splitting-algorithm") + 1] == "least_duration"
 
 
 def test_make_test_can_limit_concurrency(test_project: Path) -> None:
@@ -149,7 +159,7 @@ def test_live():
     baseline = json.dumps(timings)
     (test_project / "custom.json").write_text(baseline, encoding="utf-8")
     for group, expected in enumerate(({"test_a", "test_c"}, {"test_b", "new_test"}), start=1):
-        result = run_make(test_project, "test-shard", "TEST_SPLIT=files", "SPLITS=2", f"GROUP={group}", "DURATIONS_FILE=custom.json")
+        result = run_make(test_project, "test-shard", "SPLITS=2", f"GROUP={group}", "DURATIONS_FILE=custom.json")
         assert result.returncode == 0, result.stdout + result.stderr
         for suffix in ("imported", "ran"):
             markers = list(test_project.glob(f"*.{suffix}"))

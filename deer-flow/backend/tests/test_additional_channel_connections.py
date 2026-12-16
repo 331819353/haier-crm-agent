@@ -6,11 +6,11 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from support.feishu_postgres import run_with_channel_repository
 
 from app.channels.base import Channel
 from app.channels.commands import extract_connect_code
 from app.channels.message_bus import InboundMessage, MessageBus, OutboundMessage
-from deerflow.persistence.engine import close_engine
 
 
 class _StubChannel(Channel):
@@ -88,14 +88,6 @@ def test_pending_connect_code_is_none_when_connections_disabled():
     assert channel._pending_connect_code("@bot /connect abc123") is None
 
 
-async def _make_repo(tmp_path, name: str):
-    from deerflow.persistence.channel_connections import ChannelConnectionRepository
-    from deerflow.persistence.engine import get_session_factory, init_engine
-
-    await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / f'{name}.db'}", sqlite_dir=str(tmp_path))
-    return ChannelConnectionRepository(get_session_factory())
-
-
 async def _seed_state(repo, provider: str, state: str, owner_user_id: str = "deerflow-user-1", *, metadata=None) -> None:
     await repo.create_oauth_state(
         owner_user_id=owner_user_id,
@@ -110,13 +102,13 @@ async def _seed_state(repo, provider: str, state: str, owner_user_id: str = "dee
     ("chat_type", "preferred_name", "expected_name"),
     [("p2p", "Release team", None), ("group", " Release  team ", "Release team"), ("group", None, "Platform group")],
 )
-def test_feishu_connect_command_binds_identity(tmp_path, chat_type, preferred_name, expected_name):
+@pytest.mark.integration
+def test_feishu_connect_command_binds_identity(chat_type, preferred_name, expected_name):
     import anyio
 
     from app.channels.feishu import FeishuChannel
 
-    async def go():
-        repo = await _make_repo(tmp_path, "feishu")
+    async def go(repo):
         state = "feishu-bind-code"
         await _seed_state(repo, "feishu", state, metadata={"notification_group_name": preferred_name} if preferred_name else None)
         channel = FeishuChannel(
@@ -148,12 +140,12 @@ def test_feishu_connect_command_binds_identity(tmp_path, chat_type, preferred_na
         await channel._bind_connection_from_connect_code(**binding)
         channel._reply_card.assert_awaited_with("om-message-1", "Feishu connection request was already processed.")
         assert channel._get_group_name.await_count == int(chat_type == "group" and preferred_name is None)
-        await close_engine()
 
-    anyio.run(go)
+    anyio.run(run_with_channel_repository, go)
 
 
-def test_feishu_connect_replies_follow_the_code_owner_language(tmp_path, monkeypatch):
+@pytest.mark.integration
+def test_feishu_connect_replies_follow_the_code_owner_language(monkeypatch):
     """Success speaks the binding owner's web UI language; an invalid code has no owner yet."""
     import anyio
 
@@ -172,8 +164,7 @@ def test_feishu_connect_replies_follow_the_code_owner_language(tmp_path, monkeyp
 
     monkeypatch.setattr("app.channels.reply_locale.UserPreferencesRepository", _Preferences)
 
-    async def go():
-        repo = await _make_repo(tmp_path, "feishu-zh")
+    async def go(repo):
         state = "feishu-bind-code-zh"
         await _seed_state(repo, "feishu", state)
         channel = FeishuChannel(
@@ -199,18 +190,17 @@ def test_feishu_connect_replies_follow_the_code_owner_language(tmp_path, monkeyp
             ("om-2", "Feishu connection code is invalid or expired."),
         ]
         assert lookups == [("deerflow-user-1", repo.session_factory)] * 2
-        await close_engine()
 
-    anyio.run(go)
+    anyio.run(run_with_channel_repository, go)
 
 
-def test_dingtalk_connect_command_binds_identity(tmp_path):
+@pytest.mark.integration
+def test_dingtalk_connect_command_binds_identity():
     import anyio
 
     from app.channels.dingtalk import _CONVERSATION_TYPE_GROUP, DingTalkChannel
 
-    async def go():
-        repo = await _make_repo(tmp_path, "dingtalk")
+    async def go(repo):
         state = "dingtalk-bind-code"
         await _seed_state(repo, "dingtalk", state)
         channel = DingTalkChannel(
@@ -240,18 +230,17 @@ def test_dingtalk_connect_command_binds_identity(tmp_path):
         channel._send_connection_reply.assert_awaited_once()
         await channel._bind_connection_from_connect_code(**binding)
         channel._send_connection_reply.assert_awaited_with(_CONVERSATION_TYPE_GROUP, "staff-user-1", "cid-group-1", "DingTalk connection request was already processed.")
-        await close_engine()
 
-    anyio.run(go)
+    anyio.run(run_with_channel_repository, go)
 
 
-def test_wechat_connect_command_binds_identity(tmp_path):
+@pytest.mark.integration
+def test_wechat_connect_command_binds_identity():
     import anyio
 
     from app.channels.wechat import WechatChannel
 
-    async def go():
-        repo = await _make_repo(tmp_path, "wechat")
+    async def go(repo):
         state = "wechat-bind-code"
         await _seed_state(repo, "wechat", state)
         channel = WechatChannel(
@@ -282,18 +271,17 @@ def test_wechat_connect_command_binds_identity(tmp_path):
         channel._send_connection_reply.assert_awaited_with("wx-user-1", "ctx-1", "WeChat connection request was already processed.")
         channel._remember_notification_context.assert_awaited_once()
         assert (await repo.list_connections("deerflow-user-1"))[0]["status"] == "revoked"
-        await close_engine()
 
-    anyio.run(go)
+    anyio.run(run_with_channel_repository, go)
 
 
-def test_wecom_connect_command_binds_identity(tmp_path):
+@pytest.mark.integration
+def test_wecom_connect_command_binds_identity():
     import anyio
 
     from app.channels.wecom import WeComChannel
 
-    async def go():
-        repo = await _make_repo(tmp_path, "wecom")
+    async def go(repo):
         state = "wecom-bind-code"
         await _seed_state(repo, "wecom", state)
         channel = WeComChannel(
@@ -320,12 +308,12 @@ def test_wecom_connect_command_binds_identity(tmp_path):
         channel._ws_client.reply.assert_awaited_once_with(frame, {"msgtype": "text", "text": {"content": "WeCom connected to DeerFlow."}})
         await channel._bind_connection_from_connect_code(frame=frame, user_id="wecom-user-1", code=state)
         channel._ws_client.reply.assert_awaited_with(frame, {"msgtype": "text", "text": {"content": "WeCom connection request was already processed."}})
-        await close_engine()
 
-    anyio.run(go)
+    anyio.run(run_with_channel_repository, go)
 
 
-def test_additional_channels_attach_owner_identity(tmp_path):
+@pytest.mark.integration
+def test_additional_channels_attach_owner_identity():
     import anyio
 
     from app.channels.dingtalk import _CONVERSATION_TYPE_GROUP, DingTalkChannel
@@ -333,8 +321,7 @@ def test_additional_channels_attach_owner_identity(tmp_path):
     from app.channels.wechat import WechatChannel
     from app.channels.wecom import WeComChannel
 
-    async def go():
-        repo = await _make_repo(tmp_path, "additional-identity")
+    async def go(repo):
         await repo.upsert_connection(
             owner_user_id="deerflow-user-1",
             provider="feishu",
@@ -408,6 +395,4 @@ def test_additional_channels_attach_owner_identity(tmp_path):
                 }[channel.name]
             )
 
-        await close_engine()
-
-    anyio.run(go)
+    anyio.run(run_with_channel_repository, go)

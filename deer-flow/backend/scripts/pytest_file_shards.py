@@ -1,4 +1,4 @@
-"""Opt-in whole-file scheduling for the backend's offline pytest shards."""
+"""Duration-balanced whole-file scheduling for the backend's offline pytest shards."""
 
 from __future__ import annotations
 

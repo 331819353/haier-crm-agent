@@ -34,6 +34,7 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from support.feishu_postgres import postgres_sessions
 from support.postgres import asyncpg_test_url
 
 from app.channels.store import ChannelStore, JsonChannelStore, SqlChannelStore, resolve_channel_store
@@ -61,16 +62,13 @@ def _sql_store(engine: AsyncEngine, *, legacy_path: Path | None = None) -> SqlCh
     return SqlChannelStore(async_sessionmaker(engine, expire_on_commit=False), legacy_path=legacy_path)
 
 
-@pytest_asyncio.fixture(params=["json", "sql"])
+@pytest_asyncio.fixture(params=["json", pytest.param("postgres", marks=pytest.mark.integration)])
 async def store(request, tmp_path) -> AsyncIterator[ChannelStore]:
     if request.param == "json":
         yield JsonChannelStore(tmp_path / "store.json")
         return
-    engine = await _sqlite_engine(tmp_path / "bindings.db")
-    try:
-        yield _sql_store(engine)
-    finally:
-        await engine.dispose()
+    async with postgres_sessions(("channel_thread_bindings",)) as sessions:
+        yield SqlChannelStore(sessions)
 
 
 def _write_legacy(path: Path, entries: dict) -> None:
@@ -355,6 +353,7 @@ async def test_concurrent_set_from_two_sql_stores_keeps_one_row_per_key(tmp_path
 # ── one-time import of channels/store.json ──────────────────────────────────
 
 
+@pytest.mark.integration
 async def test_import_moves_every_legacy_entry_into_the_table_and_renames_the_file(tmp_path, caplog):
     path = tmp_path / "channels" / "store.json"
     _write_legacy(
@@ -365,9 +364,8 @@ async def test_import_moves_every_legacy_entry_into_the_table_and_renames_the_fi
             "github:owner/repo:42:coder": _legacy_entry("thread-3", user_id=""),
         },
     )
-    engine = await _sqlite_engine(tmp_path / "bindings.db")
-    try:
-        store = _sql_store(engine, legacy_path=path)
+    async with postgres_sessions(("channel_thread_bindings",)) as sessions:
+        store = SqlChannelStore(sessions, legacy_path=path)
         assert store.channels_dir == path.parent
         with caplog.at_level(logging.INFO, logger="app.channels.store"):
             assert await store.import_legacy_json() == 3
@@ -390,8 +388,6 @@ async def test_import_moves_every_legacy_entry_into_the_table_and_renames_the_fi
         # A second start finds no file: nothing to do.
         assert await store.import_legacy_json() == 0
         assert len(await store.list_entries()) == 3
-    finally:
-        await engine.dispose()
 
 
 async def test_import_leaves_the_file_alone_when_the_table_is_already_populated(tmp_path, caplog):

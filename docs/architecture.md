@@ -276,9 +276,15 @@ sequenceDiagram
 
 系统直接深度集成于上游 **ByteDance DeerFlow v2.3.0 (`deer-flow/backend`)** 原生 `Gateway + ChannelService` 架构中（复用 `lark-oapi` 独立事件循环长连接、LangGraph 线程持久化映射以及 `runtime.context["channel_user_id"]` 运行时非落盘身份传递），无需额外部署割裂的旁路进程。
 
-根目录的 Podman Compose 项目只管理 `gateway`。数据库实例、账号、扩展和网络均由外部维护。网关从只读挂载的项目 `.env` 读取 `DATABASE_HOST`、`DATABASE_PORT`、`DATABASE_NAME`、`DATABASE_USER`、`DATABASE_PASSWORD` 和 `POSTGRES_SCHEMA`，在进程内组装驱动连接串。默认使用桥接网络访问远程数据库，只有依赖特定容器网络时才需要设置 `PODMAN_NETWORK`。
+根目录的 Podman Compose 项目只管理 `gateway`。数据库实例、账号、扩展和网络均由外部维护。网关从只读挂载的项目 `.env` 读取 `DATABASE_HOST`、`DATABASE_PORT`、`DATABASE_NAME`、`DATABASE_USER`、`DATABASE_PASSWORD` 和 `POSTGRES_SCHEMA`，在进程内组装驱动连接串。桥接和命名网络通过 `compose.override.yaml` 发布端口。Linux 的 `PODMAN_NETWORK=host` 直接使用宿主网络，网关、通道和就绪探针共用监听配置，允许宿主 PostgreSQL 继续只监听回环地址。
+
+项目已停用旧 SQLite 存储，网关不读取、不回退也不迁移旧库。历史会话仅在已存在于 PostgreSQL 时才能续接。LangGraph 在 PostgreSQL 中分别保存检查点、通道数据和待处理写入，直接拷贝检查点行无法恢复完整会话。
+
+飞书和智能体的 PostgreSQL 集成测试使用 `make test-feishu-pg`。在已有的 `mock_data` 中先只读校验实例及项目表，再在未提交的事务中建立独立测试 Schema。ORM 会话使用保存点，后台任务按会话依次使用同一连接。LangGraph 使用另一条同样隔离的连接，只复制所需表结构。结束时回滚外层事务并核验 Schema 已消失，全程不复制生产行。
 
 `deer-flow/config.yaml` 将同一组连接参数传给应用 ORM、飞书事件去重、LangGraph Checkpointer 和 Store。首次启动时，网关在已有数据库中初始化指定的项目 Schema、表、索引、约束和版本记录，后续按版本迁移。搜索路径先匹配项目 Schema，再访问 `public` 中的向量类型。单个网关进程在内存中分发实时事件，关闭本地全文索引和历史归档。个人单点登录凭证仅在该进程内有效。
+
+自定义智能体使用 `agent_storage.backend: db`。装配时按同一份运行配置读取定义和 SOUL，结束后恢复外层配置。连接失败时会终止本次操作并提示检查数据库连接和连接池，避免改读节点上的同名文件。同步 PostgreSQL 连接默认超时 5 秒，优先保留连接串中的 `connect_timeout` 或环境变量 `PGCONNECT_TIMEOUT`。排查时先确认既有数据库、容器网络和项目 Schema，恢复连接后重试。不要把含密码的连接串复制到日志。
 
 ### 8.1 最终代码目录结构
 
@@ -289,6 +295,7 @@ sequenceDiagram
 ├── start.sh                                   # Podman 启停和健康检查
 ├── Containerfile                              # 基于 Python 3.12 构建单进程网关
 ├── compose.yaml                               # 单进程 Gateway，支持选择容器网络
+├── compose.override.yaml                      # 仅在桥接和命名网络模式下发布网关端口
 ├── deploy/gateway.py                          # 加载密钥、校验数据库配置并启动网关
 ├── docs/
 │   ├── feishu-bot-setup-guide.md              # 飞书机器人零基础创建、6项最小权限一键导入与长连接配置说明书

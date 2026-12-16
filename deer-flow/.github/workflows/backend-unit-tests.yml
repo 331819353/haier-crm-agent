@@ -6,7 +6,7 @@ on:
       file_shards:
         description: Assign whole files before pytest collection
         type: boolean
-        default: false
+        default: true
   push:
     branches: [ 'main', '*-dev' ]
   pull_request:
@@ -146,5 +146,5 @@ jobs:
           DEDUPE_TEST_POSTGRES_URL: ${{ env.TEST_POSTGRES_URI }}
           # Exercise the bundled chart with its own PostgreSQL image and disposable volumes.
           DEERFLOW_TEST_HELM_POSTGRES: "1"
-          TEST_SPLIT: ${{ inputs.file_shards && 'files' || 'cases' }}
+          TEST_SPLIT: ${{ github.event_name == 'workflow_dispatch' && !inputs.file_shards && 'cases' || 'files' }}
         run: make test-shard SPLITS=${{ strategy.job-total }} GROUP=${{ matrix.shard }}

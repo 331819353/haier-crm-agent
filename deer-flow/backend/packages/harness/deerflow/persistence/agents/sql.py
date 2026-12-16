@@ -15,14 +15,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import shutil
 import threading
 import uuid
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 from sqlalchemy import Engine, create_engine, delete, event, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DisconnectionError, IntegrityError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session, sessionmaker
 
 from deerflow.config.agents_config import AgentConfig
@@ -49,7 +53,10 @@ _engines_lock = threading.Lock()
 
 
 def _build_engine(url: str) -> Engine:
-    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    """Bound synchronous PostgreSQL connects during assembly while respecting operator timeouts."""
+    connect_args: dict[str, bool | int] = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    if url.startswith("postgresql") and not os.getenv("PGCONNECT_TIMEOUT") and "connect_timeout" not in make_url(url).query:
+        connect_args["connect_timeout"] = 5
     # Keep JSON columns consistent with the async engine on both backends.
     engine = create_engine(url, future=True, pool_pre_ping=True, connect_args=connect_args, json_serializer=dumps_json_safe)
     if url.startswith("sqlite"):
@@ -104,13 +111,26 @@ class SqlAgentStore(AgentStore):
     def __init__(self, url: str) -> None:
         self._Session = get_sync_sessionmaker(url)
 
+    @contextmanager
+    def _session(self) -> Iterator[Session]:
+        """Close the session on every exit and keep driver details out of assembly and API errors.
+
+        SQLAlchemy may connect lazily on the first query. Cover checkout and
+        execution, leaving integrity errors to the existing conflict handlers.
+        """
+        try:
+            with self._Session() as session:
+                yield session
+        except (OperationalError, InterfaceError, DisconnectionError, PoolTimeoutError) as exc:
+            raise RuntimeError(f"Agent storage unavailable ({type(exc).__name__}). Check database connectivity and pool capacity.") from None
+
     def _row(self, session: Session, name: str, user_id: str) -> AgentRow | None:
         stmt = select(AgentRow).where(AgentRow.user_id == user_id, AgentRow.name == name.lower())
         return session.execute(stmt).scalar_one_or_none()
 
     def get(self, name: str, *, user_id: str | None = None) -> AgentConfig:
         effective_user = user_id or get_effective_user_id()
-        with self._Session() as session:
+        with self._session() as session:
             row = self._row(session, name, effective_user)
         if row is None:
             raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
@@ -118,12 +138,12 @@ class SqlAgentStore(AgentStore):
 
     def exists(self, name: str, *, user_id: str | None = None) -> bool:
         effective_user = user_id or get_effective_user_id()
-        with self._Session() as session:
+        with self._session() as session:
             return self._row(session, name, effective_user) is not None
 
     def get_soul(self, name: str, *, user_id: str | None = None) -> str | None:
         effective_user = user_id or get_effective_user_id()
-        with self._Session() as session:
+        with self._session() as session:
             row = self._row(session, name, effective_user)
         if row is None:
             return None
@@ -132,13 +152,13 @@ class SqlAgentStore(AgentStore):
     def list(self, *, user_id: str | None = None) -> list[AgentConfig]:
         effective_user = user_id or get_effective_user_id()
         stmt = select(AgentRow).where(AgentRow.user_id == effective_user).order_by(AgentRow.name.asc())
-        with self._Session() as session:
+        with self._session() as session:
             rows = list(session.execute(stmt).scalars())
         return [parse_agent_config(r.config or {}, r.name) for r in rows]
 
     def list_all(self) -> list[tuple[str, AgentConfig]]:
         stmt = select(AgentRow).order_by(AgentRow.user_id.asc(), AgentRow.name.asc())
-        with self._Session() as session:
+        with self._session() as session:
             rows = list(session.execute(stmt).scalars())
         return [(r.user_id, parse_agent_config(r.config or {}, r.name)) for r in rows]
 
@@ -155,7 +175,7 @@ class SqlAgentStore(AgentStore):
             updated_at=now,
         )
         try:
-            with self._Session() as session:
+            with self._session() as session:
                 session.add(row)
                 session.commit()
         except IntegrityError as e:
@@ -164,7 +184,7 @@ class SqlAgentStore(AgentStore):
 
     def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None) -> None:
         effective_user = user_id or get_effective_user_id()
-        with self._Session() as session:
+        with self._session() as session:
             row = self._row(session, name, effective_user)
             if row is not None:
                 self._apply_update(row, config, soul)
@@ -203,7 +223,7 @@ class SqlAgentStore(AgentStore):
 
     def delete(self, name: str, *, user_id: str | None = None) -> AgentDeleteOutcome:
         effective_user = user_id or get_effective_user_id()
-        with self._Session() as session:
+        with self._session() as session:
             result = session.execute(delete(AgentRow).where(AgentRow.user_id == effective_user, AgentRow.name == name.lower()))
             session.commit()
             row_deleted = result.rowcount > 0
@@ -229,7 +249,7 @@ class SqlAgentStore(AgentStore):
         # Computing the digest reads the small agents table only on the
         # registry's cache-freshness check; revisit if agent counts or webhook
         # delivery rates grow enough for this scan to become material.
-        with self._Session() as session:
+        with self._session() as session:
             rows = session.execute(
                 select(
                     AgentRow.user_id,

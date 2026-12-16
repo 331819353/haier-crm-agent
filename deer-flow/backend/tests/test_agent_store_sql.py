@@ -1,6 +1,6 @@
 """SqlAgentStore — the db agent-storage backend.
 
-Exercises the synchronous SQL store against a real sqlite file: CRUD, the
+Exercises the synchronous SQL store against the existing PostgreSQL instance: CRUD, the
 config-document round trip (name excluded from the JSON, restored on read),
 per-user isolation, the UNIQUE(user_id, name) conflict, and the change-token
 signature the GitHub registry keys its cache off.
@@ -12,25 +12,20 @@ from datetime import datetime
 from unittest import mock
 
 import pytest
-from sqlalchemy import create_engine
 
 import deerflow.persistence.agents.model as agent_model
 from deerflow.config.agents_config import AgentConfig
 from deerflow.persistence.agents.base import AgentExistsError
 from deerflow.persistence.agents.model import AgentRow
 from deerflow.persistence.agents.sql import SqlAgentStore
-from deerflow.persistence.base import Base
+
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture()
-def store(tmp_path):
-    # Unique file per test → the store's per-URL engine cache never collides.
-    url = f"sqlite:///{tmp_path}/agents.db"
-    create_engine(url)  # touch the file
-    engine = create_engine(url)
-    Base.metadata.create_all(engine, tables=[AgentRow.__table__])
-    engine.dispose()
-    return SqlAgentStore(url)
+def store(feishu_agent_db):
+    """Run the production SQL store against a per-test schema with a rollback-only transaction."""
+    return SqlAgentStore(feishu_agent_db.app_sync_sqlalchemy_url)
 
 
 def test_create_and_get_round_trips_config_and_soul(store):
@@ -212,36 +207,30 @@ def test_signature_changes_when_update_reuses_timestamp(store, monkeypatch):
     assert store.signature() != after_create
 
 
-def test_sync_engine_mirrors_async_pragmas(tmp_path):
-    # The db backend's sync engine must set the same per-connection SQLite PRAGMAs
-    # the async engine does (persistence/engine.py), not leave synchronous=FULL
-    # and pysqlite's default 5s busy_timeout. WAL is persistent on the file;
-    # synchronous / busy_timeout are per-connection and must be re-applied here.
+def test_sync_engine_uses_isolated_postgres_schema(store, feishu_agent_db):
+    """Check search path and savepoint isolation even after the store commits a row."""
     from sqlalchemy import text
 
-    from deerflow.persistence.agents.sql import _get_sessionmaker
-
-    url = f"sqlite:///{tmp_path}/pragma.db"
-    Session = _get_sessionmaker(url)
-    with Session() as session:
-        busy_timeout = session.execute(text("PRAGMA busy_timeout")).scalar()
-        synchronous = session.execute(text("PRAGMA synchronous")).scalar()
-        journal_mode = session.execute(text("PRAGMA journal_mode")).scalar()
-
-    assert busy_timeout == 30000
-    assert synchronous == 1  # NORMAL
-    assert str(journal_mode).lower() == "wal"
+    store.create("probe", {}, "test", user_id="u1")
+    with store._Session() as session:
+        assert session.scalar(text("SELECT current_schema()")) == feishu_agent_db.postgres_schema
+        assert session.scalar(text("SELECT current_schemas(false)")) == [feishu_agent_db.postgres_schema, "public"]
+        assert session.scalar(text("SELECT to_regclass('agents') <> to_regclass('feishurobot.agents')"))
+        assert session.query(AgentRow).count() == 1
 
 
-def test_engine_cache_is_reused_per_url(tmp_path):
-    # Two stores on the same URL share one cached engine (the lock-guarded
-    # double-checked cache), so we never build duplicate engines/pools.
-    from deerflow.persistence.agents.sql import _get_sessionmaker
+def test_engine_cache_is_reused_per_url(feishu_agent_db, monkeypatch):
+    """Use the real factory without opening a second connection or leaving global cache entries."""
+    from deerflow.persistence.agents import sql
 
-    url = f"sqlite:///{tmp_path}/reuse.db"
-    first = _get_sessionmaker(url)
-    second = _get_sessionmaker(url)
-    assert first.kw["bind"] is second.kw["bind"]
+    monkeypatch.setattr(sql, "_engines", {})
+    url = feishu_agent_db.app_sync_sqlalchemy_url
+    first = sql._get_sessionmaker(url)
+    try:
+        second = sql._get_sessionmaker(url)
+        assert first.kw["bind"] is second.kw["bind"]
+    finally:
+        first.kw["bind"].dispose()
 
 
 def test_delete_preserves_memory_only_dir_when_no_row(store, tmp_path, monkeypatch):

@@ -13,6 +13,8 @@ import pytest
 
 from deerflow.tools.builtins.setup_agent_tool import setup_agent
 
+pytestmark = pytest.mark.usefixtures("file_agent_definitions")
+
 # --- Helpers ---
 
 

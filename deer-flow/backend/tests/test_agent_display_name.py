@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from pydantic import ValidationError
-from sqlalchemy import create_engine
 
 from app.gateway.routers.agents import AgentCreateRequest, AgentUpdateRequest
 from deerflow.config.agents_config import AgentConfig
@@ -13,22 +12,18 @@ from deerflow.persistence.agents.base import parse_agent_config
 from deerflow.persistence.agents.file import FileAgentStore
 from deerflow.persistence.agents.model import AgentRow
 from deerflow.persistence.agents.sql import SqlAgentStore
-from deerflow.persistence.base import Base
 from deerflow.tools.builtins.setup_agent_tool import setup_agent
 
 
-@pytest.mark.parametrize("backend", ["file", "sql"])
+@pytest.mark.parametrize("backend", ["file", pytest.param("postgres", marks=pytest.mark.integration)])
 @pytest.mark.parametrize("display_name", ["代码审查助手", None])
-def test_bootstrap_preserves_owner_display_name(tmp_path, monkeypatch, backend, display_name):
+def test_bootstrap_preserves_owner_display_name(tmp_path, monkeypatch, request, backend, display_name):
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     if backend == "file":
         store = FileAgentStore()
     else:
-        url = f"sqlite:///{tmp_path}/agents.db"
-        engine = create_engine(url)
-        Base.metadata.create_all(engine, tables=[AgentRow.__table__])
-        engine.dispose()
-        store = SqlAgentStore(url)
+        db = request.getfixturevalue("feishu_agent_db")
+        store = SqlAgentStore(db.app_sync_sqlalchemy_url)
     monkeypatch.setattr("deerflow.tools.builtins.setup_agent_tool.get_agent_store", lambda: store)
     owner = "test-user-autouse"
     store.create("reviewer", {"display_name": display_name}, "old soul", user_id=owner)
@@ -70,9 +65,9 @@ def test_invisible_only_labels_are_rejected(value):
         AgentCreateRequest(name="reviewer", display_name=value)
 
 
-@pytest.mark.parametrize("backend", ["file", "sql"])
+@pytest.mark.parametrize("backend", ["file", pytest.param("postgres", marks=pytest.mark.integration)])
 @pytest.mark.parametrize("value", ["x" * 150, 123, "\u200b", "a\u200fb", ["invalid"]])
-def test_invalid_stored_label_does_not_hide_or_break_agent(tmp_path, monkeypatch, backend, value):
+def test_invalid_stored_label_does_not_hide_or_break_agent(tmp_path, monkeypatch, request, backend, value):
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     owner = "test-user-autouse"
     raw = {"display_name": value, "description": "healthy", "model": "gpt-x"}
@@ -82,11 +77,8 @@ def test_invalid_stored_label_does_not_hide_or_break_agent(tmp_path, monkeypatch
         config_file.parent.mkdir(parents=True)
         config_file.write_text(yaml.safe_dump(raw), encoding="utf-8")
     else:
-        url = f"sqlite:///{tmp_path}/agents.db"
-        engine = create_engine(url)
-        Base.metadata.create_all(engine, tables=[AgentRow.__table__])
-        engine.dispose()
-        store = SqlAgentStore(url)
+        db = request.getfixturevalue("feishu_agent_db")
+        store = SqlAgentStore(db.app_sync_sqlalchemy_url)
         store.create("reviewer", raw, "old soul", user_id=owner)
     config = store.get("reviewer", user_id=owner)
     assert config.display_name is None

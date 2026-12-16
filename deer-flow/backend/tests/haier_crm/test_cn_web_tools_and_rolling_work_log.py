@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 from typing import Any
 
 import httpx
@@ -93,7 +94,9 @@ class TestMainlandChinaWebSearchAndFetch:
         assert "SSRF" in rebind_out
 
         # 2. 首跳为合法国内公网站点，但 302 跳转到海外 wikipedia.org 或内网 127.0.0.1 时必须在第二跳拦截
-        public_resolver = lambda host: [ipaddress.ip_address("111.206.100.10")]
+        def public_resolver(host: str):
+            """固定首跳解析结果，仅在模拟传输层校验重定向，不访问真实 DNS。"""
+            return [ipaddress.ip_address("111.206.100.10")]
 
         def _redirect_to_overseas(request: httpx.Request) -> httpx.Response:
             if request.url.host == "portal.example.com.cn":
@@ -122,7 +125,9 @@ class TestMainlandChinaWebSearchAndFetch:
     def test_gbk_gb18030_and_utf8_smart_decoding_without_mojibake(self):
         from app.haier_crm.cn_web_tools import fetch_cn_webpage
 
-        public_resolver = lambda host: [ipaddress.ip_address("123.125.114.144")]
+        def public_resolver(host: str):
+            """为编码测试提供稳定的域名解析结果，避免离线环境中等待 DNS。"""
+            return [ipaddress.ip_address("123.125.114.144")]
 
         # 模拟常见国内政府/招投标老旧门户：HTTP 头误报 ISO-8859-1，但 HTML <meta charset="gb2312"> 实际采用 GBK/GB18030 编码
         gbk_html = (
@@ -132,11 +137,7 @@ class TestMainlandChinaWebSearchAndFetch:
             "<p>预算金额：2850.00万元，项目阶段：公开招标公告发布。</p></div></body></html>"
         ).encode("gb18030")
 
-        utf8_html = (
-            '<html><head><meta charset="utf-8">'
-            "<title>巨潮资讯网-年度数字化转型战略规划披露</title></head>"
-            "<body><article><p>公司本年度重点推进智慧楼宇与工业互联网产线升级。</p></article></body></html>"
-        ).encode("utf-8")
+        utf8_html = ('<html><head><meta charset="utf-8"><title>巨潮资讯网-年度数字化转型战略规划披露</title></head><body><article><p>公司本年度重点推进智慧楼宇与工业互联网产线升级。</p></article></body></html>').encode()
 
         def _charset_handler(request: httpx.Request) -> httpx.Response:
             if request.url.host == "www.ccgp-shandong.gov.cn":
@@ -239,6 +240,8 @@ class TestMainlandChinaWebSearchAndFetch:
         assert results[0]["credibility_hint"] == "高"
         assert results[-1]["credibility_hint"] == "中"
 
+    @pytest.mark.live
+    @pytest.mark.skipif(os.getenv("DEER_FLOW_RUN_LIVE_TESTS") != "1" or bool(os.getenv("CI")), reason="在线测试仅供本机显式启用")
     def test_live_mainland_china_direct_search_smoke_trust_env_false(self, monkeypatch):
         """在线直连冒烟测试（trust_env=False）：验证在无代理直连模式下能够真实检索返回中国大陆境内网站且零海外站点。"""
         from app.haier_crm.cn_web_tools import (
@@ -279,6 +282,7 @@ class TestFeishuRealTimeRollingWorkLog:
             build_initial_rolling_work_log_text,
         )
         from app.haier_crm.live_log import LiveLogEvent
+
         from .conftest import make_test_jwt
 
         # 1. 严格断言所有预设阶段话术模板与假心跳函数均已彻底物理删除
@@ -532,6 +536,7 @@ class TestFeishuRealTimeRollingWorkLog:
         assert "运行统计：共输出" in summary["summary_line"]
         assert "条真实执行日志" in summary["summary_line"]
 
+    @pytest.mark.integration
     @pytest.mark.asyncio
     async def test_real_substep_live_log_emissions_from_mcp_cn_search_cn_fetch_and_compliance_middleware(
         self,
@@ -556,6 +561,7 @@ class TestFeishuRealTimeRollingWorkLog:
             search_cn_web,
             set_cn_search_provider_override,
         )
+
         from .conftest import make_test_jwt
 
         @dataclass
@@ -566,7 +572,7 @@ class TestFeishuRealTimeRollingWorkLog:
             model: Any
             runtime: Any
 
-            def override(self, **kwargs: Any) -> "_FakeModelRequest":
+            def override(self, **kwargs: Any) -> _FakeModelRequest:
                 return replace(self, **kwargs)
 
         user_jwt = make_test_jwt(sub="H_LIVE_EMITTER_01")
@@ -684,14 +690,15 @@ class TestFeishuRealTimeRollingWorkLog:
     ):
         """端到端证明：工具尚未返回前发射的多条子步骤日志可实时流式 PATCH 到飞书卡片，且并发双会话按 thread_id 严格隔离零串台。"""
         import asyncio
-        from concurrent.futures import ThreadPoolExecutor
         import contextvars
+        from concurrent.futures import ThreadPoolExecutor
         from types import SimpleNamespace
 
         import app.channels.feishu_haier as feishu_haier_mod
         import app.channels.manager as manager_mod
         from app.channels.manager import ChannelManager
         from app.haier_crm import bind_haier_thread_id, get_live_log_bus, get_token_vault
+
         from .conftest import create_feishu_harness, make_feishu_message_event, make_test_jwt
 
         monkeypatch.setattr(feishu_haier_mod, "ROLLING_LOG_PATCH_MIN_INTERVAL_SECONDS", 0.02)

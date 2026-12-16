@@ -8,7 +8,10 @@ observation point.
 
 from pathlib import Path
 
+import pytest
 from deerflow_extension_api import AgentAssemblyDescriptor, MiddlewareDescriptor, ToolDescriptor
+
+pytestmark = pytest.mark.usefixtures("agent_definition_paths")
 
 
 def test_fingerprint_is_stable_for_identical_assemblies():
@@ -203,15 +206,6 @@ class TestLeadAgentAssembly:
             sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
         )
         monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-        # ``load_agent_soul`` reads the agent store resolved from config.yaml,
-        # which points at whatever database this machine configured. These cases
-        # only exercise assembly wiring, so stub the soul lookup instead of
-        # requiring a reachable PostgreSQL (the CI checkout has none).
-        monkeypatch.setattr(
-            "deerflow.agents.lead_agent.prompt.load_agent_soul",
-            lambda agent_name, *, user_id=None: None,
-            raising=False,
-        )
         monkeypatch.setattr(
             lead_agent_module,
             "create_chat_model",
@@ -219,6 +213,57 @@ class TestLeadAgentAssembly:
         )
         monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
         return app_config
+
+    def test_agent_definition_and_soul_use_the_same_scoped_config(self, agent_definition_paths, monkeypatch):
+        """Exercise real lookups with conflicting nested configs and restore the outer scope on both exits."""
+        from sqlalchemy.exc import OperationalError
+
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.agent_storage_config import AgentStorageConfig
+        from deerflow.config.app_config import peek_current_app_config, pop_current_app_config, push_current_app_config
+        from deerflow.config.database_config import DatabaseConfig
+
+        directory = agent_definition_paths.user_agent_dir("alice", "reviewer")
+        directory.mkdir(parents=True)
+        (directory / "config.yaml").write_text("name: reviewer\n", encoding="utf-8")
+        (directory / "SOUL.md").write_text("Scoped reviewer instructions", encoding="utf-8")
+        local = self._isolate_from_the_ambient_config(monkeypatch)
+        shared = local.model_copy(
+            update={
+                "agent_storage": AgentStorageConfig(backend="db"),
+                "database": DatabaseConfig(backend="postgres", postgres_url="postgresql://postgres.invalid/example"),
+            }
+        )
+
+        attempts = []
+
+        def unavailable_session():
+            """Fail at session checkout without opening a database or exposing driver diagnostics."""
+            attempts.append("checkout")
+            raise OperationalError("private-driver-detail", {}, OSError("offline"))
+
+        monkeypatch.setattr("deerflow.persistence.agents.sql.get_sync_sessionmaker", lambda url: unavailable_session)
+        context = {"user_id": "alice", "agent_name": "reviewer"}
+        push_current_app_config(shared)
+        try:
+            assembly = assemble_lead_agent({"context": context.copy()}, app_config=local)
+            assert "Scoped reviewer instructions" in assembly.graph["system_prompt"]
+            assert not attempts
+            assert peek_current_app_config() is shared
+        finally:
+            pop_current_app_config()
+
+        # Even a matching local agent must never mask failure of the selected shared store.
+        push_current_app_config(local)
+        try:
+            with pytest.raises(RuntimeError, match="Agent storage unavailable") as error:
+                assemble_lead_agent({"context": context.copy()}, app_config=shared)
+            assert attempts == ["checkout"]
+            assert "private-driver-detail" not in str(error.value)
+            assert error.value.__suppress_context__
+            assert peek_current_app_config() is local
+        finally:
+            pop_current_app_config()
 
     @staticmethod
     def _extensions_with_an_agent_assembly_observer(observer=None):

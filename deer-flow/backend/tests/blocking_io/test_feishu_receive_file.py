@@ -211,9 +211,13 @@ async def test_cancelled_receive_file_holds_sandbox_lease_until_remote_sync_fini
         discard_sandbox_lease_manager(provider)
 
 
-async def test_feishu_task_attachment_upload_runs_off_event_loop():
-    from types import SimpleNamespace
+@pytest.fixture
+def attachment_channel():
+    """Load the SDK during synchronous setup so the loop detector measures the upload.
 
+    A cold Lark import loads thousands of modules. Running that import inside
+    the coroutine makes Blockbuster walk the stack on every import-time read.
+    """
     from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
 
     channel = _channel_with_file()
@@ -221,9 +225,18 @@ async def test_feishu_task_attachment_upload_runs_off_event_loop():
     channel._running = True
     channel._CreateFileRequest = CreateFileRequest
     channel._CreateFileRequestBody = CreateFileRequestBody
+    return channel
+
+
+async def test_feishu_task_attachment_upload_runs_off_event_loop(attachment_channel):
+    """Run the actual upload under Blockbuster and check that the SDK call uses a worker thread."""
+    from types import SimpleNamespace
+
+    channel = attachment_channel
     loop_thread = threading.get_ident()
 
     def upload(request):
+        """Inspect the real SDK request at the transport boundary and record the executing thread."""
         assert threading.get_ident() != loop_thread
         assert request.request_body.file_name == "report.txt"
         assert request.request_body.file.read() == b"content"

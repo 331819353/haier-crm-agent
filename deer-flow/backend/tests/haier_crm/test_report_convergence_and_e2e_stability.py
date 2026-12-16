@@ -502,7 +502,10 @@ class TestReportConvergenceAndE2EStability:
         assert "继续输出剩余研判报告" in joined_sent
         assert "The run stopped at its step limit" not in joined_sent
 
+    @pytest.mark.integration
     @pytest.mark.asyncio
+    @pytest.mark.live
+    @pytest.mark.skipif(os.getenv("DEER_FLOW_RUN_LIVE_TESTS") != "1" or bool(os.getenv("CI")), reason="在线测试仅供本机显式启用")
     async def test_live_end_to_end_make_lead_agent_produces_complete_four_module_report(
         self,
         tmp_path,

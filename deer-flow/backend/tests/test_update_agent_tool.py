@@ -20,6 +20,8 @@ from langchain.tools import ToolRuntime
 from deerflow.config.agents_config import AgentConfig
 from deerflow.tools.builtins.update_agent_tool import update_agent
 
+pytestmark = pytest.mark.usefixtures("file_agent_definitions")
+
 DEFAULT_USER = "test-user-autouse"  # matches the autouse fixture in tests/conftest.py
 
 

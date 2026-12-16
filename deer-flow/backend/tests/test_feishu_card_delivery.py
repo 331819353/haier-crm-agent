@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+import pytest_asyncio
+from support.feishu_postgres import EVENT_TABLES, postgres_sessions
 
 from app.channels.feishu import FeishuChannel, _ParsedMessage, _RoutingAttempt
 from app.channels.message_bus import HUMAN_INPUT_REQUEST_METADATA_KEY, HUMAN_INPUT_RESPONSE_METADATA_KEY, PENDING_CLARIFICATION_METADATA_KEY, InboundMessage, InboundMessageType, MessageBus, OutboundMessage
@@ -37,6 +39,16 @@ def clarification_outbound(*, request_id: str = "clarification:call-1", topic_id
         thread_ts=source_id,
         metadata={"user_id": "ou-originator", "topic_id": topic_id, PENDING_CLARIFICATION_METADATA_KEY: True, HUMAN_INPUT_REQUEST_METADATA_KEY: clarification_payload(request_id)},
     )
+
+
+@pytest_asyncio.fixture
+async def bound_sessions(bound_identity):
+    """Only the bound-identity variants need a transaction for real channel rows."""
+    if not bound_identity:
+        yield None
+        return
+    async with postgres_sessions() as sessions:
+        yield sessions
 
 
 @pytest.fixture
@@ -128,12 +140,13 @@ async def test_plain_reply_keeps_markdown_wrapper(card_channel):
     assert card["elements"] == [{"tag": "markdown", "content": "Pick one"}]
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_button_answer_is_persisted_as_latest_human_input(card_channel):
     from langchain_core.messages import HumanMessage
 
     from app.channels.manager import _human_input_message_with_channel_response
-    from deerflow.runtime.events.store.memory import MemoryRunEventStore
+    from deerflow.runtime.events.store.db import DbRunEventStore
     from deerflow.runtime.journal import RunJournal
 
     await card_channel.send(clarification_outbound(), _max_retries=1)
@@ -141,31 +154,31 @@ async def test_button_answer_is_persisted_as_latest_human_input(card_channel):
         inbound = await click_button(card_channel, sent_button(card_channel))
         posted = _human_input_message_with_channel_response(inbound.text, metadata=inbound.metadata)
         hidden = HumanMessage(content=posted["content"], additional_kwargs=posted["additional_kwargs"])
-        store = MemoryRunEventStore()
-        journal = RunJournal("run-1", "thread-1", store)
-        try:
-            journal.on_chat_model_start({}, [[HumanMessage(content="Original question"), hidden]], run_id=uuid4(), tags=["lead_agent"])
-            await journal.flush()
-            events = await store.list_events("thread-1", "run-1")
-            human_events = [event for event in events if event["event_type"] == "llm.human.input"]
-            assert len(human_events) == 1
-            assert human_events[0]["content"]["content"] == "Alpha"
-            assert inbound.metadata[HUMAN_INPUT_RESPONSE_METADATA_KEY]["source"] == "ask_clarification"
-        finally:
-            await journal.close(flush=True)
+        async with postgres_sessions(EVENT_TABLES) as sessions:
+            store = DbRunEventStore(sessions)
+            journal = RunJournal("run-1", "thread-1", store)
+            try:
+                journal.on_chat_model_start({}, [[HumanMessage(content="Original question"), hidden]], run_id=uuid4(), tags=["lead_agent"])
+                await journal.flush()
+                events = await store.list_events("thread-1", "run-1")
+                human_events = [event for event in events if event["event_type"] == "llm.human.input"]
+                assert len(human_events) == 1
+                assert human_events[0]["content"]["content"] == "Alpha"
+                assert inbound.metadata[HUMAN_INPUT_RESPONSE_METADATA_KEY]["source"] == "ask_clarification"
+            finally:
+                await journal.close(flush=True)
     finally:
         await card_channel._close_and_drain_threadsafe_futures()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bound_identity", [False, True])
+@pytest.mark.parametrize("bound_identity", [False, pytest.param(True, marks=pytest.mark.integration)])
 @pytest.mark.parametrize("topic_id", [None, "topic-1"])
 @pytest.mark.parametrize("reset_conversation", [False, True])
-async def test_consecutive_card_answers_resume_the_same_thread(card_channel, tmp_path, monkeypatch, bound_identity, topic_id, reset_conversation):
+async def test_consecutive_card_answers_resume_the_same_thread(card_channel, tmp_path, monkeypatch, bound_sessions, bound_identity, topic_id, reset_conversation):
     from app.channels.manager import ChannelManager
     from app.channels.store import JsonChannelStore
     from deerflow.persistence.channel_connections import ChannelConnectionRepository, ChannelCredentialCipher
-    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 
     monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
     store = JsonChannelStore(path=tmp_path / "routing.json")
@@ -174,8 +187,7 @@ async def test_consecutive_card_answers_resume_the_same_thread(card_channel, tmp
     repo = None
     try:
         if bound_identity:
-            await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'connections.db'}", sqlite_dir=str(tmp_path))
-            repo = ChannelConnectionRepository(get_session_factory(), cipher=ChannelCredentialCipher.from_key("offline-key"))
+            repo = ChannelConnectionRepository(bound_sessions, cipher=ChannelCredentialCipher.from_key("offline-key"))
             connection = await repo.upsert_connection(owner_user_id="owner-1", provider="feishu", external_account_id="ou-originator", workspace_id="chat-1")
             message.connection_id = connection["id"]
             message.owner_user_id = "owner-1"
@@ -249,8 +261,6 @@ async def test_consecutive_card_answers_resume_the_same_thread(card_channel, tmp
             assert posted["additional_kwargs"][HUMAN_INPUT_RESPONSE_METADATA_KEY]["source"] == "ask_clarification"
     finally:
         await card_channel._close_and_drain_threadsafe_futures()
-        if bound_identity:
-            await close_engine()
 
 
 @pytest.mark.asyncio
@@ -502,15 +512,14 @@ async def test_explicit_text_answer_keeps_the_new_conversation_route(card_channe
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bound_identity", [False, True])
+@pytest.mark.parametrize("bound_identity", [False, pytest.param(True, marks=pytest.mark.integration)])
 @pytest.mark.parametrize("reset_conversation", [False, True])
 @pytest.mark.parametrize("topic_id", [None, "source-1"])
-async def test_ordinary_text_uses_current_conversation(card_channel, tmp_path, monkeypatch, bound_identity, reset_conversation, topic_id):
+async def test_ordinary_text_uses_current_conversation(card_channel, tmp_path, monkeypatch, bound_sessions, bound_identity, reset_conversation, topic_id):
     from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 
     from app.channels.manager import ChannelManager
     from deerflow.persistence.channel_connections import ChannelConnectionRepository, ChannelCredentialCipher
-    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 
     monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
     store = card_channel.config["channel_store"]
@@ -540,8 +549,7 @@ async def test_ordinary_text_uses_current_conversation(card_channel, tmp_path, m
     repo = None
     try:
         if bound_identity:
-            await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'connections.db'}", sqlite_dir=str(tmp_path))
-            repo = ChannelConnectionRepository(get_session_factory(), cipher=ChannelCredentialCipher.from_key("offline-key"))
+            repo = ChannelConnectionRepository(bound_sessions, cipher=ChannelCredentialCipher.from_key("offline-key"))
             connection = await repo.upsert_connection(owner_user_id="owner-1", provider="feishu", external_account_id="ou-originator", workspace_id="chat-1")
             message.connection_id = connection["id"]
             message.owner_user_id = "owner-1"
@@ -600,8 +608,6 @@ async def test_ordinary_text_uses_current_conversation(card_channel, tmp_path, m
     finally:
         await card_channel._close_and_drain_threadsafe_futures()
         await asyncio.gather(*card_channel._running_card_tasks.values(), return_exceptions=True)
-        if bound_identity:
-            await close_engine()
 
 
 @pytest.mark.asyncio

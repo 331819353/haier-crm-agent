@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -539,9 +540,8 @@ class TestZeroDiskPersistenceAudit:
         assert pub_base == "auto" or (
             pub_base.startswith(("http://", "https://")) and "127.0.0.1" not in pub_base and "localhost" not in pub_base
         ), f"HAIER_AUTH_PUBLIC_BASE_URL 不应硬编码 127.0.0.1 回环地址，实际为: {pub_base}"
-        assert env_entries.get("GATEWAY_HOST", "0.0.0.0") == "0.0.0.0", (
-            "GATEWAY_HOST 必须监听 0.0.0.0（或交由 start.sh 默认 0.0.0.0）以接受部署服务回调访问"
-        )
+        # 回调可经同机反向代理到达。校验本机监听 IP，不要求网关对所有网卡开放。
+        ipaddress.ip_address(env_entries.get("GATEWAY_HOST") or "127.0.0.1")
 
         assert env_entries.get("AI_BASE_URL") == "https://modelapi.haier.net/model/v1"
         assert env_entries.get("AI_BUSINESS_MODEL") == "DeepSeek-V4-Flash"

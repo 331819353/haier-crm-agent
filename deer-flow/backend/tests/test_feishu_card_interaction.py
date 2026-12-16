@@ -580,21 +580,20 @@ class TestResolveCardClick:
         channel._update_card.assert_not_awaited()
 
 
+@pytest.mark.integration
 class TestCardClickEndToEndRouting:
     """Pin the contract the reviewer flagged: the synthetic inbound must carry
     the routing identity the manager's thread resolution keys on, so a card
     click resumes the clarified thread instead of opening a new one."""
 
     def test_card_answer_resumes_existing_thread(self, tmp_path, monkeypatch):
+        from support.feishu_postgres import run_with_channel_repository
+
         from app.channels.manager import ChannelManager
-        from deerflow.persistence.channel_connections import ChannelConnectionRepository, ChannelCredentialCipher
-        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 
         monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
 
-        async def go():
-            await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'channel-connections.db'}", sqlite_dir=str(tmp_path))
-            repo = ChannelConnectionRepository(get_session_factory(), cipher=ChannelCredentialCipher.from_key("test-channel-key"))
+        async def go(repo):
             conn = await repo.upsert_connection(
                 owner_user_id="deer-user-1",
                 provider="feishu",
@@ -669,24 +668,19 @@ class TestCardClickEndToEndRouting:
             assert posted["additional_kwargs"]["hide_from_ui"] is True
             assert posted["additional_kwargs"][HUMAN_INPUT_RESPONSE_METADATA_KEY]["value"] == "Alpha"
 
-        try:
-            asyncio.run(go())
-        finally:
-            asyncio.run(close_engine())
+        asyncio.run(run_with_channel_repository(go))
 
     def test_card_answer_passes_bound_identity_admission(self, tmp_path, monkeypatch):
         """Connections-enabled deployments (require_bound_identity=True) re-read the
         binding with workspace_id; Feishu binds connections with workspace_id=chat_id,
         so the synthetic inbound must carry it or every click is rejected as unbound."""
+        from support.feishu_postgres import run_with_channel_repository
+
         from app.channels.manager import ChannelManager
-        from deerflow.persistence.channel_connections import ChannelConnectionRepository, ChannelCredentialCipher
-        from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 
         monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
 
-        async def go():
-            await init_engine("sqlite", url=f"sqlite+aiosqlite:///{tmp_path / 'cc.db'}", sqlite_dir=str(tmp_path))
-            repo = ChannelConnectionRepository(get_session_factory(), cipher=ChannelCredentialCipher.from_key("test-channel-key"))
+        async def go(repo):
             conn = await repo.upsert_connection(
                 owner_user_id="deer-user-1",
                 provider="feishu",
@@ -756,10 +750,7 @@ class TestCardClickEndToEndRouting:
             assert mock_client.runs.stream.call_count == 1
             assert mock_client.runs.stream.call_args.args[0] == "thread-existing"
 
-        try:
-            asyncio.run(go())
-        finally:
-            asyncio.run(close_engine())
+        asyncio.run(run_with_channel_repository(go))
 
 
 class TestThreadReplacementRetiresCards:

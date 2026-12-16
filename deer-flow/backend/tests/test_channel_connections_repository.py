@@ -13,6 +13,7 @@ from _repository_race_helpers import miss_select_factory
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.schema import DropSchema
+from support.feishu_postgres import postgres_sessions
 from support.postgres import asyncpg_test_url
 
 from deerflow.persistence.channel_connections import (
@@ -49,6 +50,13 @@ async def repo(tmp_path, request):
             async with get_engine().begin() as connection:
                 await connection.execute(DropSchema(schema, cascade=True))
         await close_engine()
+
+
+@pytest.fixture
+async def binding_repo():
+    """Exercise ownership transfer and rollback on the actual project database, isolated per test."""
+    async with postgres_sessions() as sessions:
+        yield ChannelConnectionRepository(sessions, cipher=ChannelCredentialCipher.from_key("test-encryption-key"))
 
 
 class TestChannelConnectionRepository:
@@ -413,10 +421,10 @@ class TestChannelConnectionRepository:
         assert await repo.get_binding_connection_id(owner_user_id="alice", provider="slack", attempt_id=state["attempt_id"]) is None
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize("repo", ["sqlite", "postgres"], indirect=True)
+    @pytest.mark.integration
     @pytest.mark.parametrize(("provider", "workspace_id"), [("slack", "T1"), ("feishu", "oc_group")])
-    async def test_failed_confirmation_rolls_back_the_code_and_ownership_transfer(self, repo, provider, workspace_id):
-        from deerflow.persistence.engine import get_engine
+    async def test_failed_confirmation_rolls_back_the_code_and_ownership_transfer(self, binding_repo, provider, workspace_id):
+        repo = binding_repo
 
         now = datetime.now(UTC)
         expires_at = now + timedelta(minutes=5)
@@ -437,7 +445,7 @@ class TestChannelConnectionRepository:
                 failure_count += 1
                 raise RuntimeError("test connection write failed")
 
-        engine = get_engine().sync_engine
+        engine = repo.session_factory.kw["bind"].sync_engine
         event.listen(engine, "before_cursor_execute", fail_connection_insert)
         try:
             with pytest.raises(RuntimeError, match="test connection write failed"):

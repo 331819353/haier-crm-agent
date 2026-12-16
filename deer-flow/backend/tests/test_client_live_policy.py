@@ -258,15 +258,13 @@ def test_ci_unit_test_workflow_runs_duration_aware_shards() -> None:
     # real wall-clock cost (duration-aware), not fall back to an even split.
     command = _dry_run_make_target("test-shard", "SPLITS=8", "GROUP=8")
 
-    assert "--splits 8" in command
-    assert "--group 8" in command
+    assert "-p scripts.pytest_file_shards --file-shard 8 8" in command
     assert 'pytest -m "not live and not bundled_extension and not benchmark"' in command
     assert "--ignore=tests/blocking_io" in command
-    assert "--splitting-algorithm least_duration" in command
+    assert "--splits" not in command
     assert "--durations-path=.test_durations" in command
 
-    # The repo must ship a duration baseline. Without it pytest-split silently
-    # degrades to an even (count-based) split, so this is a fail-closed contract.
+    # Both the default file scheduler and the per-case option use this baseline.
     assert (BACKEND_ROOT / ".test_durations").exists()
 
     # The full-suite entry point stays offline-only.

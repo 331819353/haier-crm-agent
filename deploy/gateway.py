@@ -2,7 +2,7 @@
 
 import os
 import re
-from ipaddress import IPv6Address
+from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from urllib.parse import quote
 
@@ -96,15 +96,42 @@ def configure_database() -> None:
     os.environ["DEER_FLOW_POSTGRES_EXTERNAL"] = "1"
 
 
+def gateway_endpoint() -> tuple[str, int, str]:
+    """计算监听地址和容器内访问地址。host 模式直接绑定指定 IP，桥接模式由端口映射限制外部访问。"""
+    raw_port = os.environ.get("GATEWAY_PORT", "")
+    if not re.fullmatch(r"[0-9]{1,5}", raw_port) or not 1 <= int(raw_port) <= 65535:
+        raise SystemExit("GATEWAY_PORT 必须是 1 到 65535 之间的整数。")
+    port = int(raw_port)
+    host = "0.0.0.0"
+    if os.environ.get("PODMAN_NETWORK") == "host":
+        host = os.environ.get("GATEWAY_HOST") or "127.0.0.1"
+    try:
+        address = ip_address(host)
+    except ValueError:
+        raise SystemExit("GATEWAY_HOST 必须是本机的监听 IP。") from None
+    # 通配地址只用于监听。指定网卡时，通道和健康检查必须访问同一网卡。
+    if address.is_unspecified:
+        address = ip_address("::1" if address.version == 6 else "127.0.0.1")
+    target = f"[{address}]" if address.version == 6 else str(address)
+    return host, port, f"http://{target}:{port}"
+
+
+def check_health() -> None:
+    """沿用网关的实际监听配置直连就绪探针，避免代理环境变量转发本地请求。"""
+    from urllib.request import ProxyHandler, build_opener
+
+    _, _, url = gateway_endpoint()
+    with build_opener(ProxyHandler({})).open(f"{url}/health/ready", timeout=5):
+        pass
+
+
 def main() -> None:
     """加载项目密钥，保留外部回调地址和容器内部通信地址，开发模式仅监听业务源码。"""
     load_gateway_env()
     configure_database()
-    port = int(os.environ["GATEWAY_PORT"])
-    os.environ.setdefault("DEER_FLOW_CHANNELS_GATEWAY_URL", f"http://127.0.0.1:{port}")
-    os.environ.setdefault(
-        "DEER_FLOW_CHANNELS_LANGGRAPH_URL", f"http://127.0.0.1:{port}/api"
-    )
+    host, port, url = gateway_endpoint()
+    os.environ.setdefault("DEER_FLOW_CHANNELS_GATEWAY_URL", url)
+    os.environ.setdefault("DEER_FLOW_CHANNELS_LANGGRAPH_URL", f"{url}/api")
 
     # 在配置生效后再导入业务模块。只打印公开回调地址，关闭含票据和授权码的访问日志。
     from app.haier_crm.provider import get_token_provider
@@ -113,7 +140,7 @@ def main() -> None:
     dev = os.environ.get("GATEWAY_RELOAD") == "1"
     uvicorn.run(
         "app.gateway.app:app",
-        host="0.0.0.0",
+        host=host,
         port=port,
         workers=1,
         access_log=False,

@@ -41,6 +41,8 @@ from app.gateway.services import (
 )
 from deerflow.runtime.runs.worker import _build_runtime_context, _install_runtime_context
 
+pytestmark = pytest.mark.usefixtures("file_agent_definitions")
+
 # ---------------------------------------------------------------------------
 # Helpers — real production code paths
 # ---------------------------------------------------------------------------

@@ -1707,11 +1707,12 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
             assert template[key] == ""
         deployment = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
         dev = yaml.safe_load((REPO_ROOT / "compose.dev.yaml").read_text(encoding="utf-8"))
+        published = yaml.safe_load((REPO_ROOT / "compose.override.yaml").read_text(encoding="utf-8"))
         # 只检查模板声明和解析后的变量引用，忽略注释，允许各环境在自己的 .env 中选择实际服务。
         config = yaml.safe_load((DEERFLOW_ROOT / "config.yaml").read_text(encoding="utf-8"))
         names = set(template)
         names.update(re.findall(r"\$\{?([A-Za-z_]\w*)", json.dumps([config, deployment, dev])))
-        for manifest in (deployment, dev):
+        for manifest in (deployment, dev, published):
             assert set(manifest["services"]) == {"gateway"}
             assert not manifest["services"]["gateway"].get("depends_on")
             names.update(manifest["services"]["gateway"].get("environment", {}))
@@ -1720,10 +1721,115 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
         assert deployment["services"]["gateway"]["network_mode"] == "${PODMAN_NETWORK:-bridge}"
         assert set(deployment["volumes"]) == {"runtime"}
         gateway = deployment["services"]["gateway"]
+        assert "ports" not in gateway and "ports" not in dev["services"]["gateway"]
+        assert published["services"]["gateway"]["ports"] == ["${GATEWAY_HOST:-127.0.0.1}:${GATEWAY_PORT:-8001}:${GATEWAY_PORT:-8001}"]
+        assert gateway["environment"]["PODMAN_NETWORK"] == gateway["network_mode"]
         assert [m for m in gateway["volumes"] if "/run/secrets/" in str(m)] == ["./.env:/run/secrets/feishu_env:ro"]
         assert not {"DATABASE_URL", "DATABASE_PASSWORD", "DEER_FLOW_POSTGRES_DSN"}.intersection(gateway["environment"])
         assert "runtime:/app/.deer-flow" in gateway["volumes"]
         assert not any("deer-flow/.deer-flow" in mount for mount in gateway["volumes"])
+
+    def test_gateway_bind_and_probe_share_the_effective_address(self, monkeypatch):
+        """在容器网络内通过回环地址自检，host 模式则按实际绑定的网卡选择自检地址。"""
+        from runpy import run_path
+
+        endpoint = run_path(str(REPO_ROOT / "deploy" / "gateway.py"))["gateway_endpoint"]
+        monkeypatch.setenv("GATEWAY_PORT", "8358")
+        monkeypatch.setenv("GATEWAY_HOST", "192.0.2.1")
+        for network in ("bridge", "shared-network"):
+            monkeypatch.setenv("PODMAN_NETWORK", network)
+            assert endpoint() == ("0.0.0.0", 8358, "http://127.0.0.1:8358")
+        monkeypatch.setenv("PODMAN_NETWORK", "host")
+        assert endpoint() == ("192.0.2.1", 8358, "http://192.0.2.1:8358")
+        monkeypatch.delenv("GATEWAY_HOST")
+        assert endpoint() == ("127.0.0.1", 8358, "http://127.0.0.1:8358")
+        monkeypatch.setenv("GATEWAY_HOST", "::")
+        assert endpoint() == ("::", 8358, "http://[::1]:8358")
+        monkeypatch.setenv("GATEWAY_HOST", "not-an-ip")
+        with pytest.raises(SystemExit, match="GATEWAY_HOST"):
+            endpoint()
+        for invalid_port in ("", "0", "65536", "not-a-port"):
+            monkeypatch.setenv("GATEWAY_PORT", invalid_port)
+            with pytest.raises(SystemExit, match="GATEWAY_PORT"):
+                endpoint()
+
+    def test_start_script_selects_socket_network_and_cached_images(self, tmp_path):
+        """用真实 Bash 和隔离的命令替身检查启停参数。只绑定本地套接字文件，不启动容器或服务。"""
+        import os
+        import shutil
+        import socket
+        import subprocess
+        import tempfile
+
+        if os.name != "posix" or not shutil.which("bash"):
+            pytest.skip("部署脚本依赖 POSIX Bash")
+        for name in ("start.sh", "Containerfile", "compose.yaml", "compose.dev.yaml", "compose.override.yaml"):
+            shutil.copyfile(REPO_ROOT / name, tmp_path / name)
+        (tmp_path / ".env").write_text("# empty\n", encoding="utf-8")
+        commands = tmp_path / ".local" / "bin"
+        commands.mkdir(parents=True)
+        # 所有启动命令均由脚本记录，防止测试接触宿主机上的 Podman、用户配置和真实网络。
+        scripts = {
+            "uname": 'echo "$TEST_OS"',
+            "id": "echo 1002",
+            "mount": 'echo "disk on /Volumes/SBHui (apfs)"',
+            "route": "exit 1",
+            "ifconfig": "exit 0",
+            "ip": "exit 0",
+            "podman": """
+echo "${DOCKER_HOST:-unset}|$*" >> calls
+case "$*" in
+  "machine inspect"*) echo running ;;
+  "image exists "*)
+    if [[ "$2" == exists && "$3" == "${MISSING_IMAGE:-}" ]]; then exit 1; fi ;;
+  "compose "*" config") echo "    network_mode: ${PODMAN_NETWORK:-bridge}" ;;
+esac
+""",
+        }
+        for name, body in scripts.items():
+            stub = commands / name
+            stub.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+            stub.chmod(0o700)
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as runtime, socket.socket(socket.AF_UNIX) as sock:
+            socket_file = Path(runtime) / "podman" / "podman.sock"
+            socket_file.parent.mkdir()
+            sock.bind(str(socket_file))
+
+            def run(*args, expected=0, **env):
+                """每次从干净环境启动脚本，核对退出码并返回本次记录的命令行。"""
+                log = tmp_path / "calls"
+                log.write_text("", encoding="utf-8")
+                result = subprocess.run(
+                    ["bash", "start.sh", *args],
+                    cwd=tmp_path,
+                    env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "TEST_OS": "Linux", "XDG_RUNTIME_DIR": runtime, **env},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                assert result.returncode == expected, result.stderr
+                return log.read_text(encoding="utf-8")
+
+            calls = run("--offline", PODMAN_NETWORK="host")
+            assert f"unix://{socket_file}|compose " in calls
+            assert "compose.override.yaml" not in calls
+            assert "build --pull=never --layers --network=none " in calls
+            assert "up -d --no-deps --no-build --pull never --wait --wait-timeout 180 gateway" in calls
+            calls = run("--dev", DOCKER_HOST="unix:///custom.sock", FEISHU_INSTANCE="second")
+            assert "unix:///custom.sock|compose -p feishurobot-second" in calls
+            assert "-f compose.dev.yaml -f compose.override.yaml" in calls
+            assert "localhost/feishurobot-second-gateway:local" in calls
+            calls = run("--check", TEST_OS="Darwin")
+            assert "unset|machine inspect" in calls and "unset|compose " in calls
+            assert "build " not in calls and " up " not in calls
+            missing = "docker.io/library/python:3.12-slim"
+            calls = run("--offline", MISSING_IMAGE=missing, expected=1)
+            assert "build " not in calls and " up " not in calls
+            assert "build --pull=missing " in run(MISSING_IMAGE=missing)
+            calls = run("--no-build")
+            assert "|build " not in calls and "--pull never" in calls
+            assert " up " not in run("--no-build", MISSING_IMAGE="localhost/feishurobot-gateway:local", expected=1)
 
     def test_feishu_bot_setup_guide_batch_import_json_and_scope_consistency(self):
         """验证飞书机器人配置说明书中的一键批量导入权限 JSON 语法合法且与源码审计最小权限集、README 100% 一致。"""

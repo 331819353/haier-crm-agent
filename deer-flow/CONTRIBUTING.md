@@ -494,12 +494,15 @@ Backend `make test` runs eight duration-balanced shards concurrently (matching C
 failure if any shard fails. Use `make test TEST_JOBS=1` to run the shards sequentially.
 It excludes live external-API, blocking-I/O and bundled-extension coverage.
 
-To try assigning whole files before collection, run `make test TEST_SPLIT=files`
-from `backend/` or enable **Assign whole files before pytest collection** in a manual
-**Unit Tests** workflow run. Each worker uses the same read-only `.test_durations`
-baseline and estimates new files at the median measured file duration. Compare
-the slowest shard and the full set of outcomes on the same commit. Push and PR
-runs continue to balance individual cases.
+Each worker uses the same read-only `.test_durations` baseline to assign whole
+files before collection. New files get the median measured file duration.
+To compare per-case balancing, run `make test TEST_SPLIT=cases` from `backend/`
+or clear **Assign whole files before pytest collection** in a manual **Unit Tests**
+workflow run. Use `make test-feishu` for the focused offline Feishu checks.
+Use `make test-feishu-pg` on a workstation configured for the existing shared
+PostgreSQL instance to exercise agent stores, channel routing and task delivery.
+The target enables `FEISHU_TEST_PG=1` and rolls back each test's private schema.
+See the repository README for the required connection settings.
 
 Run `cd backend && make test-blocking-io` for strict blocking-I/O checks.
 Maintainers can run the real `DeerFlowClient` suite with `cd backend && make test-live`.

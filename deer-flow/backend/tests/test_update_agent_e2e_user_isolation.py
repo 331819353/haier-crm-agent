@@ -38,6 +38,8 @@ from app.gateway.services import (
 )
 from deerflow.runtime.runs.worker import _build_runtime_context, _install_runtime_context
 
+pytestmark = pytest.mark.usefixtures("file_agent_definitions")
+
 
 def _make_request(user_id_str: str | None) -> SimpleNamespace:
     user = SimpleNamespace(id=UUID(user_id_str), email="alice@local") if user_id_str else None

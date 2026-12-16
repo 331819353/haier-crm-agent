@@ -14,13 +14,15 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import pytest_asyncio
 
 # 网关在 pytest 收集模块时就会读取项目配置，此时普通 fixture 尚未运行。
-# 给离线测试提供无凭证的占位地址。实际 PostgreSQL 集成测试仍由 TEST_POSTGRES_URI 控制。
+# 给离线测试提供无凭证的占位地址。飞书的共用库测试由 make test-feishu-pg 显式开启，
+# 仅使用本机受保护的连接配置，不从这些占位变量或 TEST_POSTGRES_URI 选择实例。
 os.environ.setdefault("DATABASE_URL", "postgresql://deerflow@postgres.invalid/deerflow")
 # config.yaml 的 database 段用 $DEER_FLOW_POSTGRES_DSN / $POSTGRES_SCHEMA 引用。
 # 纯配置解析类用例（不连库）在收集阶段就需要这些变量存在，否则 AppConfig.resolve_env_variables
-# 会直接抛 ValueError。这里只补离线占位值；需要真实库的用例用 TEST_POSTGRES_URI 显式接管。
+# 会直接抛 ValueError。这里只补离线占位值。
 os.environ.setdefault("DEER_FLOW_POSTGRES_DSN", os.environ["DATABASE_URL"])
 os.environ.setdefault("POSTGRES_SCHEMA", "feishurobot")
 
@@ -48,6 +50,68 @@ _executor_mock.MAX_CONCURRENT_SUBAGENTS = 3
 _executor_mock.get_background_task_result = MagicMock()
 
 sys.modules["deerflow.subagents.executor"] = _executor_mock
+
+
+@pytest.fixture
+def feishu_agent_db(monkeypatch, tmp_path):
+    """Keep both SQL writes and any agent file cleanup scoped to the current test."""
+    from support.feishu_postgres import agent_database
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    with agent_database(monkeypatch) as db:
+        yield db
+
+
+@pytest_asyncio.fixture
+async def feishu_run_sessions():
+    """Share a single rollback-only transaction across the gateway repositories."""
+    from support.feishu_postgres import WORKER_TABLES, postgres_sessions
+
+    async with postgres_sessions(WORKER_TABLES) as sessions:
+        yield sessions
+
+
+@pytest_asyncio.fixture
+async def feishu_graph_connection():
+    """Give LangGraph its own rollback-only connection, independent of concurrent ORM savepoints.
+
+    The gateway already migrated the shared tables. Copy only their structure
+    to avoid running LangGraph's non-transactional concurrent index builds.
+    """
+    from support.feishu_postgres import postgres_sessions
+
+    async with postgres_sessions((), psycopg=True) as sessions:
+        connection = sessions.kw["bind"]
+        for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes", "store"):
+            await connection.exec_driver_sql(f'CREATE TABLE "{table}" (LIKE feishurobot."{table}" INCLUDING ALL)')
+        yield (await connection.get_raw_connection()).driver_connection
+
+
+@pytest.fixture
+def agent_definition_paths(tmp_path, monkeypatch):
+    """Keep prompt assembly on test-owned paths, including default and named SOUL files."""
+    from deerflow.config.paths import Paths
+
+    paths = Paths(base_dir=tmp_path)
+    monkeypatch.setattr("deerflow.config.agents_config.get_paths", lambda: paths)
+    return paths
+
+
+@pytest.fixture
+def file_agent_definitions():
+    """Keep tests of the config.yaml and SOUL.md layout independent of the operator's agent store.
+
+    Only file-layout suites opt in. The real store selection still runs and
+    the caller's context is restored even if a tool or graph raises.
+    """
+    from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config
+
+    push_current_app_config(AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, agent_storage={"backend": "file"}))
+    try:
+        yield
+    finally:
+        pop_current_app_config()
 
 
 @pytest.fixture

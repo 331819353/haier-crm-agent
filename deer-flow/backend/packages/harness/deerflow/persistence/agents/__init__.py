@@ -59,7 +59,11 @@ def make_agent_store(config: AppConfig) -> AgentStore:
 
 
 def get_agent_store() -> AgentStore:
-    """Return the store for the current process's configuration.
+    """Return the store for the current run's snapshot or the process configuration.
+
+    The lead factory scopes its snapshot over both definition and SOUL reads.
+    An unavailable configured SQL store must fail the operation so a node-local
+    definition can never replace the shared one during an outage.
 
     Defaults to the file backend only when search mode cannot find the main app
     config — the free functions in ``agents_config`` must keep working in

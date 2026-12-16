@@ -1,23 +1,20 @@
 """Owner-controlled IM notices, including durable cancellation on opt-out."""
 
 import asyncio
-import os
-import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event, select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from support.postgres import asyncpg_test_url
+from sqlalchemy import event, select
+from support.feishu_postgres import NOTIFICATION_TABLES, postgres_sessions
 
-from deerflow.persistence.base import Base
 from deerflow.persistence.notification_deliveries import NotificationDeliveryRepository
 from deerflow.persistence.notification_deliveries.model import NotificationDeliveryRow
-from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.model import UserRow
+
+pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
@@ -25,39 +22,15 @@ def anyio_backend():
     return "asyncio"
 
 
-@pytest.fixture(params=["sqlite", "postgres"])
-async def repositories(tmp_path, request):
-    import deerflow.persistence.models  # noqa: F401 -- production ORM registration
+@pytest.fixture
+async def repositories():
+    """Test notification preferences, bindings and pending deliveries in one rollback-only transaction."""
     from deerflow.persistence.user.im_notifications import ImNotificationPreferencesRepository
 
-    schema = None
-    if request.param == "postgres":
-        uri = os.environ.get("TEST_POSTGRES_URI")
-        if not uri:
-            pytest.skip("requires TEST_POSTGRES_URI (real IM preference transactions)")
-        schema = f"im_notice_{uuid.uuid4().hex}"
-        engine = create_async_engine(asyncpg_test_url(uri), connect_args=build_asyncpg_connect_args(schema))
-    else:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/preferences.db")
-
-        @event.listens_for(engine.sync_engine, "connect")
-        def foreign_keys(connection, _):
-            connection.execute("PRAGMA foreign_keys=ON")
-
-    try:
-        async with engine.begin() as connection:
-            if schema:
-                await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-            await connection.run_sync(Base.metadata.create_all)
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-        async with sessions() as session, session.begin():
+    async with postgres_sessions(NOTIFICATION_TABLES) as sessions:
+        async with sessions.begin() as session:
             session.add_all([UserRow(id="alice", email="alice@example.com"), UserRow(id="bob", email="bob@example.com")])
         yield ImNotificationPreferencesRepository(sessions), NotificationDeliveryRepository(sessions)
-    finally:
-        if schema:
-            async with engine.begin() as connection:
-                await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-        await engine.dispose()
 
 
 async def enqueue(repo, *, owner="alice", provider="feishu", suffix="one"):

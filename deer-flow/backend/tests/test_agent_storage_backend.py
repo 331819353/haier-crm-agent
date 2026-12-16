@@ -9,7 +9,6 @@ import pytest
 import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
 
 from app.gateway.auth_middleware import AuthMiddleware
 from app.gateway.deps import _validate_agent_storage
@@ -21,20 +20,17 @@ from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.extensions_config import reset_extensions_config
 from deerflow.persistence.agents import get_agent_store, make_agent_store
 from deerflow.persistence.agents.file import FileAgentStore
-from deerflow.persistence.agents.model import AgentRow
 from deerflow.persistence.agents.sql import SqlAgentStore
-from deerflow.persistence.base import Base
 from deerflow.persistence.managed_subagents.base import ManagedSubagentDefinition
 from deerflow.persistence.managed_subagents.file import FileManagedSubagentStore
-from deerflow.persistence.managed_subagents.model import ManagedSubagentRow
 from deerflow.persistence.managed_subagents.sql import SqlManagedSubagentStore
 from deerflow.tools.builtins.update_agent_tool import update_agent
 
 
-def _cfg(agent_backend: str, db_backend: str, sqlite_dir: str = "/tmp/agent-store-test") -> SimpleNamespace:
+def _cfg(agent_backend: str, db_backend: str) -> SimpleNamespace:
     return SimpleNamespace(
         agent_storage=AgentStorageConfig(backend=agent_backend),
-        database=DatabaseConfig(backend=db_backend, sqlite_dir=sqlite_dir),
+        database=DatabaseConfig(backend=db_backend),
     )
 
 
@@ -45,13 +41,28 @@ def test_file_is_the_default_backend():
     assert isinstance(make_agent_store(_cfg("file", "memory")), FileAgentStore)
 
 
-def test_db_backend_builds_sql_store(tmp_path):
-    assert isinstance(make_agent_store(_cfg("db", "sqlite", str(tmp_path))), SqlAgentStore)
+@pytest.mark.integration
+def test_db_backend_builds_sql_store(feishu_agent_db):
+    assert isinstance(make_agent_store(_agent_config(feishu_agent_db)), SqlAgentStore)
 
 
 def test_db_backend_on_memory_database_is_rejected():
     with pytest.raises(ValueError, match="requires database.backend"):
         make_agent_store(_cfg("db", "memory"))
+
+
+@pytest.mark.parametrize(("query", "env_timeout", "expected"), [("", None, {"connect_timeout": 5}), ("?connect_timeout=9", None, {}), ("", "7", {})])
+def test_agent_postgres_connection_timeout_respects_operator_settings(monkeypatch, query, env_timeout, expected):
+    """Inspect driver options at the engine boundary without opening a database connection."""
+    from deerflow.persistence.agents import sql
+
+    if env_timeout is None:
+        monkeypatch.delenv("PGCONNECT_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("PGCONNECT_TIMEOUT", env_timeout)
+    monkeypatch.setattr(sql, "create_engine", lambda url, **kwargs: kwargs)
+    options = sql._build_engine(f"postgresql+psycopg://postgres.invalid/example{query}")
+    assert options["connect_args"] == expected
 
 
 # -- startup validation (deps) ---------------------------------------------
@@ -62,9 +73,9 @@ def test_validation_rejects_db_on_memory_database():
         _validate_agent_storage(_cfg("db", "memory"))
 
 
-def test_validation_allows_file_and_db_on_sql(tmp_path):
+def test_validation_allows_file_and_db_on_sql():
     _validate_agent_storage(_cfg("file", "memory"))  # no raise
-    _validate_agent_storage(_cfg("db", "sqlite", str(tmp_path)))  # no raise
+    _validate_agent_storage(_cfg("db", "postgres"))  # no raise
 
 
 def test_validation_warns_on_file_under_multiworker_postgres(monkeypatch, caplog):
@@ -102,28 +113,27 @@ def file_home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _patch_importer(monkeypatch, cfg):
-    import pathlib
+def _agent_config(database):
+    """Point every store made by the importer at the fixture's PostgreSQL schema."""
+    return SimpleNamespace(agent_storage=AgentStorageConfig(backend="db"), database=database)
 
+
+def _patch_importer(monkeypatch, cfg):
+    """Keep real discovery and persistence while the fixture owns setup and rollback."""
     import scripts.migrate_agents_to_db as importer
 
     async def _noop_init(_):
+        """Skip the application's global engine bootstrap inside the isolated transaction."""
         return None
-
-    # Pre-create the schema (stand in for the alembic bootstrap the real run
-    # does, which also creates the sqlite directory).
-    pathlib.Path(cfg.database.sqlite_dir).mkdir(parents=True, exist_ok=True)
-    engine = create_engine(cfg.database.app_sync_sqlalchemy_url)
-    Base.metadata.create_all(engine, tables=[AgentRow.__table__, ManagedSubagentRow.__table__])
-    engine.dispose()
 
     monkeypatch.setattr(importer, "get_app_config", lambda: cfg)
     monkeypatch.setattr("deerflow.persistence.engine.init_engine_from_config", _noop_init)
     return importer
 
 
-def test_importer_copies_all_definitions_into_db(file_home, monkeypatch):
-    cfg = _cfg("db", "sqlite", str(file_home / "db"))
+@pytest.mark.integration
+def test_importer_copies_all_definitions_into_db(file_home, monkeypatch, feishu_agent_db):
+    cfg = _agent_config(feishu_agent_db)
     importer = _patch_importer(monkeypatch, cfg)
     monkeypatch.setattr(sys, "argv", ["migrate_agents_to_db"])
 
@@ -138,8 +148,9 @@ def test_importer_copies_all_definitions_into_db(file_home, monkeypatch):
     assert managed.enabled is False
 
 
-def test_importer_is_idempotent(file_home, monkeypatch):
-    cfg = _cfg("db", "sqlite", str(file_home / "db"))
+@pytest.mark.integration
+def test_importer_is_idempotent(file_home, monkeypatch, feishu_agent_db):
+    cfg = _agent_config(feishu_agent_db)
     importer = _patch_importer(monkeypatch, cfg)
     monkeypatch.setattr(sys, "argv", ["migrate_agents_to_db"])
 
@@ -151,8 +162,9 @@ def test_importer_is_idempotent(file_home, monkeypatch):
     assert [item.name for item in SqlManagedSubagentStore(cfg.database.app_sync_sqlalchemy_url).list()] == ["researcher"]
 
 
-def test_importer_dry_run_writes_nothing(file_home, monkeypatch):
-    cfg = _cfg("db", "sqlite", str(file_home / "db"))
+@pytest.mark.integration
+def test_importer_dry_run_writes_nothing(file_home, monkeypatch, feishu_agent_db):
+    cfg = _agent_config(feishu_agent_db)
     importer = _patch_importer(monkeypatch, cfg)
     monkeypatch.setattr(sys, "argv", ["migrate_agents_to_db", "--dry-run"])
 
@@ -162,10 +174,10 @@ def test_importer_dry_run_writes_nothing(file_home, monkeypatch):
     assert SqlManagedSubagentStore(cfg.database.app_sync_sqlalchemy_url).list() == []
 
 
-@pytest.mark.parametrize("backend", ["file", "db"])
+@pytest.mark.parametrize("backend", ["file", pytest.param("db", marks=pytest.mark.integration)])
 @pytest.mark.parametrize("memory_only", [False, True], ids=["no-user-dir", "memory-only-user-dir"])
 @pytest.mark.parametrize("surface", ["http", "tool"])
-def test_legacy_source_only_blocks_file_backed_updates(tmp_path, monkeypatch, backend, memory_only, surface):
+def test_legacy_source_only_blocks_file_backed_updates(tmp_path, monkeypatch, backend, memory_only, surface, request):
     """Retained migration sources must not override the active SQL store (#6743)."""
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
@@ -185,15 +197,14 @@ def test_legacy_source_only_blocks_file_backed_updates(tmp_path, monkeypatch, ba
     cfg = AppConfig(
         models=[],
         sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
-        database={"backend": "sqlite", "sqlite_dir": str(tmp_path / "db")},
+        database=request.getfixturevalue("feishu_agent_db") if backend == "db" else DatabaseConfig(backend="postgres"),
         agent_storage={"backend": backend},
     )
     set_app_config(cfg)
     load_agents_api_config_from_dict({"enabled": True})
     try:
         if backend == "db":
-            # Real file discovery, import and SQL writes; only the unrelated
-            # schema bootstrap is replaced by the fixture's real SQLite DDL.
+            # The fixture owns the PostgreSQL schema and rolls back all importer writes.
             importer = _patch_importer(monkeypatch, cfg)
             monkeypatch.setattr(sys, "argv", ["migrate_agents_to_db"])
             assert importer.main() == 0
@@ -234,7 +245,8 @@ def test_legacy_source_only_blocks_file_backed_updates(tmp_path, monkeypatch, ba
         reset_app_config()
 
 
-def test_importer_runs_when_only_managed_subagents_exist(tmp_path, monkeypatch):
+@pytest.mark.integration
+def test_importer_runs_when_only_managed_subagents_exist(tmp_path, monkeypatch, feishu_agent_db):
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     from deerflow.config import paths as paths_module
 
@@ -247,7 +259,7 @@ def test_importer_runs_when_only_managed_subagents_exist(tmp_path, monkeypatch):
         )
     )
 
-    cfg = _cfg("db", "sqlite", str(tmp_path / "db"))
+    cfg = _agent_config(feishu_agent_db)
     importer = _patch_importer(monkeypatch, cfg)
     monkeypatch.setattr(sys, "argv", ["migrate_agents_to_db"])
 
@@ -257,13 +269,13 @@ def test_importer_runs_when_only_managed_subagents_exist(tmp_path, monkeypatch):
     assert SqlManagedSubagentStore(cfg.database.app_sync_sqlalchemy_url).get("writer").description == "Writes reports"
 
 
-def test_read_free_functions_dispatch_to_db_backend(file_home, monkeypatch):
+@pytest.mark.integration
+def test_read_free_functions_dispatch_to_db_backend(file_home, monkeypatch, feishu_agent_db):
     """The headline invariant: under the db backend the standard read path (the
     same free functions the per-run agent build calls) resolves from the shared
     DB, not from node-local files — so on-disk agents are invisible and db agents
     are visible everywhere."""
-    cfg = _cfg("db", "sqlite", str(file_home / "db"))
-    _patch_importer(monkeypatch, cfg)  # creates the schema
+    cfg = _agent_config(feishu_agent_db)
     monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: cfg)
 
     from deerflow.config.agents_config import list_custom_agents, load_agent_config, load_agent_soul
@@ -318,7 +330,8 @@ def _write_min_config(path, extra: dict) -> None:
     path.write_text(yaml.safe_dump(doc), encoding="utf-8")
 
 
-def test_get_agent_store_resolves_db_backend_from_on_disk_config(tmp_path, monkeypatch):
+@pytest.mark.integration
+def test_get_agent_store_resolves_db_backend_from_on_disk_config(tmp_path, monkeypatch, feishu_agent_db):
     """Pins the db backend's headline cross-process guarantee.
 
     The per-run agent build runs in the graph subprocess, a different process
@@ -329,7 +342,7 @@ def test_get_agent_store_resolves_db_backend_from_on_disk_config(tmp_path, monke
     this drives the genuine file-resolution path a fresh process would take.
     """
     cfg_path = tmp_path / "config.yaml"
-    _write_min_config(cfg_path, {"agent_storage": {"backend": "db"}, "database": {"backend": "sqlite", "sqlite_dir": str(tmp_path / "db")}})
+    _write_min_config(cfg_path, {"agent_storage": {"backend": "db"}, "database": feishu_agent_db.model_dump(mode="json", include={"backend", "postgres_url", "postgres_schema"})})
     monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(cfg_path))
     try:
         reset_app_config()  # force a fresh read from the on-disk file
@@ -410,7 +423,7 @@ def test_get_agent_store_does_not_fallback_when_extensions_config_is_missing(tmp
         cfg_path,
         {
             "agent_storage": {"backend": "db"},
-            "database": {"backend": "sqlite", "sqlite_dir": str(tmp_path / "db")},
+            "database": {"backend": "postgres"},
         },
     )
     monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(cfg_path))

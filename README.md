@@ -50,6 +50,7 @@ haier-crm-agent/
 ├── start.sh                                      # Podman 启动、检查、日志和停止命令
 ├── Containerfile                                 # 使用 uv.lock 构建带 PostgreSQL 驱动的 Python 网关镜像
 ├── compose.yaml                                  # 单进程网关，网络由 .env 配置
+├── compose.override.yaml                         # 桥接和命名网络的端口映射
 ├── compose.dev.yaml                              # 开发热重载配置
 ├── deploy/gateway.py                             # 容器内读取配置和密码，启动网关
 ├── README.md                                     # 项目说明与部署运维指南
@@ -124,22 +125,36 @@ chmod 600 .env
 | `DATABASE_USER` | 应用连接数据库使用的账号。 |
 | `DATABASE_PASSWORD` | 原始密码，网关自动编码。含空格或 `#` 时用单引号包裹。 |
 | `POSTGRES_SCHEMA` | 项目专用的单个小写 Schema 名称，例如 `feishurobot`。驱动会自动在搜索路径末尾追加 `public`，用于访问向量扩展。 |
-| `PODMAN_NETWORK` | 可选。留空使用默认桥接网络。仅在通过容器名访问数据服务时填写该服务所在的网络。 |
+| `PODMAN_NETWORK` | 留空使用桥接网络。通过容器名访问时填已有网络名。Linux 宿主数据库仅监听回环地址时可填 `host`。 |
 
 网关通过上述字段在进程内生成 [DeerFlow 配置](deer-flow/config.yaml) 所需的连接串。升级旧部署时，将原连接串拆分为上述五个字段，用户名和密码填写解码后的原值。网关需要创建项目 Schema 以及维护其中表和索引的权限。连接失败时不会另建数据库。切换 Schema 不会自动搬迁原有数据。
 
-**在不同主机部署**　每台主机保留自己的 `.env`。macOS 本机通过容器名访问共用服务时，将 `DATABASE_HOST` 设为该服务名，并填写 `PODMAN_NETWORK`。Rocky Linux 通过内网访问 PostgreSQL 时，填写该环境的主机、端口、库名和凭证，`PODMAN_NETWORK` 留空。两边都可以单独指定 `POSTGRES_SCHEMA`。切换环境无需修改源码、Compose 清单或网关镜像。
+**在不同主机部署**　每台主机保留自己的 `.env`。macOS 通过容器名访问共用服务时，将 `DATABASE_HOST` 设为该服务名，并填写已有的 `PODMAN_NETWORK`。Rocky Linux 通过内网访问 PostgreSQL 时，`PODMAN_NETWORK` 留空即可。
+
+Linux 宿主机的 PostgreSQL 只监听回环地址时，可设置 `DATABASE_HOST=127.0.0.1`、`PODMAN_NETWORK=host` 和空闲的 `GATEWAY_PORT`（如 `8358`）。通过 `./start.sh` 启动时，脚本会省略端口映射，网关直接绑定宿主机的 `GATEWAY_HOST`。仅本机访问时用 `127.0.0.1`，员工浏览器需要直连时请指定可访问的网卡地址，并同步更新 IAMA 回调白名单。无需扩大 PostgreSQL 监听范围或更改 `pg_hba.conf`。macOS 的 Podman 运行在虚拟机内，请沿用已有容器网络。
+
+Linux 下脚本优先保留已有的 `DOCKER_HOST` 或 Podman 远程连接。未指定时，脚本在当前进程内查找 `$XDG_RUNTIME_DIR/podman/podman.sock` 和 `/run/user/$(id -u)/podman/podman.sock`。若 rootless Compose 报 Docker API 连接失败，用同一用户检查 `systemctl --user status podman.socket`。需要时执行 `systemctl --user enable --now podman.socket`。无需修改 shell 启动文件。
 
 ### 2. 启动和检查
 
 ```bash
+./start.sh --check
 ./start.sh
 ./start.sh --status
 curl -fsS http://127.0.0.1:8001/health/ready
 ./start.sh --logs
 ```
 
-脚本只构建网关，使用 `podman compose up --no-deps` 启动 `gateway`。项目不管理数据库实例、账号、扩展和数据卷，不导入备份。工作文件和内部密钥保存在 `feishurobot_runtime` 卷。
+`--check` 仅检查 Compose 解析和本地基础镜像，不启动网关或连接数据库。普通启动只构建网关，使用 `podman compose up --no-deps` 启动 `gateway`。工作文件和内部密钥保存在 `feishurobot_runtime` 卷。
+
+部署统一使用 `./start.sh`。从旧版部署切换前，请确认旧的 Uvicorn 进程已停止，避免同一飞书应用重复消费消息。
+
+**旧会话**　网关只使用项目 PostgreSQL Schema，不挂载或导入旧 SQLite 数据。移除旧库及同名 WAL、SHM 文件后，仅存在于旧库的飞书会话不会续接。项目已关闭跨会话记忆和本地 FTS5 索引，旧索引不参与会话恢复。启动脚本不会自动清理其他主机的文件。
+
+**镜像仓库不可用时**　脚本优先使用本地的 Python 和 uv 基础镜像，仅在缺失时尝试拉取。项目不改写用户的镜像加速配置。
+
+- `./start.sh --offline` 禁止拉取和构建联网，需要本地基础镜像以及匹配的构建层或完整的 uv 缓存。启动后网关仍需要访问 PostgreSQL 和业务接口。
+- `./start.sh --no-build` 直接运行本地成品镜像，适合依赖缓存不全的机器。确认镜像与当前代码版本和目标架构一致。在有镜像的主机上执行 `podman save -o gateway.tar localhost/feishurobot-gateway:local`，在目标主机执行 `podman load -i gateway.tar`。配置和凭证由目标主机单独提供。
 
 - **项目表和索引**　首次启动时，网关在已有数据库中创建配置指定的 Schema 和所需的表、索引、约束及版本记录。后续启动复用已有数据，按版本执行 DeerFlow 和 LangGraph 迁移。开发和普通模式共用项目 Schema。
 - **数据访问**　应用、飞书事件去重、LangGraph Checkpointer 和 Store 共用同一连接配置和项目 Schema。单进程网关在进程内分发实时事件，无需 Redis。
@@ -147,6 +162,7 @@ curl -fsS http://127.0.0.1:8001/health/ready
 - **开发调试**　`./start.sh --dev` 在同一项目中挂载 `deer-flow/backend/app` 并开启热重载。运行 `./start.sh` 切回普通模式。
 - **停止和更新配置**　`./start.sh --stop` 只停止并移除网关，保留工作卷、共用网络和数据服务。修改 `.env` 或配置文件后执行 `./start.sh --stop && ./start.sh`，让容器重新挂载最新文件。重启会清空内存中的个人登录凭证。
 - **单实例**　同一个 `FEISHU_APP_ID` 只运行一个网关。旧版主机进程或其他机器上的同一应用需要先停用，避免分流飞书消息和认证回调。
+- **同机多个不同应用**　每个应用使用独立目录、`.env`、端口和项目 Schema。在第二个应用的目录中用 `FEISHU_INSTANCE=second ./start.sh` 启动。检查、停止等操作也要带相同前缀，如 `FEISHU_INSTANCE=second ./start.sh --status`。项目、镜像和运行卷名称都会带上实例后缀。
 
 ### 3. 飞书交互指令与按钮一览
 
@@ -167,6 +183,14 @@ curl -fsS http://127.0.0.1:8001/health/ready
 
 ```bash
 cd deer-flow/backend
-# 开发环境离线测试跳过在线模型和外部搜索。
-uv run pytest tests/haier_crm -k 'not test_live_end_to_end and not test_live_mainland' -q
+# 使用已有的后端开发环境，覆盖飞书、CRM、智能体装配和部署回归，列出耗时最长的 10 项。
+make test-feishu
+# 使用已配置的共用 PostgreSQL，验证飞书连接、卡片、任务回执和智能体持久化。
+make test-feishu-pg
 ```
+
+日常验证用 `test-feishu`，不调用真实搜索或模型，不启动 MCP 测试服务。两个在线用例标记为 `live`，需要在非 CI 环境显式设置 `DEER_FLOW_RUN_LIVE_TESTS=1`。仅提供密钥不会触发在线测试。
+
+`test-feishu-pg` 使用锁定的 `postgres` 依赖，显式开启 `FEISHU_TEST_PG=1`。凭据只从 `~/.config/local-mock-db/connections.env`（权限 600）的 `MOCK_PGVECTOR_*` 读取。测试校验已有的 `127.0.0.1:5432/mock_data`、`mock_app`、PostgreSQL 17、pgvector 0.8.2 及 `feishurobot` 表结构。每个用例在事务内使用独立的 `feishurobot_test_*` Schema，结束时回滚并检查清理结果。配置不符或连接失败会报错，测试不会启动数据库、导入旧数据或向真实飞书发送消息。
+
+DeerFlow 的完整后端套件包含其他产品模块和使用临时数据库的测试。受数据源限制的环境只做全量收集，不直接执行全部用例。可在 `deer-flow/backend` 运行 `uv run --no-sync pytest tests --collect-only -q` 查看规模。默认八个分组按历史耗时分配文件，各自仅加载负责的模块。可用 `PYTEST_ADDOPTS=--collect-only UV_NO_SYNC=1 make test TEST_JOBS=2` 检查八组收集情况并限制同时运行的进程数。按单个用例分组的原策略通过 `TEST_SPLIT=cases` 保留。
