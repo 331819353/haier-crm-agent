@@ -2858,6 +2858,11 @@ class ChannelManager:
             if msg.msg_type == InboundMessageType.COMMAND:
                 await self._handle_command(msg)
             else:
+                if msg.channel_name == "feishu" and msg.metadata.get(HAIER_ROLLING_WORK_LOG_METADATA_KEY) is True:
+                    # 消息已通过身份校验及总线去重。正文在构造模型上下文之前登记，避免把隐藏提示当成用户问题。
+                    from app.haier_crm.consultations import record_question
+
+                    await record_question(msg)
                 await self._handle_chat(msg, bound_identity_checked=True)
         except InvalidChannelSessionConfigError as exc:
             logger.warning(
@@ -4002,6 +4007,11 @@ class ChannelManager:
                 msg.metadata,
                 pending_clarification=pending_clarification,
             )
+            if msg.channel_name == "feishu" and (stream_error is not None or step_limit_text):
+                # 流式异常有时已生成部分正文，仍须与正常答复区分。
+                from app.haier_crm.consultations import RUN_FAILED
+
+                final_metadata[RUN_FAILED] = True
             if rolling_log is not None and rolling_log_active and stream_error is None and not pending_clarification:
                 if work_summary := rolling_log.build_final_summary():
                     final_metadata[HAIER_WORK_LOG_SUMMARY_METADATA_KEY] = work_summary
@@ -4663,6 +4673,12 @@ class ChannelManager:
             await self._release_inbound_dedupe_key(msg)
 
     async def _send_error(self, msg: InboundMessage, error_text: str) -> None:
+        """转发可见的错误提示，并让飞书能区分处理异常和投递失败。"""
+        metadata = _slim_metadata(msg.metadata)
+        if msg.channel_name == "feishu":
+            from app.haier_crm.consultations import RUN_FAILED
+
+            metadata[RUN_FAILED] = True
         outbound = OutboundMessage(
             channel_name=msg.channel_name,
             chat_id=msg.chat_id,
@@ -4671,6 +4687,6 @@ class ChannelManager:
             thread_ts=msg.thread_ts,
             connection_id=msg.connection_id,
             owner_user_id=msg.owner_user_id,
-            metadata=_slim_metadata(msg.metadata),
+            metadata=metadata,
         )
         await self.bus.publish_outbound(outbound)

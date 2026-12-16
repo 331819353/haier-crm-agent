@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>飞书咨询监控 · 海尔政企 CRM</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/api/feishu-monitor/monitor.css">
+  <script defer src="/api/feishu-monitor/monitor.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="logo" viewBox="0 0 32 32"><path d="M6 7.5a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H14L7 28v-5.9a3 3 0 0 1-1-2.6z"/><path d="m10 15 4-4 4 4 4-5"/></symbol>
+    <symbol id="reload" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-1 5M20 4v7h-7"/></symbol>
+    <symbol id="exit" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m6-13 5 5-5 5m4-5H9"/></symbol>
+    <symbol id="people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2 20a7 6 0 0 1 14 0M15 5a3.5 3.5 0 0 1 0 6.4m2 2.9c3 1 4.5 3 4.5 5.7"/></symbol>
+    <symbol id="chat" viewBox="0 0 24 24"><path d="M21 13a4 4 0 0 1-4 4H9l-6 4V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4zM7 8h10M7 12h6"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
+  </svg>
+  <main id="gate">
+    <section class="welcome surface">
+      <div class="intro">
+        <div class="brand"><i class="mark"><svg><use href="#logo"/></svg></i>海尔政企 CRM</div>
+        <h1>飞书咨询监控</h1>
+        <p>按用户查看提问与回复，跟踪答复用时，定位处理和发送异常。</p>
+        <svg class="illustration" viewBox="0 0 350 164" aria-hidden="true">
+          <defs>
+            <linearGradient id="paper" x2=".95" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#f7faff"/></linearGradient>
+            <linearGradient id="ink" x2="1" y2="1"><stop stop-color="#6d79ff"/><stop offset="1" stop-color="#4152dd"/></linearGradient>
+          </defs>
+          <g fill="none" stroke="#a8bdf0" stroke-dasharray="3 6"><path d="M16 105h55m147-60h94v59"/><ellipse cx="176" cy="87" rx="152" ry="58" transform="rotate(-12 176 87)"/></g>
+          <g transform="translate(65 18) rotate(-6 82 54)">
+            <path fill="url(#paper)" stroke="#cfdbfc" d="M20 2h140q20 0 20 20v64q0 20-20 20H65l-31 20v-20H20Q0 106 0 86V22Q0 2 20 2Z"/>
+            <path fill="none" stroke="#d1dbf8" stroke-width="6" stroke-linecap="round" d="M22 24h42m-42 15h81"/>
+            <path fill="none" stroke="#6875ed" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="m24 84 35-23 30 17 50-34"/>
+            <circle cx="139" cy="44" r="7" fill="#6875ed" stroke="white" stroke-width="3"/>
+          </g>
+          <g transform="translate(203 76) rotate(6 50 30)">
+            <path fill="url(#ink)" d="M17 0h69q17 0 17 17v30q0 17-17 17h-5v14L61 64H17Q0 64 0 47V17Q0 0 17 0Z"/>
+            <g fill="white"><circle cx="30" cy="32" r="5"/><circle cx="51" cy="32" r="5"/><circle cx="72" cy="32" r="5"/></g>
+          </g>
+          <path d="M38 39v16m-8-8h16M285 20v12m-6-6h12" stroke="#58baca" stroke-width="4" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <form id="login" class="login">
+        <h2 id="gateTitle">正在检查登录状态</h2>
+        <p id="gateHint"></p>
+        <fieldset id="credentials" hidden>
+          <label>管理员邮箱<input name="email" type="email" autocomplete="username" placeholder="请输入邮箱" required></label>
+          <label>密码<input name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required></label>
+          <label id="confirmField" hidden>确认密码<input name="confirm" type="password" autocomplete="new-password" placeholder="再次输入密码"></label>
+          <button id="signIn" class="primary" type="submit">登录</button>
+        </fieldset>
+        <p id="loginError" role="alert"></p>
+        <button type="button" id="retryLogin" hidden>重新检查</button>
+      </form>
+    </section>
+  </main>
+
+  <main id="workspace" hidden>
+    <header>
+      <div class="bar">
+        <div class="brand"><i class="mark"><svg><use href="#logo"/></svg></i><h1>飞书咨询监控</h1><span>海尔政企 CRM</span></div>
+        <div class="account"><span id="email"></span><button id="logout" class="quiet"><svg><use href="#exit"/></svg>退出</button></div>
+      </div>
+    </header>
+    <div class="container">
+      <div class="toolbar">
+        <div class="dateGroup">
+          <div id="presets" class="segmented" role="group" aria-label="快捷日期">
+            <button data-days="1">今天</button><button data-days="7">近 7 天</button><button data-days="30">近 30 天</button>
+          </div>
+          <label class="range"><input type="date" id="start" aria-label="开始日期" required min="1970-01-01"><span>至</span><input type="date" id="end" aria-label="结束日期" required min="1970-01-01"></label>
+        </div>
+        <div class="freshness">
+          <span id="updated" role="status"></span>
+          <label class="toggle"><input id="auto" type="checkbox" role="switch">每 30 秒</label>
+          <button id="refresh" class="primary"><svg><use href="#reload"/></svg>刷新</button>
+        </div>
+      </div>
+      <div class="filters surface">
+        <label class="search"><svg><use href="#search"/></svg><input id="keyword" maxlength="150" type="search" aria-label="搜索用户、咨询内容或回复" placeholder="搜索用户、咨询内容或回复"></label>
+        <select id="chatType" aria-label="会话类型"><option value="">全部会话</option><option value="p2p">单聊</option><option value="group">群聊</option><option value="unknown">类型未知</option></select>
+        <select id="status" aria-label="处理结果"><option value="">全部结果</option></select>
+        <button class="quiet" id="reset">重置</button>
+        <button id="scope" hidden title="返回全部用户"><span></span><svg><use href="#close"/></svg></button>
+      </div>
+      <div class="warning" role="alert" id="warning" hidden></div>
+      <div id="report" aria-busy="true">
+        <section class="metrics" aria-label="关键指标">
+          <article class="surface"><h2><svg><use href="#people"/></svg>咨询用户</h2><strong id="users">—</strong><p id="repeat"></p></article>
+          <article class="surface"><h2><svg><use href="#chat"/></svg>咨询次数</h2><strong id="total">—</strong><p id="mix"></p></article>
+          <article class="surface"><h2><svg><use href="#check"/></svg>已答复率<button class="icon" id="explain" aria-label="查看指标口径" title="查看指标口径"><svg><use href="#info"/></svg></button></h2><strong id="rate">—</strong><p id="delivered"></p></article>
+          <article class="surface"><h2><svg><use href="#clock"/></svg>答复用时中位数</h2><strong id="median">—</strong><p id="p95"></p></article>
+        </section>
+        <div class="charts">
+          <section class="surface chart">
+            <div class="sectionTitle"><h2>咨询趋势</h2><div class="legend"><span>咨询次数</span><span>咨询用户</span></div></div>
+            <div id="trend"></div>
+          </section>
+          <section class="surface chart">
+            <div class="sectionTitle"><h2>处理结果</h2><button id="clearStatus" class="quiet" hidden>查看全部</button></div>
+            <div id="results"><div id="ring"></div><div id="breakdown"></div></div>
+          </section>
+        </div>
+        <section class="surface listing">
+          <div class="sectionTitle">
+            <div class="tabs" role="group" aria-label="明细类型"><button id="userView" aria-pressed="true">用户统计</button><button id="recordView" aria-pressed="false">咨询明细</button></div>
+            <span id="rowCount"></span>
+          </div>
+          <div class="tableWrap"><table><thead id="columns"></thead><tbody id="rows"></tbody></table></div>
+          <div id="empty" hidden><svg><use href="#chat"/></svg><b>暂无咨询记录</b><p></p></div>
+          <div class="paging" id="paging">
+            <select id="size" aria-label="每页行数"><option value="15">15 条 / 页</option><option value="30">30 条 / 页</option><option value="50">50 条 / 页</option></select>
+            <button class="icon" id="previous" aria-label="上一页"><svg><use href="#chevron"/></svg></button>
+            <span id="page"></span><button class="icon" id="next" aria-label="下一页"><svg><use href="#chevron"/></svg></button>
+          </div>
+        </section>
+        <footer><span id="zone"></span><button id="definitions" class="quiet">查看统计口径<svg><use href="#info"/></svg></button></footer>
+      </div>
+    </div>
+  </main>
+
+  <dialog id="detail" aria-labelledby="detailTitle">
+    <div class="dialogHead"><h2 id="detailTitle">咨询详情</h2><button class="icon" aria-label="关闭详情" autofocus><svg><use href="#close"/></svg></button></div>
+    <div id="detailBody"></div>
+  </dialog>
+</body>
+</html>

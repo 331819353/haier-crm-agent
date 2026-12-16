@@ -845,6 +845,12 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # Must run AFTER langgraph_runtime so app.state.store is available for thread migration
         await _ensure_admin_user(app)
 
+        # 在首条飞书入站前准备本项目的咨询台账，不改变其他网关部署的数据库或通道。
+        if getattr(app.state, "feishu_monitor_enabled", False):
+            from app.haier_crm import consultations
+
+            await consultations.initialize(startup_config.database)
+
         # Run both storage sweeps after their repositories are ready, without
         # delaying gateway readiness. Shutdown drains in-flight writes before
         # tearing the runtime down.
@@ -1095,6 +1101,9 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             )
         except Exception:
             logger.exception("Failed to stop channel service")
+
+        if getattr(app.state, "feishu_monitor_enabled", False):
+            consultations.store = None
 
         await _shutdown_scheduled_task_service(app)
 
@@ -1569,7 +1578,11 @@ This gateway provides runtime endpoints for agent runs plus custom endpoints for
     from app.haier_crm.auth_router import router as haier_auth_router
 
     if is_haier_auth_route_enabled():
+        from app.haier_crm.monitor_router import router as monitor_router
+
         app.include_router(haier_auth_router)
+        app.include_router(monitor_router)
+        app.state.feishu_monitor_enabled = True
         logger.info("海尔政企 CRM 私有认证路由已挂载至 /api/haier-auth")
 
     @app.get("/health", tags=["health"])

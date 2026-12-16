@@ -2523,8 +2523,8 @@ def downgrade_card_v2_to_safe_markdown_card(
     return json.dumps(safe_card, ensure_ascii=False)
 
 
-def extract_card_v2_text(card_or_json: dict[str, Any] | str) -> str:
-    """递归提取飞书 Card Schema 2.0（及兼容 1.0）卡片内的全部可读文本与表格单元格文本（便于测试与诊断校验）。"""
+def extract_card_v2_text(card_or_json: dict[str, Any] | str, *, include_choices: bool = False) -> str:
+    """提取卡片可读正文。咨询回放还保留表格行列和澄清选项，仅访问按钮标签，跳过回调数据。"""
     card_obj = json.loads(card_or_json) if isinstance(card_or_json, str) else card_or_json
     if not isinstance(card_obj, dict):
         return ""
@@ -2532,18 +2532,28 @@ def extract_card_v2_text(card_or_json: dict[str, Any] | str) -> str:
     chunks: list[str] = []
 
     def _walk(node: Any) -> None:
+        """沿卡片布局遍历展示元素，跳过配置、按钮行为和内部标识。"""
         if isinstance(node, dict):
             tag = node.get("tag")
             if tag == "markdown" and isinstance(node.get("content"), str):
                 chunks.append(node["content"])
                 return
             if tag == "table":
+                if include_choices:
+                    columns = node.get("columns") or []
+                    chunks.append(" | ".join(str(col.get("display_name", "")) for col in columns))
+                    for row in node.get("rows") or []:
+                        chunks.append(" | ".join(str(row.get(col.get("name"), "")) for col in columns))
+                    return
                 for col in node.get("columns") or []:
                     if isinstance(col, dict) and isinstance(col.get("display_name"), str):
                         chunks.append(col["display_name"])
                 for row in node.get("rows") or []:
                     if isinstance(row, dict):
                         chunks.extend(str(v) for v in row.values())
+                return
+            if include_choices and tag == "button" and str(node.get("name", "")).startswith("clarify_opt_btn_"):
+                chunks.append(str(node.get("text", {}).get("content", "")))
                 return
             for key, val in node.items():
                 if key in {"value", "behaviors", "config"}:

@@ -132,3 +132,46 @@ async def test_blocking_probe_inline_config_read_actually_trips_the_gate(client:
     """Meta-check: the same reads inline on the loop are caught by the gate."""
     with pytest.raises(BlockingError):
         read()
+
+
+async def test_feishu_monitor_assets_and_admin_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """在阻塞检测下读取登录资源，验证匿名访问、非交互身份和普通用户均不能读取咨询信息。"""
+    from types import SimpleNamespace
+
+    from app.gateway.auth_middleware import AuthMiddleware
+    from app.haier_crm import consultations, monitor_router
+
+    monkeypatch.delenv("DEER_FLOW_AUTH_DISABLED", raising=False)
+    app = FastAPI()
+    app.include_router(monitor_router.router)
+    app.add_middleware(AuthMiddleware)
+    root = "/api/feishu-monitor"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway.test") as http:
+        for asset in ("", "/monitor.css", "/monitor.js"):
+            response = await http.get(root + asset)
+            assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+            assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+        assert (await http.get(root + "/session")).status_code == 401
+        assert (await http.get(root + "/records/1")).status_code == 401
+        assert (await http.post(root + "/query", json={})).status_code == 401
+
+    scoped = FastAPI()
+    scoped.include_router(monitor_router.router)
+    monkeypatch.setattr(consultations, "store", None)
+    identity = SimpleNamespace(system_role="user", source="session")
+
+    @scoped.middleware("http")
+    async def stamp_user(request, call_next):
+        """向路由传入待验证的身份类型和角色，验证拒绝访问发生在检查存储之前。"""
+        request.state.user = identity
+        request.state.auth_source = identity.source
+        return await call_next(request)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=scoped), base_url="http://gateway.test") as http:
+        assert (await http.get(root + "/session")).status_code == 403
+        identity.system_role = "admin"
+        for source in ("internal", "pat", "auth_disabled"):
+            identity.source = source
+            assert (await http.get(root + "/records/1")).status_code == 403
+        identity.source = "session"
+        assert (await http.get(root + "/session")).status_code == 503

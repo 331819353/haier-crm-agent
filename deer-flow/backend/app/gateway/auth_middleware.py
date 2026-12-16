@@ -59,6 +59,10 @@ _PUBLIC_EXACT_PATHS: frozenset[str] = frozenset(
         "/api/v1/auth/setup-status",
         "/api/v1/auth/initialize",
         "/api/v1/auth/providers",
+        # 仅公开监控登录页和两份静态资源。会话、汇总和问答详情仍须通过管理员身份校验。
+        "/api/feishu-monitor",
+        "/api/feishu-monitor/monitor.css",
+        "/api/feishu-monitor/monitor.js",
     }
 )
 

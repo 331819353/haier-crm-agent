@@ -700,3 +700,140 @@ async def test_rejected_text_answer_keeps_the_button_usable(card_channel, queue_
         if reservation:
             reservation.release()
         await asyncio.gather(*card_channel._running_card_tasks.values(), return_exceptions=True)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_consultation_monitor_delivery_and_reporting(card_channel, monkeypatch):
+    """在已有 PostgreSQL 的回滚事务中验证去重、发送确认、脱敏、日期边界、分页和多人同群归属。"""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import func, select
+
+    from app.haier_crm import consultations
+    from app.haier_crm.monitor_router import MonitorQuery, consultation_detail, query_monitor
+
+    zone = ZoneInfo("Asia/Shanghai")
+    day = datetime(2026, 12, 10, tzinfo=zone)
+    query = MonitorQuery(start=day.date(), end=day.date())
+    card_channel._haier_crm_enabled = True
+    async with postgres_sessions(()) as sessions:
+        async with sessions() as session:
+            schema = await session.scalar(select(func.current_schema()))
+        store = consultations.ConsultationStore(sessions, schema, zone)
+        monkeypatch.setattr(consultations, "store", store)
+        await store.prepare()
+        await store.prepare()
+        empty = await query_monitor(query, store)
+        assert empty["summary"]["total"] == 0 and empty["summary"]["median"] is None
+        assert empty["rows"] == []
+
+        async def question(source, user, content, at, **metadata):
+            """从真实入站结构提交问题，按网关生成的关联号构造对应的出站消息。"""
+            inbound = InboundMessage("feishu", "chat-1", user, content, thread_ts=source, created_at=at.timestamp(), metadata={"user_id": user, "chat_type": "group", **metadata})
+            await consultations.record_question(inbound)
+            return OutboundMessage("feishu", "chat-1", "thread-1", "", thread_ts=source, metadata=inbound.metadata)
+
+        first = await question("source-1", "ou-originator", "咨询 100% 密码=不要保存", day, sender_name="测试甲")
+        card_id = first.metadata[consultations.RECORD_ID]
+        await card_channel.send(replace(first, is_final=False, text="中途进度"), _max_retries=1)
+        pending = await consultation_detail(card_id, store)
+        assert pending["reply"] is None and pending["status"] == "pending"
+        answer = "查询结果 55 条\n\n| 客户 | 数量 |\n|---|---|\n| 示例 | 55 |\n\nBearer testing_secret_token"
+        await card_channel.send(replace(first, text=answer), _max_retries=1)
+        detail = await consultation_detail(card_id, store)
+        assert detail["status"] == "answered" and detail["card_count"] == 1
+        assert "查询结果" in detail["reply"] and "示例" in detail["reply"]
+        assert "不要保存" not in detail["question"] and "testing_secret_token" not in detail["reply"]
+        duplicate = await question("source-1", "ou-originator", "不应覆盖", day)
+        assert consultations.RECORD_ID not in duplicate.metadata
+        prompt = await question("source-2", "ou-originator", "追问", day + timedelta(hours=4))
+        clarification = clarification_outbound(source_id="source-2")
+        clarification.metadata.update(prompt.metadata)
+        await card_channel.send(clarification, _max_retries=1)
+        choice = await consultation_detail(prompt.metadata[consultations.RECORD_ID], store)
+        assert choice["status"] == "clarifying" and "Alpha" in choice["reply"] and "callback_token" not in choice["reply"]
+        other = await question("source-3", "ou-other", "另一个用户", day + timedelta(hours=23, minutes=59), human_input_response={"kind": "answer"})
+        card_channel._api_client = None
+        await card_channel.send(replace(other, text="未发出的内容"))
+        failed = await consultation_detail(other.metadata[consultations.RECORD_ID], store)
+        assert failed["status"] == "undelivered" and failed["reply"] is None
+        await question("source-4", "ou-other", "次日", day + timedelta(days=1))
+        await question("source-5", "ou-other", "前日", day - timedelta(seconds=1))
+        await question("source-6", "ou-other", "Bearer testing_secret_token", day)
+
+        report = await query_monitor(query, store)
+        summary = report["summary"]
+        assert (summary["total"], summary["users"], summary["repeat_users"], summary["followups"]) == (3, 2, 1, 1)
+        assert (summary["answered"], summary["clarifying"], summary["undelivered"], summary["groups"]) == (1, 1, 1, 3)
+        assert summary["median"] == summary["p95"] and summary["median"] is not None
+        assert [(r["sender_id"], r["total"]) for r in report["rows"]] == [("ou-originator", 2), ("ou-other", 1)]
+        assert report["interval"] == "hour" and sum(r["total"] for r in report["trend"]) == 3
+        query.view = "records"
+        query.size = 1
+        query.page = 2
+        assert (await query_monitor(query, store))["rows"][0]["id"] == prompt.metadata[consultations.RECORD_ID]
+        query.page = 1
+        query.sender_id = "ou-originator"
+        for term in ("查询结果", "%", "测试甲"):
+            query.keyword = term
+            matches = await query_monitor(query, store)
+            assert matches["summary"]["total"] == 1 and matches["rows"][0]["id"] == card_id
+        query.status = "failed"
+        assert (await query_monitor(query, store))["rows"] == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_consultation_monitor_manager_to_terminal_card(card_channel, monkeypatch):
+    """走真实消息调度和投递路径，验证同一提问最终只入账一次，流式运行异常不会算作正常答复。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from sqlalchemy import func, select
+
+    from app.channels.feishu_haier import HAIER_ROLLING_WORK_LOG_METADATA_KEY
+    from app.channels.manager import ChannelManager
+    from app.haier_crm import consultations
+    from app.haier_crm.monitor_router import MonitorQuery, query_monitor
+
+    zone = ZoneInfo("Asia/Shanghai")
+    today = datetime.now(zone).date()
+    async with postgres_sessions(()) as sessions:
+        async with sessions() as session:
+            schema = await session.scalar(select(func.current_schema()))
+        store = consultations.ConsultationStore(sessions, schema, zone)
+        monkeypatch.setattr(consultations, "store", store)
+        await store.prepare()
+        card_channel._haier_crm_enabled = True
+        manager = ChannelManager(card_channel.bus, card_channel.config["channel_store"])
+        client = MagicMock()
+        client.threads.create = AsyncMock(return_value={"thread_id": "thread-report"})
+        client.threads.update = AsyncMock(return_value={"thread_id": "thread-report"})
+        client.threads.get = AsyncMock(return_value={"thread_id": "thread-report"})
+
+        async def stream(*args, **kwargs):
+            """在智能体网络边界交替返回正常终态和断流，保留真实消息总线与卡片渲染。"""
+            if client.runs.stream.call_count == 2:
+                raise RuntimeError("模拟连接中断")
+            yield SimpleNamespace(event="values", data={"messages": [{"type": "human", "content": "用户问题"}, {"type": "ai", "content": "最终答复"}]})
+
+        client.runs.stream = MagicMock(side_effect=stream)
+        manager._client = client
+        card_channel.bus.subscribe_outbound(card_channel._on_outbound)
+        for message_id in ("om-a", "om-b"):
+            inbound = InboundMessage(
+                "feishu",
+                "oc-test",
+                "ou-test",
+                "用户问题",
+                thread_ts=message_id,
+                metadata={"user_id": "ou-test", "message_id": message_id, "chat_type": "p2p", HAIER_ROLLING_WORK_LOG_METADATA_KEY: True},
+            )
+            await manager._handle_message(inbound)
+        result = await query_monitor(MonitorQuery(start=today, end=today, view="records"), store)
+        assert result["summary"]["users"] == 1 and result["summary"]["total"] == 2
+        assert result["summary"]["answered"] == result["summary"]["failed"] == 1
+        assert "最终答复" in result["rows"][1]["reply"]
+        assert "临时异常" in result["rows"][0]["reply"]

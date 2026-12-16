@@ -166,6 +166,7 @@ class _ParsedMessage:
     msg_type: InboundMessageType = InboundMessageType.CHAT
     blocked_attachment_only: bool = False
     stripped_attachment_count: int = 0
+    sender_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1146,7 +1147,13 @@ class FeishuChannel(Channel):
         logger.info("Feishu channel stopped")
 
     async def send(self, msg: OutboundMessage, *, _max_retries: int = 3) -> None:
+        """发送卡片。仅在最终发送成功或重试耗尽时登记一次结果，监控失败不会触发补发。"""
+        from app.haier_crm.consultations import RECORD_ID, record_delivery
+
+        monitor = self._haier_crm_enabled and msg.is_final and msg.metadata.get(RECORD_ID)
         if not self._api_client:
+            if monitor:
+                await record_delivery(msg, cards=[], delivered=0, success=False)
             logger.warning("[Feishu] send called but no api_client available")
             return
 
@@ -1164,11 +1171,19 @@ class FeishuChannel(Channel):
 
         # Cards already delivered by an earlier attempt are not sent again.
         delivered: list[str | None] = []
-        await self._send_with_retry(
-            lambda: self._send_card_message(msg, delivered=delivered),
-            max_retries=_max_retries,
-            log_prefix="[Feishu]",
-        )
+        cards: list[str] = []
+        try:
+            await self._send_with_retry(
+                lambda: self._send_card_message(msg, delivered=delivered, **({"monitor_cards": cards} if monitor else {})),
+                max_retries=_max_retries,
+                log_prefix="[Feishu]",
+            )
+        except Exception:
+            if monitor:
+                await record_delivery(msg, cards=cards, delivered=len(delivered), success=False)
+            raise
+        if monitor:
+            await record_delivery(msg, cards=cards, delivered=len(delivered), success=True)
 
     async def send_notification(self, *, target: str, text_markdown: str) -> None:
         """Send a static card to a bound user's open ID and await its ACK."""
@@ -2287,7 +2302,7 @@ class FeishuChannel(Channel):
             max_cards=FEISHU_MAX_CARDS_PER_REPLY,
         )
 
-    async def _send_card_message(self, msg: OutboundMessage, *, delivered: list[str | None] | None = None) -> None:
+    async def _send_card_message(self, msg: OutboundMessage, *, delivered: list[str | None] | None = None, monitor_cards: list[str] | None = None) -> None:
         """Send or update the Feishu card tied to the current request.
 
         A final answer over one card's budget continues in further cards replied
@@ -2353,6 +2368,9 @@ class FeishuChannel(Channel):
                 cards = _split_card_text(self._compose_card_text(effective_text, msg.metadata))
             else:
                 cards = [_clip_card_text(self._compose_card_text(effective_text, msg.metadata), _CARD_CONTINUES_MARKER)]
+            if monitor_cards is not None:
+                # 重试只替换待投递的部分，保留上一轮已确认的各页，发送结束后统一脱敏。
+                monitor_cards[len(delivered) :] = cards[len(delivered) :]
             if not delivered:
                 await self._send_first_card(msg, cards[0], card_request=card_request, card_topic_id=card_topic_id, delivered=delivered, raw_card_kw=raw_card_kw)
             if msg.is_final:
@@ -3498,6 +3516,8 @@ class FeishuChannel(Channel):
             }
             if source_preview:
                 metadata[SOURCE_PREVIEW_METADATA_KEY] = source_preview
+            if parsed.sender_name:
+                metadata["sender_name"] = parsed.sender_name
             if self._haier_crm_enabled:
                 metadata[HAIER_ROLLING_WORK_LOG_METADATA_KEY] = True
             if parsed.stripped_attachment_count > 0:
@@ -4150,6 +4170,7 @@ class FeishuChannel(Channel):
                 post_file_count=0,
                 blocked_attachment_only=False,
                 stripped_attachment_count=sanitized.stripped_attachment_count,
+                sender_name=self._non_empty_str(getattr(event.event.sender, "name", None)),
             )
 
         # 传统非海尔兼容路径（仅在显式配置 haier_crm_enabled=False 时使用）

@@ -4,6 +4,7 @@
 
 - 📘 **飞书机器人零基础创建与权限申请全流程说明书**：[docs/feishu-bot-setup-guide.md](docs/feishu-bot-setup-guide.md)（含完整操作顺序、一键批量导入权限 JSON 与常见报错排障）
 - 🏗️ **详细系统架构与安全合规设计文档**：[docs/architecture.md](docs/architecture.md)
+- **飞书咨询监控**　[打开本机监控页](http://127.0.0.1:8001/api/feishu-monitor) · [管理员设置、统计口径与数据范围](deer-flow/backend/docs/IM_CHANNEL_CONNECTIONS.md#飞书咨询监控)
 
 ---
 
