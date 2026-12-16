@@ -1475,6 +1475,9 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
             assert not ui_trad, f"飞书机器人卡片 UI 文案中发现繁体字: {sorted(set(ui_trad))}"
 
     def test_config_extensions_public_skill_and_gateway_import_cleanly(self, monkeypatch):
+        from runpy import run_path
+        from urllib.parse import urlsplit
+
         from app.gateway.health import resolve_checkpointer_config
         from app.haier_crm.compliance_middleware import HaierComplianceMiddleware
         from deerflow.agents.middlewares.configured_extensions import load_configured_extension_middlewares
@@ -1497,9 +1500,7 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
             assert "HAIER" not in env_name or "TOKEN" not in env_name, (
                 f"严禁在 config.yaml 中声明静态海尔凭证环境变量 ${env_name}!"
             )
-            if env_name == "DATABASE_URL":
-                monkeypatch.setenv(env_name, "postgresql://deerflow@postgres.invalid/deerflow")
-            elif env_name == "POSTGRES_SCHEMA":
+            if env_name == "POSTGRES_SCHEMA":
                 monkeypatch.setenv(env_name, "example_project_2")
             elif env_name.endswith("_URL") or "BASE" in env_name:
                 monkeypatch.setenv(env_name, "https://api.example.invalid/v1")
@@ -1509,6 +1510,14 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
         monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_file))
         monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(ext_file))
 
+        # 按容器入口的顺序组装连接参数，再交由真实配置加载器解析。
+        monkeypatch.setenv("DATABASE_HOST", "postgres.invalid")
+        monkeypatch.setenv("DATABASE_PORT", "6543")
+        monkeypatch.setenv("DATABASE_NAME", "existing_database")
+        monkeypatch.setenv("DATABASE_USER", "app")
+        monkeypatch.setenv("DATABASE_PASSWORD", "test-only")
+        monkeypatch.setenv("DEER_FLOW_POSTGRES_EXTERNAL", "0")
+        run_path(str(REPO_ROOT / "deploy" / "gateway.py"))["configure_database"]()
         ext_cfg = ExtensionsConfig.from_file(str(ext_file))
         app_cfg = AppConfig.from_file(str(config_file))
 
@@ -1516,7 +1525,9 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
         checkpoint = resolve_checkpointer_config(app_cfg)
         assert app_cfg.database.backend == "postgres"
         assert checkpoint is not None and checkpoint.type == "postgres"
-        assert checkpoint.connection_string == app_cfg.database.postgres_url == "postgresql://deerflow@postgres.invalid/deerflow"
+        assert checkpoint.connection_string == app_cfg.database.postgres_url
+        parsed = urlsplit(checkpoint.connection_string)
+        assert (parsed.hostname, parsed.port, parsed.path) == ("postgres.invalid", 6543, "/existing_database")
         assert checkpoint.postgres_schema == app_cfg.database.postgres_schema == "example_project_2"
         assert app_cfg.run_events.backend == "db"
         assert app_cfg.agent_storage.backend == "db"
@@ -1550,29 +1561,59 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
 
         assert hasattr(gateway_app_mod, "app")
 
-    def test_gateway_reads_schema_from_project_config(self, monkeypatch):
-        """只解析 .env 对应的配置，验证切换连接和 Schema 不需要改代码，错误配置在连接前被拒绝。"""
+    def test_gateway_reads_schema_from_project_config(self, monkeypatch, tmp_path):
+        """使用独立的连接字段解析凭证和 Schema，验证端口、主机和缺失字段在联网前被检查。"""
         import os
         from runpy import run_path
+        from urllib.parse import unquote, urlsplit
 
-        configure = run_path(str(REPO_ROOT / "deploy" / "gateway.py"))["configure_database"]
+        gateway = run_path(str(REPO_ROOT / "deploy" / "gateway.py"))
+        configure = gateway["configure_database"]
+        monkeypatch.setattr(os, "environ", os.environ.copy())
         monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(DEERFLOW_ROOT / "config.yaml"))
         monkeypatch.setenv("DEER_FLOW_POSTGRES_EXTERNAL", "0")
-        monkeypatch.setenv("POSTGRES_SCHEMA", "example_project_2")
-        url = "postgresql://app@postgres.invalid:6543/existing_database"
-        monkeypatch.setenv("DATABASE_URL", url)
+        monkeypatch.setenv("DEER_FLOW_POSTGRES_DSN", "unused")
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        settings = {
+            "DATABASE_HOST": "postgres.invalid",
+            "DATABASE_PORT": "6543",
+            "DATABASE_NAME": "existing_database",
+            "DATABASE_USER": "user+name@domain",
+            "DATABASE_PASSWORD": "test:@/#%+? ${LITERAL} 字",
+            "POSTGRES_SCHEMA": "example_project_2",
+        }
+        # 使用临时配置文件覆盖真实入口的 dotenv 读取路径，不加载本机的账号或密码。
+        env_file = tmp_path / ".env"
+        env_file.write_text("".join(f"{key}='{value}'\n" for key, value in settings.items()), encoding="utf-8")
+        monkeypatch.setenv("DEER_FLOW_ENV_FILE", str(env_file))
+        for key in settings:
+            monkeypatch.delenv(key, raising=False)
+        gateway["load_gateway_env"]()
         configure()
         assert os.environ["DEER_FLOW_POSTGRES_EXTERNAL"] == "1"
-        assert os.environ["DATABASE_URL"] == url
-        for invalid in ("", "public", "pg_catalog", "information_schema", "demo,public", "Demo"):
-            monkeypatch.setenv("POSTGRES_SCHEMA", invalid)
-            with pytest.raises(SystemExit, match="POSTGRES_SCHEMA"):
-                configure()
-        monkeypatch.setenv("POSTGRES_SCHEMA", "example_project_2")
-        for invalid in ("", "postgresql://postgres.invalid", "postgresql://postgres.invalid:bad/db", "https://invalid.example/db"):
-            monkeypatch.setenv("DATABASE_URL", invalid)
-            with pytest.raises(SystemExit, match="DATABASE_URL"):
-                configure()
+        parsed = urlsplit(os.environ["DEER_FLOW_POSTGRES_DSN"])
+        assert (parsed.hostname, parsed.port, parsed.path) == ("postgres.invalid", 6543, "/existing_database")
+        assert unquote(parsed.username) == settings["DATABASE_USER"]
+        assert unquote(parsed.password) == settings["DATABASE_PASSWORD"]
+        monkeypatch.setenv("DATABASE_HOST", "2001:db8::1")
+        configure()
+        assert urlsplit(os.environ["DEER_FLOW_POSTGRES_DSN"]).hostname == "2001:db8::1"
+        monkeypatch.setenv("DATABASE_HOST", settings["DATABASE_HOST"])
+
+        for key, invalid_values in {
+            "DATABASE_HOST": ["", "postgresql://host", "host:5432", "other@host", "host/path"],
+            "DATABASE_PORT": ["", "invalid", "0", "-1", "65536"],
+            "DATABASE_NAME": ["", "database?other", "host/database"],
+            "DATABASE_USER": [""],
+            "DATABASE_PASSWORD": [""],
+            "POSTGRES_SCHEMA": ["", "public", "pg_catalog", "information_schema", "demo,public", "Demo"],
+        }.items():
+            for value in invalid_values:
+                monkeypatch.setenv(key, value)
+                with pytest.raises(SystemExit, match=key) as error:
+                    configure()
+                assert settings["DATABASE_PASSWORD"] not in str(error.value)
+            monkeypatch.setenv(key, settings[key])
 
     def test_podman_deployment_uses_external_postgres(self):
         """验证普通和开发部署都只启动网关，部署模板不预选任何主机的数据库或专用网络。"""
@@ -1580,7 +1621,10 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
         from dotenv import dotenv_values
 
         template = dotenv_values(REPO_ROOT / ".env.example", interpolate=False)
-        assert template["DATABASE_URL"] == template["PODMAN_NETWORK"] == ""
+        assert "DATABASE_URL" not in template and "DEER_FLOW_POSTGRES_DSN" not in template
+        assert template["DATABASE_PORT"] == "5432"
+        for key in ("DATABASE_HOST", "DATABASE_NAME", "DATABASE_USER", "DATABASE_PASSWORD", "PODMAN_NETWORK"):
+            assert template[key] == ""
         deployment = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
         dev = yaml.safe_load((REPO_ROOT / "compose.dev.yaml").read_text(encoding="utf-8"))
         for manifest in (deployment, dev):
@@ -1591,7 +1635,7 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
         assert set(deployment["volumes"]) == {"runtime"}
         gateway = deployment["services"]["gateway"]
         assert [m for m in gateway["volumes"] if "/run/secrets/" in str(m)] == ["./.env:/run/secrets/feishu_env:ro"]
-        assert "DATABASE_URL" not in gateway["environment"]
+        assert not {"DATABASE_URL", "DATABASE_PASSWORD", "DEER_FLOW_POSTGRES_DSN"}.intersection(gateway["environment"])
         assert "runtime:/app/.deer-flow" in gateway["volumes"]
         assert not any("deer-flow/.deer-flow" in mount for mount in gateway["volumes"])
 
