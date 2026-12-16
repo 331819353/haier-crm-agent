@@ -71,6 +71,9 @@ def reset_haier_singletons(monkeypatch):
     """确保每个测试用例执行前后内存凭证、票据、挂起队列与海尔认证环境变量均彻底隔离重置。"""
     monkeypatch.setenv("FEISHU_APP_ID", "cli_unit_test_offline")
     monkeypatch.setenv("FEISHU_APP_SECRET", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    # 网关在加载认证路由时会解析完整配置。只提供离线占位值，测试中不启动或连接数据库。
+    monkeypatch.setenv("DEER_FLOW_POSTGRES_DSN", "postgresql://deerflow@postgres.invalid/deerflow")
+    monkeypatch.setenv("POSTGRES_SCHEMA", "feishurobot")
     for env_key in (
         "HAIER_CN_WEB_USE_ENV_PROXY",
         "BOCHA_API_KEY",
@@ -583,7 +586,7 @@ def make_feishu_card_action_event(
     open_message_id: str = "om_auth_card_001",
     open_chat_id: str = "oc_group_001",
     action_tag: str = "button",
-    action_name: str = "submit_auth_btn",
+    action_name: str = "",
     event_id: str | None = None,
 ) -> Any:
     """构造兼容 lark_oapi P2CardActionTrigger 结构的飞书卡片交互回调对象。"""

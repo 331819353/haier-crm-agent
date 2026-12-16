@@ -40,12 +40,11 @@ from app.channels.feishu_haier import (
     HAIER_WORK_LOG_SUMMARY_METADATA_KEY,
     FeishuEventDeduplicator,
     build_compact_result_card,
-    build_dm_fallback_notice_card,
     build_file_shield_card,
     build_haier_auth_card_v2,
-    build_haier_auth_success_card_v2,
     build_haier_clarification_card_v2,
     build_haier_clarification_resolved_card_v2,
+    build_haier_exclusive_card,
     build_haier_final_card_content,
     build_haier_streaming_card_v2,
     build_help_card,
@@ -58,11 +57,10 @@ from app.channels.feishu_haier import (
     compute_feishu_rate_limit_backoff,
     downgrade_card_v2_to_safe_markdown_card,
     extract_submitted_clarification_from_form,
-    extract_submitted_token_from_form,
     haier_contains_plaintext_token,
-    haier_ensure_valid_token,
     haier_get_pending_query_store,
     haier_get_sso_authorize_url,
+    haier_get_token_provider,
     haier_get_token_vault,
     haier_install_log_redaction,
     haier_register_auth_resume_handler,
@@ -488,7 +486,13 @@ class FeishuChannel(Channel):
             self._haier_crm_enabled = True
         self._bot_open_id: str | None = self._non_empty_str(config.get("bot_open_id"))
         self._event_deduplicator = FeishuEventDeduplicator()
-        self._ephemeral_card_ids: OrderedDict[str, float] = OrderedDict()
+        # 只在当前单进程网关内跟踪未完成的问题。认证失效时沿原提问路由回复，不另开机器人私聊。
+        self._haier_active_queries: OrderedDict[str, tuple[float, InboundMessage]] = OrderedDict()
+        # 空闲时只保留最近会话的路由信息，过期提醒不重放已经结束的查询。
+        self._haier_auth_targets: OrderedDict[str, tuple[str, str | None, str]] = OrderedDict()
+        self._haier_expiry_task: asyncio.Task | None = None
+        # 独享卡更新必须核对服务端保存的消息、会话和提问人，不能相信客户端回传的路由。
+        self._haier_exclusive_cards: OrderedDict[str, tuple[float, str, str, str | None]] = OrderedDict()
         self._pending_ephemeral_by_req: OrderedDict[str, str] = OrderedDict()
         self._message_chat_types: OrderedDict[str, str] = OrderedDict()
         self._message_chat_ids: OrderedDict[str, str] = OrderedDict()
@@ -588,7 +592,7 @@ class FeishuChannel(Channel):
             .register_p2_im_message_recalled_v1(self._on_ignored_message_event)
         )
         if self._card_interaction_enabled or self._haier_crm_enabled:
-            # 卡片按钮点击与海尔 Card 2.0 密码表单提交统一经长连接事件分发器回调
+            # 独享卡、会话操作和业务澄清通过长连接分发按钮回调
             builder = builder.register_p2_card_action_trigger(self._on_card_action)
         return builder.build()
 
@@ -918,7 +922,7 @@ class FeishuChannel(Channel):
 
         app_id = self.config.get("app_id", "")
         app_secret = self.config.get("app_secret", "")
-        domain = self.config.get("domain", "https://open.feishu.cn")
+        domain = os.getenv("FEISHU_DOMAIN") or self.config.get("domain", "https://open.feishu.cn")
 
         if not app_id or not app_secret:
             logger.error("Feishu channel requires app_id and app_secret")
@@ -946,6 +950,8 @@ class FeishuChannel(Channel):
             daemon=True,
         )
         self._thread.start()
+        if self._haier_crm_enabled:
+            self._haier_expiry_task = asyncio.create_task(self._watch_haier_expirations(), name="feishu-haier-expiry")
         logger.info("Feishu channel started")
 
     def _run_ws(self, app_id: str, app_secret: str, domain: str) -> None:
@@ -1038,6 +1044,15 @@ class FeishuChannel(Channel):
                 # handshake does not finish, rather than whenever the
                 # connection object happens to be garbage-collected.
                 connection = await self._settled_ws_connection(ws_client, deadline)
+                # lark-oapi 1.7 在 recv 收到正常关闭帧时也会执行 _disconnect。
+                # 先停止此 SDK 专用循环的接收协程，避免它与下方主动关闭重复释放同一把锁。
+                receive_code = getattr(getattr(ws_client, "_receive_message_loop", None), "__code__", None)
+                if connection is not None and receive_code is not None:
+                    receivers = [task for task in asyncio.all_tasks(loop) if getattr(task.get_coro(), "cr_code", None) is receive_code]
+                    for task in receivers:
+                        task.cancel()
+                    if receivers:
+                        await asyncio.wait(receivers, timeout=max(0.0, deadline - loop.time()))
                 disconnect = getattr(ws_client, "_disconnect", None)
                 if disconnect is not None:
                     try:
@@ -1082,6 +1097,14 @@ class FeishuChannel(Channel):
         self._running = False
         if self._haier_crm_enabled:
             haier_unregister_auth_resume_handler(self._haier_auth_resume_cb)
+        if self._haier_expiry_task is not None:
+            self._haier_expiry_task.cancel()
+            await asyncio.gather(self._haier_expiry_task, return_exceptions=True)
+            self._haier_expiry_task = None
+        self._haier_active_queries.clear()
+        self._haier_auth_targets.clear()
+        with self._thread_lock:
+            self._haier_exclusive_cards.clear()
         self.bus.unsubscribe_outbound(self._on_outbound)
         # Signal the SDK thread first so its loop winds down while the
         # Gateway-side drain below runs.
@@ -1128,6 +1151,11 @@ class FeishuChannel(Channel):
             msg.thread_ts,
             len(msg.text),
         )
+
+        if self._haier_crm_enabled and msg.is_final and msg.thread_ts in self._haier_active_queries:
+            # 极短请求可能在下一次到期检查前就结束，先派发已确认的失效通知。
+            self._prompt_expired_haier_queries()
+            self._haier_active_queries.pop(msg.thread_ts, None)
 
         # Cards already delivered by an earlier attempt are not sent again.
         delivered: list[str | None] = []
@@ -1832,13 +1860,6 @@ class FeishuChannel(Channel):
         if not ephemeral_msg_id:
             ephemeral_msg_id = self._non_empty_str(getattr(getattr(response, "data", None), "message_id", None))
 
-        if ephemeral_msg_id:
-            with self._thread_lock:
-                self._ephemeral_card_ids.pop(ephemeral_msg_id, None)
-                if len(self._ephemeral_card_ids) >= 2048:
-                    self._ephemeral_card_ids.popitem(last=False)
-                self._ephemeral_card_ids[ephemeral_msg_id] = time.monotonic()
-
         return ephemeral_msg_id or "ephemeral-sent"
 
     async def _delete_ephemeral_card(self, message_id: str) -> bool:
@@ -1849,9 +1870,6 @@ class FeishuChannel(Channel):
         lark = self._lark
         if lark is None:
             return False
-
-        with self._thread_lock:
-            self._ephemeral_card_ids.pop(message_id, None)
 
         try:
             req = (
@@ -1880,31 +1898,12 @@ class FeishuChannel(Channel):
             logger.warning("[Feishu] failed to delete ephemeral card %s", message_id, exc_info=True)
             return False
 
-    async def _send_direct_open_id_card(self, *, open_id: str, card_json: str) -> str | None:
-        """按用户 `open_id` 直接向其一对一飞书私聊发送交互卡片。"""
-        if not self._api_client:
-            return None
-        self._ensure_sdk_models()
-        request = (
-            self._CreateMessageRequest.builder()
-            .receive_id_type("open_id")
-            .request_body(
-                self._CreateMessageRequestBody.builder()
-                .receive_id(open_id)
-                .msg_type("interactive")
-                .content(card_json)
-                .build()
-            )
-            .build()
-        )
-        response = await self._call_feishu_api_with_rate_limit_retry(
-            lambda: self._api_client.im.v1.message.create(request),
-            max_attempts=4,
-            op_label="message.create.dm",
-        )
-        if not response.success():
-            raise RuntimeError(f"Feishu P2P DM card creation failed: code={response.code}, msg={response.msg}")
-        return getattr(getattr(response, "data", None), "message_id", None)
+    def _remember_haier_auth_target(self, open_id: str, chat_id: str, chat_type: str | None, message_id: str) -> None:
+        """记录本人最近发起登录或查询的位置，仅在主循环使用，避免从群聊跳到机器人私聊。"""
+        self._haier_auth_targets.pop(open_id, None)
+        if len(self._haier_auth_targets) >= 4096:
+            self._haier_auth_targets.popitem(last=False)
+        self._haier_auth_targets[open_id] = (chat_id, chat_type, message_id)
 
     async def _send_haier_auth_challenge(
         self,
@@ -1915,88 +1914,158 @@ class FeishuChannel(Channel):
         source_message_id: str | None,
         pending_request_id: str | None,
         reason: str = "missing",
-        from_auth_button: bool = False,
     ) -> None:
-        """向触发用户推送仅其本人可见的海尔单点登录 Card Schema 2.0 专属认证卡片。"""
-        if not self._api_client:
-            logger.warning("[Feishu][HaierAuth] api_client 未初始化，跳过认证卡片发送 (open_id=%s)", sender_open_id)
+        """认证只发生在原会话。群内只投递本人临时卡，私聊仅回复用户主动发来的原消息。"""
+        if not self._api_client or not sender_open_id or not chat_id or not source_message_id:
             return
-        sso_url = await haier_get_sso_authorize_url(sender_open_id, pending_request_id)
-        normalized_chat_type = chat_type.strip().lower() if isinstance(chat_type, str) and chat_type.strip() else "p2p"
-        is_group = normalized_chat_type != "p2p"
+        self._remember_haier_auth_target(sender_open_id, chat_id, chat_type, source_message_id)
+        sso_url = await haier_get_sso_authorize_url(sender_open_id, pending_request_id) if chat_type != "topic" else None
+        if reason == "expired":
+            vault = haier_get_token_vault()
+            if vault is not None and vault.get_secret(sender_open_id) is not None:
+                return
+        card = build_haier_auth_card_v2(pending_request_id=pending_request_id, sso_authorize_url=sso_url, reason=reason)
+        if chat_type == "p2p":
+            await self._reply_card(source_message_id, json.dumps(card, ensure_ascii=False), raw_card_content=True, reply_in_thread=False)
+            return
 
-        if is_group:
-            ephemeral_card = build_haier_auth_card_v2(
-                pending_request_id=pending_request_id,
-                chat_id=chat_id,
-                chat_type=normalized_chat_type,
-                is_ephemeral=True,
-                sso_authorize_url=sso_url,
-                reason=reason,
-            )
+        # 飞书临时卡只支持普通群，按 chat_id 和 open_id 定向发送，不支持指定父消息。
+        if chat_type != "topic":
             try:
-                eph_msg_id = await self._send_ephemeral_card(
-                    chat_id=chat_id,
-                    open_id=sender_open_id,
-                    card_dict=ephemeral_card,
-                )
-                if pending_request_id and eph_msg_id and eph_msg_id != "ephemeral-sent":
+                eph_id = await self._send_ephemeral_card(chat_id=chat_id, open_id=sender_open_id, card_dict=card)
+                if pending_request_id and eph_id and eph_id != "ephemeral-sent":
                     with self._thread_lock:
-                        self._pending_ephemeral_by_req.pop(pending_request_id, None)
                         if len(self._pending_ephemeral_by_req) >= 2048:
                             self._pending_ephemeral_by_req.popitem(last=False)
-                        self._pending_ephemeral_by_req[pending_request_id] = eph_msg_id
-                logger.info(
-                    "[Feishu][HaierAuth] 已发送群聊仅本人可见临时认证卡片: chat_id=%s open_id=%s reason=%s",
-                    chat_id,
-                    sender_open_id,
-                    reason,
-                )
+                        self._pending_ephemeral_by_req[pending_request_id] = eph_id
                 return
             except Exception as exc:
-                logger.warning(
-                    "[Feishu][HaierAuth] 群聊临时卡片不可用 chat_id=%s (%s)；自动切换为一对一私聊专属认证卡片",
-                    chat_id,
-                    exc.__class__.__name__,
-                )
-                dm_card = build_haier_auth_card_v2(
-                    pending_request_id=pending_request_id,
-                    chat_id=chat_id,
-                    chat_type=normalized_chat_type,
-                    is_ephemeral=False,
-                    sso_authorize_url=sso_url,
-                    reason=reason,
-                )
-                await self._send_direct_open_id_card(
-                    open_id=sender_open_id,
-                    card_json=json.dumps(dm_card, ensure_ascii=False),
-                )
-                if source_message_id and not from_auth_button:
-                    await self._reply_card(
-                        source_message_id,
-                        build_dm_fallback_notice_card(
-                            chat_id=chat_id,
-                            chat_type=normalized_chat_type,
-                            pending_request_id=pending_request_id,
-                        ),
-                        raw_card_content=True,
-                        reply_in_thread=False,
-                    )
-                return
+                logger.warning("[Feishu][HaierAuth] 群内临时卡不可用，改用原消息下的独享卡 (%s)", type(exc).__name__)
 
-        p2p_card = build_haier_auth_card_v2(
-            pending_request_id=pending_request_id,
-            chat_id=chat_id,
-            chat_type="p2p",
-            is_ephemeral=False,
-            sso_authorize_url=sso_url,
-            reason=reason,
+        # 初次公开回复不得包含用户标识、票据、登录链接或问题内容，个人内容只从独享卡回调返回。
+        card_id = await self._reply_card(
+            source_message_id,
+            json.dumps(build_haier_exclusive_card(), ensure_ascii=False),
+            raw_card_content=True,
+            reply_in_thread=False,
         )
-        card_json = json.dumps(p2p_card, ensure_ascii=False)
-        if source_message_id and not from_auth_button:
-            await self._reply_card(source_message_id, card_json, raw_card_content=True, reply_in_thread=False)
-        else:
-            await self._send_direct_open_id_card(open_id=sender_open_id, card_json=card_json)
+        if card_id:
+            with self._thread_lock:
+                if len(self._haier_exclusive_cards) >= 2048:
+                    self._haier_exclusive_cards.popitem(last=False)
+                self._haier_exclusive_cards[card_id] = (time.monotonic() + 600, chat_id, sender_open_id, pending_request_id)
+
+    def _open_haier_exclusive_card(self, card_id: str | None, chat_id: str | None, operator: str):
+        """在独享卡的同步回调内校验归属，只将新签发的个人链接展示给原提问人。"""
+        with self._thread_lock:
+            entry = self._haier_exclusive_cards.get(card_id or "")
+        if not entry or entry[0] <= time.monotonic() or chat_id != entry[1]:
+            return self._card_action_toast("此操作已失效，请重新提问", toast_type="warning")
+        if operator != entry[2]:
+            return self._card_action_toast("仅提问者可继续处理", toast_type="warning")
+        provider = haier_get_token_provider()
+        url = provider.get_sso_authorize_url(operator, entry[3]) if provider else None
+        if not url:
+            return self._card_action_toast("海尔认证暂不可用，请联系管理员", toast_type="error")
+        return self._card_action_toast("请点击海尔认证完成登录", card_dict=build_haier_exclusive_card(login_url=url))
+
+    async def _require_haier_login(
+        self, msg_id: str, inbound: InboundMessage, source_message_ids: list[str] | None = None
+    ) -> bool:
+        """在每次提问、追问或澄清入队前检查发言人的实时登录状态。失效则只挂起请求并触发登录。"""
+        if not self._haier_crm_enabled or inbound.msg_type != InboundMessageType.CHAT:
+            return True
+        vault = haier_get_token_vault()
+        if vault is not None and vault.get_secret(inbound.user_id) is not None:
+            return True
+        expired = vault is not None and vault.claim_expiration(inbound.user_id)
+        await self._prompt_for_haier_query(msg_id, inbound, expired=expired, source_message_ids=source_message_ids)
+        return False
+
+    def _track_haier_query(self, msg_id: str, inbound: InboundMessage) -> None:
+        """保留执行中的问题引用，终态时释放。限制容量和保留时间以应对终态消息丢失。"""
+        if len(self._haier_active_queries) >= 1024:
+            self._haier_active_queries.popitem(last=False)
+        self._haier_active_queries[msg_id] = (time.monotonic() + 600, inbound)
+        self._remember_haier_auth_target(
+            inbound.user_id, inbound.chat_id, self._lookup_message_chat_type(msg_id, inbound.metadata), msg_id
+        )
+
+    async def _prompt_for_haier_query(
+        self, msg_id: str, inbound: InboundMessage, *, expired: bool, source_message_ids: list[str] | None = None
+    ) -> None:
+        """仅在需要认证时暂存原问题及路由，登录完成后按同一用户和请求编号恢复。"""
+        store = haier_get_pending_query_store()
+        request_id = None
+        if store is not None:
+            request_id = store.put(
+                inbound.user_id,
+                {
+                    "msg_id": msg_id,
+                    "chat_id": inbound.chat_id,
+                    "user_id": inbound.user_id,
+                    "text": inbound.text,
+                    "thread_ts": inbound.thread_ts,
+                    "topic_id": inbound.topic_id,
+                    "connection_id": inbound.connection_id,
+                    "owner_user_id": inbound.owner_user_id,
+                    "workspace_id": inbound.workspace_id,
+                    "metadata": dict(inbound.metadata),
+                    "source_message_ids": list(source_message_ids or [msg_id]),
+                },
+            )
+        await self._send_haier_auth_challenge(
+            sender_open_id=inbound.user_id,
+            chat_id=inbound.chat_id,
+            chat_type=self._lookup_message_chat_type(msg_id, inbound.metadata),
+            source_message_id=msg_id,
+            pending_request_id=request_id,
+            reason="expired" if expired else "missing",
+        )
+
+    def _prompt_expired_haier_queries(self) -> None:
+        """优先关联被拒绝的原问题，空闲到期时只发送登录卡。每次失效最多认领一次。"""
+        vault = haier_get_token_vault()
+        if vault is None:
+            return
+        notices = vault.pending_expirations()
+        now = time.monotonic()
+        for msg_id, (deadline, inbound) in reversed(list(self._haier_active_queries.items())):
+            if deadline <= now:
+                self._haier_active_queries.pop(msg_id, None)
+                continue
+            marker = notices.get(inbound.user_id)
+            if marker is None or (marker.message_id and marker.message_id != msg_id):
+                continue
+            if vault.claim_expiration(inbound.user_id, marker):
+                self._haier_active_queries.pop(msg_id, None)
+                notices.pop(inbound.user_id, None)
+                task = asyncio.create_task(self._prompt_for_haier_query(msg_id, inbound, expired=True))
+                self._track_background_task(task, name="haier_auth_expired", msg_id=msg_id)
+
+        # 登录可能在没有问题运行时到期，例如用户仅发送过 /auth。沿已知会话通知，绝不猜测目标。
+        for open_id, marker in notices.items():
+            target = self._haier_auth_targets.get(open_id)
+            if not target or not vault.claim_expiration(open_id, marker):
+                continue
+            chat_id, chat_type, msg_id = target
+            task = asyncio.create_task(
+                self._send_haier_auth_challenge(
+                    sender_open_id=open_id,
+                    chat_id=chat_id,
+                    chat_type=chat_type,
+                    source_message_id=msg_id,
+                    pending_request_id=None,
+                    reason="expired",
+                )
+            )
+            self._track_background_task(task, name="haier_login_expired", msg_id=msg_id)
+
+    async def _watch_haier_expirations(self) -> None:
+        """网关每秒检查一次登录态，主动响应自然到期和 MCP 拒绝，无需等待模型输出。"""
+        while self._running:
+            await asyncio.sleep(1)
+            self._prompt_expired_haier_queries()
 
     def _track_background_task(self, task: asyncio.Task, *, name: str, msg_id: str) -> None:
         """Keep a strong reference to fire-and-forget tasks and surface errors."""
@@ -2499,15 +2568,12 @@ class FeishuChannel(Channel):
         *,
         operator_open_id: str,
         pending_request_id: str,
-        fallback_msg_id: str | None = None,
     ) -> bool:
         """从 `PendingQueryStore` 取出指定用户的挂起查询并自动续跑；若成功续跑则返回 `True`。"""
         pending_store = haier_get_pending_query_store()
         if pending_store is None:
             return False
-        pending = pending_store.pop(pending_request_id, operator_open_id) if pending_request_id else None
-        if pending is None and hasattr(pending_store, "pop_latest_for_user"):
-            pending = pending_store.pop_latest_for_user(operator_open_id)
+        pending = pending_store.pop(pending_request_id, operator_open_id)
         if not isinstance(pending, dict):
             return False
 
@@ -2517,7 +2583,7 @@ class FeishuChannel(Channel):
             if tracked_eph_id:
                 await self._delete_ephemeral_card(tracked_eph_id)
 
-        msg_id = self._non_empty_str(pending.get("msg_id")) or fallback_msg_id or "resumed-query"
+        msg_id = self._non_empty_str(pending.get("msg_id")) or "resumed-query"
         chat_id = self._non_empty_str(pending.get("chat_id"))
         query_text = pending.get("text")
         if not (chat_id and isinstance(query_text, str) and query_text.strip()):
@@ -2583,38 +2649,6 @@ class FeishuChannel(Channel):
         return await self._resume_pending_haier_query(
             operator_open_id=normalized_open_id,
             pending_request_id=normalized_req_id,
-        )
-
-    async def _complete_haier_token_submission(
-        self,
-        *,
-        operator_open_id: str,
-        pending_request_id: str,
-        open_message_id: str | None,
-        is_ephemeral: bool,
-        scrubbed_card_dict: dict[str, Any],
-    ) -> None:
-        """销毁群聊临时认证卡（或擦除私聊表单输入框），并自动恢复该用户挂起的商机研判请求。"""
-        if pending_request_id:
-            with self._thread_lock:
-                self._pending_ephemeral_by_req.pop(pending_request_id, None)
-        if open_message_id:
-            if is_ephemeral:
-                await self._delete_ephemeral_card(open_message_id)
-            else:
-                try:
-                    await self._update_card(
-                        open_message_id,
-                        json.dumps(scrubbed_card_dict, ensure_ascii=False),
-                        raw_card_content=True,
-                    )
-                except Exception:
-                    logger.debug("[Feishu][HaierAuth] 私聊认证卡原地擦除跳过: %s", open_message_id)
-
-        await self._resume_pending_haier_query(
-            operator_open_id=operator_open_id,
-            pending_request_id=pending_request_id,
-            fallback_msg_id=open_message_id,
         )
 
     async def _reset_haier_chat_session(
@@ -2729,57 +2763,16 @@ class FeishuChannel(Channel):
         *,
         action_name: str,
         value: dict[str, Any],
-        form_value: dict[str, Any],
         operator_open_id: str | None,
         open_message_id: str | None,
         open_chat_id: str | None,
     ):
-        """处理海尔政企 CRM Card Schema 2.0 密码表单提交及专属认证、新会话、注销按钮回调。"""
+        """处理海尔政企 CRM Card Schema 2.0 独享卡片认证、新会话、注销按钮回调。"""
         if not (isinstance(operator_open_id, str) and operator_open_id.strip()):
             return self._card_action_toast("无法识别当前操作人身份", toast_type="error")
 
-        if action_name == "submit_haier_token":
-            vault = haier_get_token_vault()
-            if vault is None:
-                return self._card_action_toast("海尔认证服务尚未初始化", toast_type="error")
-            raw_token = extract_submitted_token_from_form(form_value, value)
-            try:
-                meta = vault.put(operator_open_id, raw_token)
-            except ValueError as exc:
-                return self._card_action_toast(f"凭证无效或已过期：{exc}", toast_type="error")
-
-            ttl_minutes = max(1, int(getattr(meta, "ttl_seconds", 3600)) // 60)
-            pending_request_id = self._non_empty_str(value.get("pending_request_id")) or ""
-            with self._thread_lock:
-                tracked_ephemeral = bool(open_message_id and open_message_id in self._ephemeral_card_ids)
-            is_ephemeral = bool(value.get("is_ephemeral")) or tracked_ephemeral
-            target_chat_id = open_chat_id or self._non_empty_str(value.get("chat_id")) or ""
-            scrubbed_card = build_haier_auth_success_card_v2(
-                ttl_minutes=ttl_minutes,
-                chat_id=target_chat_id,
-                resumed_query=bool(pending_request_id),
-            )
-            self._schedule_haier_side_effect(
-                self._complete_haier_token_submission(
-                    operator_open_id=operator_open_id,
-                    pending_request_id=pending_request_id,
-                    open_message_id=open_message_id,
-                    is_ephemeral=is_ephemeral,
-                    scrubbed_card_dict=scrubbed_card,
-                ),
-                name="complete_haier_token_submission",
-                msg_id=open_message_id or pending_request_id or "haier_auth",
-            )
-            toast_msg = (
-                f"✅ 海尔 CRM 凭证已注入（内存态有效约 {ttl_minutes} 分钟），正在继续分析..."
-                if pending_request_id
-                else f"✅ 海尔 CRM 凭证已安全注入（内存态有效约 {ttl_minutes} 分钟）"
-            )
-            return self._card_action_toast(
-                toast_msg,
-                toast_type="success",
-                card_dict=None if is_ephemeral else scrubbed_card,
-            )
+        if action_name == "continue_haier_query":
+            return self._open_haier_exclusive_card(open_message_id, open_chat_id, operator_open_id)
 
         if action_name == "logout_haier_token":
             vault = haier_get_token_vault()
@@ -2813,23 +2806,22 @@ class FeishuChannel(Channel):
             return self._card_action_toast("✅ 已开启新的探讨，请直接 @机器人 提问", toast_type="success")
 
         if action_name == "open_haier_auth":
-            target_chat_id = open_chat_id or self._non_empty_str(value.get("chat_id")) or ""
-            pending_req_id = self._non_empty_str(value.get("pending_request_id"))
-            chat_type_hint = self._non_empty_str(value.get("chat_type")) or ("group" if target_chat_id else "p2p")
+            # 旧版群卡无法验证独享属性，禁止直接更新个人链接，只允许群内定向卡。
+            if not open_chat_id or not open_message_id:
+                return self._card_action_toast("请在当前会话发送 /auth", toast_type="warning")
             self._schedule_haier_side_effect(
                 self._send_haier_auth_challenge(
                     sender_open_id=operator_open_id,
-                    chat_id=target_chat_id,
-                    chat_type=chat_type_hint,
+                    chat_id=open_chat_id,
+                    chat_type="group",
                     source_message_id=open_message_id,
-                    pending_request_id=pending_req_id,
+                    pending_request_id=None,
                     reason="manual_refresh",
-                    from_auth_button=True,
                 ),
                 name="open_haier_auth",
-                msg_id=open_message_id or target_chat_id or operator_open_id,
+                msg_id=open_message_id,
             )
-            return self._card_action_toast("已为您开启专属认证卡片，仅您本人可见", toast_type="info")
+            return self._card_action_toast("请在当前会话完成海尔认证", toast_type="info")
 
         return None
 
@@ -2869,21 +2861,18 @@ class FeishuChannel(Channel):
 
         if self._haier_crm_enabled:
             action_name = self._non_empty_str(value.get("action"))
-            if not action_name and getattr(action_obj, "name", None) == "submit_auth_btn":
-                action_name = "submit_haier_token"
-            elif not action_name and getattr(action_obj, "name", None) == "logout_haier_btn":
+            if action_name == "submit_haier_token" or (not action_name and getattr(action_obj, "name", None) == "submit_auth_btn"):
+                return self._card_action_toast("旧认证卡已停用，请发送 /auth 进行海尔认证", toast_type="warning")
+            if not action_name and getattr(action_obj, "name", None) == "logout_haier_btn":
                 action_name = "logout_haier_token"
             elif not action_name and getattr(action_obj, "name", None) == "start_new_discussion_btn":
                 action_name = "new_opportunity_session"
             elif not action_name and getattr(action_obj, "name", None) == "submit_clarification_btn":
                 action_name = "submit_haier_clarification_custom"
-            if not action_name and form_value:
-                if any(k in form_value for k in CLARIFICATION_CUSTOM_INPUT_FIELD_NAMES):
-                    action_name = "submit_haier_clarification_custom"
-                elif extract_submitted_token_from_form(form_value, value):
-                    action_name = "submit_haier_token"
+            if not action_name and any(k in form_value for k in CLARIFICATION_CUSTOM_INPUT_FIELD_NAMES):
+                action_name = "submit_haier_clarification_custom"
             if action_name in {
-                "submit_haier_token",
+                "continue_haier_query",
                 "logout_haier_token",
                 "new_opportunity_session",
                 "start_new_discussion",
@@ -2892,7 +2881,6 @@ class FeishuChannel(Channel):
                 haier_resp = self._handle_haier_card_action(
                     action_name=action_name,
                     value=value,
-                    form_value=form_value,
                     operator_open_id=operator_open_id,
                     open_message_id=open_message_id,
                     open_chat_id=open_chat_id,
@@ -3077,12 +3065,23 @@ class FeishuChannel(Channel):
         # re-read misses and every click is rejected as unbound.
         inbound.workspace_id = entry.get("chat_id")
 
+        if self._haier_crm_enabled:
+            # 登录中断时保留原澄清响应和卡片编号，恢复时才收起澄清卡。
+            if not card_message_id:
+                return
+            inbound.metadata[_PENDING_CARD_METADATA_KEY] = card_message_id
+            if not await self._require_haier_login(card_message_id, inbound):
+                self._forget_pending_card_clarification(entry)
+                return
+            inbound.metadata.pop(_PENDING_CARD_METADATA_KEY, None)
+
         published = await self._publish_inbound_or_drop(inbound)
         if not published:
             logger.error("[Feishu] card answer dropped by intake queue; card left clickable but the entry is consumed (request_id=%s)", entry["request_id"])
             return
 
         if self._haier_crm_enabled and card_message_id:
+            self._track_haier_query(card_message_id, inbound)
             # 原子预启动后续研判的实时核验进度卡片（回复在澄清卡下方），避免与原澄清卡状态更新互相覆盖
             self._ensure_running_card_started(card_message_id, metadata=inbound_meta)
 
@@ -3672,44 +3671,8 @@ class FeishuChannel(Channel):
     ) -> None:
         """在入站消息发布前执行按发言人隔离的海尔单点登录鉴权门禁与飞书交互状态初始化。"""
         try:
-            if self._haier_crm_enabled and inbound.msg_type == InboundMessageType.CHAT:
-                vault = haier_get_token_vault()
-                if vault is not None:
-                    secret = await haier_ensure_valid_token(inbound.user_id)
-                    if secret is None:
-                        pending_request_id: str | None = None
-                        pending_store = haier_get_pending_query_store()
-                        if pending_store is not None:
-                            pending_payload = {
-                                "msg_id": msg_id,
-                                "chat_id": inbound.chat_id,
-                                "user_id": inbound.user_id,
-                                "text": inbound.text,
-                                "thread_ts": inbound.thread_ts,
-                                "topic_id": inbound.topic_id,
-                                "connection_id": inbound.connection_id,
-                                "owner_user_id": inbound.owner_user_id,
-                                "workspace_id": inbound.workspace_id,
-                                "metadata": dict(inbound.metadata),
-                                "source_message_ids": list(source_message_ids) if source_message_ids else [msg_id],
-                            }
-                            pending_request_id = pending_store.put(inbound.user_id, pending_payload)
-                        logger.info(
-                            "[Feishu][HaierAuth] gating unauthenticated query: chat_id=%s msg_id=%s sender=%s topic_id=%s",
-                            inbound.chat_id,
-                            msg_id,
-                            inbound.user_id,
-                            inbound.topic_id,
-                        )
-                        await self._send_haier_auth_challenge(
-                            sender_open_id=inbound.user_id,
-                            chat_id=inbound.chat_id,
-                            chat_type=self._lookup_message_chat_type(msg_id, inbound.metadata),
-                            source_message_id=msg_id,
-                            pending_request_id=pending_request_id,
-                            reason="missing",
-                        )
-                        return
+            if not await self._require_haier_login(msg_id, inbound, source_message_ids):
+                return
 
             clarification_card_id = inbound.metadata.pop(_PENDING_CARD_METADATA_KEY, None)
             if self._card_interaction_enabled and not clarification_card_id and inbound.msg_type == InboundMessageType.CHAT:
@@ -3730,6 +3693,8 @@ class FeishuChannel(Channel):
                 published = True
             else:
                 published = self._commit_reserved_inbound(reservation, inbound)
+            if published and self._haier_crm_enabled and inbound.msg_type == InboundMessageType.CHAT:
+                self._track_haier_query(msg_id, inbound)
             if published and clarification_card_id:
                 self._card_registry.discard_card(inbound.chat_id, inbound.user_id, clarification_card_id)
                 if self._haier_crm_enabled:
@@ -3755,7 +3720,7 @@ class FeishuChannel(Channel):
         )
 
     async def _handle_plaintext_token_blocked(self, parsed: _ParsedMessage) -> None:
-        """提醒用户立即撤回聊天框中的明文凭证消息，并同步推送仅本人可见的专属加密认证卡片。"""
+        """提醒用户立即撤回聊天框中的明文凭证消息，并同步推送仅本人可见的海尔认证卡片。"""
         await self._reply_card(
             parsed.msg_id,
             build_plaintext_token_warning_card(),
@@ -3786,17 +3751,22 @@ class FeishuChannel(Channel):
             return
 
         if command == "auth":
+            vault = haier_get_token_vault()
+            if vault is not None:
+                vault.claim_expiration(parsed.sender_id)
+            pending = haier_get_pending_query_store()
             await self._send_haier_auth_challenge(
                 sender_open_id=parsed.sender_id,
                 chat_id=parsed.chat_id,
                 chat_type=parsed.chat_type,
                 source_message_id=parsed.msg_id,
-                pending_request_id=None,
+                pending_request_id=pending.latest_request_id(parsed.sender_id, parsed.chat_id) if pending is not None else None,
                 reason="manual_refresh",
             )
             return
 
         if command == "logout":
+            self._haier_auth_targets.pop(parsed.sender_id, None)
             if pre_revoked is None:
                 vault = haier_get_token_vault()
                 revoked = bool(vault.revoke(parsed.sender_id)) if vault is not None else False
@@ -3813,6 +3783,10 @@ class FeishuChannel(Channel):
         if command == "status":
             vault = haier_get_token_vault()
             vault_status = vault.get_status(parsed.sender_id) if vault is not None else {"authenticated": False, "remaining_seconds": 0, "expires_at": None}
+            if vault is not None:
+                self._remember_haier_auth_target(parsed.sender_id, parsed.chat_id, parsed.chat_type, parsed.msg_id)
+                if not vault_status["authenticated"]:
+                    self._prompt_expired_haier_queries()
             thread_id: str | None = None
             store = self.config.get("channel_store")
             if store is not None or self._connection_repo is not None:

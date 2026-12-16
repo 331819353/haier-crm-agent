@@ -1,10 +1,6 @@
 """海尔政企 CRM 临时签名票据（Signed Ticket）与私有认证 FastAPI 路由模块。
 
-当配置了海尔集团统一身份认证（``HAIER_IAM_HOST`` / ``HAIER_IAM_CLIENT_ID``）、
-``HAIER_AUTH_PUBLIC_BASE_URL``、``HAIER_SERVER_IP`` 或 ``HAIER_SSO_AUTHORIZE_URL`` 时，
-网关自动挂载 ``/api/haier-auth/login`` 与 ``/api/haier-auth/callback`` 路由，供飞书卡片中的
-「🔐 点击进行海尔认证」按钮打开**仅本人可见**的飞书内置安全网页（Webview）/ 独立浏览器窗口
-或自动跳转海尔集团统一身份认证平台（``https://iama.haier.net``）完成单点登录。
+飞书卡片通过一次性签名票据跳转海尔 IAMA，网关仅接受授权码回调。
 
 路由支持从浏览器实际请求的 ``X-Forwarded-Proto`` + ``X-Forwarded-Host`` / ``Host`` 请求头动态推导
 网关访问源地址，并将 ``redirect_uri`` 绑定固定在当前内存认证票据上，确保授权请求与回调换票阶段的
@@ -29,7 +25,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -266,17 +262,9 @@ def register_haier_auth_resume_handler(handler: Callable[[str, str], Any] | None
 
 def is_haier_auth_route_enabled() -> bool:
     """判断是否应在网关上挂载 ``/api/haier-auth/*`` 路由。"""
-    for env_name in (
-        "HAIER_IAM_HOST",
-        "HAIER_IAM_CLIENT_ID",
-        "HAIER_AUTH_PUBLIC_BASE_URL",
-        "HAIER_SERVER_IP",
-        "HAIER_SSO_AUTHORIZE_URL",
-    ):
-        if _non_placeholder_env(env_name):
-            return True
-    flag = os.getenv("HAIER_AUTH_ENABLE_ROUTES", "").strip().lower()
-    return flag in {"1", "true", "yes", "on"}
+    from app.haier_crm.provider import get_token_provider
+
+    return get_token_provider().is_configured
 
 
 def build_haier_auth_login_url(
@@ -356,7 +344,7 @@ def _has_explicit_fixed_public_base() -> bool:
     """
     from app.haier_crm.provider import _allow_loopback_public_url, _clean_non_placeholder, is_loopback_or_wildcard_host
 
-    for env_name in ("HAIER_AUTH_PUBLIC_BASE_URL", "HAIER_IAM_REDIRECT_URI", "HAIER_SSO_REDIRECT_URI"):
+    for env_name in ("HAIER_AUTH_PUBLIC_BASE_URL", "HAIER_IAM_REDIRECT_URI"):
         raw = _clean_non_placeholder(os.getenv(env_name))
         if not raw or raw.lower() == "auto":
             continue
@@ -405,41 +393,6 @@ def _render_html_page(*, title: str, heading: str, body_html: str, status_code: 
       line-height: 1.6;
       color: #4e5969;
     }}
-    ul {{
-      padding-left: 20px;
-      margin: 12px 0 18px 0;
-    }}
-    input[type="password"] {{
-      width: 100%;
-      box-sizing: border-box;
-      padding: 12px;
-      border: 1px solid #d0d3d6;
-      border-radius: 8px;
-      font-size: 14px;
-      margin-bottom: 16px;
-    }}
-    button, .sso-link {{
-      display: block;
-      width: 100%;
-      box-sizing: border-box;
-      text-align: center;
-      padding: 12px 16px;
-      border-radius: 8px;
-      font-size: 15px;
-      font-weight: 600;
-      cursor: pointer;
-      text-decoration: none;
-    }}
-    button {{
-      background: #1456f0;
-      color: #ffffff;
-      border: none;
-    }}
-    .sso-link {{
-      background: #eef3fe;
-      color: #1456f0;
-      margin-bottom: 14px;
-    }}
     .badge {{
       display: inline-block;
       background: #e8f3ff;
@@ -466,7 +419,9 @@ def _render_html_page(*, title: str, heading: str, body_html: str, status_code: 
 
 def _format_ttl_duration_zh(ttl_seconds: int) -> str:
     """将凭证剩余存活秒数格式化为可读的中文时长（>= 60 分钟时同时展示小时与分钟）。"""
-    ttl_minutes = max(1, int(ttl_seconds) // 60)
+    if ttl_seconds < 60:
+        return f"{ttl_seconds} 秒"
+    ttl_minutes = int(ttl_seconds) // 60
     if ttl_minutes >= 60:
         hours = round(ttl_minutes / 60.0, 1)
         hours_str = f"{int(hours)}" if hours == int(hours) else f"{hours:.1f}"
@@ -495,12 +450,11 @@ router = APIRouter(prefix="/api/haier-auth", tags=["haier-auth"])
 async def haier_auth_login(
     request: Request,
     ticket: str = "",
-    mode: str = "",
 ) -> Response:
     """飞书「🔐 点击进行海尔认证」专属入口：绑定请求源 ``redirect_uri`` 并跳转海尔 IAMA 单点登录。"""
     claims = verify_haier_auth_ticket(ticket, consume=False)
     if claims is None:
-        msg = "认证链接无效、已过期（有效期 5 分钟）或已被使用，请返回飞书会话重新点击「🔐 点击进行海尔认证」。"
+        msg = "认证链接无效、已过期（有效期 5 分钟）或已被使用，请返回飞书发送 /auth 获取新的海尔认证链接。"
         if _wants_json(request):
             return JSONResponse({"ok": False, "error": msg}, status_code=400, headers=dict(_NO_STORE_HEADERS))
         return _render_html_page(
@@ -534,114 +488,17 @@ async def haier_auth_login(
         ticket=ticket.strip(),
         redirect_uri=effective_redirect_uri or None,
     )
-    if mode.strip().lower() != "form" and provider.auth_mode == "sso" and oauth_redirect_url:
+    if oauth_redirect_url:
         return RedirectResponse(url=oauth_redirect_url, status_code=302, headers=dict(_NO_STORE_HEADERS))
 
-    escaped_ticket = html.escape(ticket.strip(), quote=True)
-    sso_button_html = ""
-    if oauth_redirect_url:
-        safe_oauth_target = html.escape(oauth_redirect_url, quote=True)
-        sso_button_html = f'<a class="sso-link" href="{safe_oauth_target}">🌐 通过海尔集团统一身份认证（IAMA）一键登录</a>'
-
-    form_html = f"""
-    <p>当前操作严格绑定您的个人飞书账号，群聊其他成员完全不可见：</p>
-    <ul>
-      <li><strong>零持久化承诺</strong>：您的海尔单点登录 Bearer Token 仅存放于服务端运行内存（随有效期届满或发送 <code>/logout</code> 立即物理擦除），绝不写入磁盘、数据库、Cookie、日志或大模型上下文。</li>
-      <li><strong>权限严格隔离</strong>：同一话题多人协同研判时，仅您本人的发言可使用该凭证查询政企 CRM 台账。</li>
-    </ul>
-    {sso_button_html}
-    <form method="post" action="/api/haier-auth/callback" autocomplete="off">
-      <input type="hidden" name="ticket" value="{escaped_ticket}" />
-      <input
-        type="password"
-        name="token"
-        required
-        maxlength="4096"
-        autocomplete="new-password"
-        placeholder="请粘贴海尔政企 CRM 单点登录 Bearer Token（输入自动掩码）"
-      />
-      <button type="submit">🔐 安全提交并激活个人凭证</button>
-    </form>
-    """
-    return _render_html_page(
-        title="海尔政企 CRM 专属安全认证",
-        heading="🔐 海尔政企 CRM 单点登录安全认证",
-        body_html=form_html,
-        status_code=200,
-    )
-
-
-@router.post("/callback")
-async def haier_auth_post_callback(request: Request) -> Response:
-    """接收私有认证页面提交的加密掩码 Token，消费一次性签名票据并写入内存保险箱。"""
-    content_type = (request.headers.get("content-type") or "").lower()
-    ticket = ""
-    raw_token = ""
-
-    raw_body = await request.body()
-    if "application/json" in content_type:
-        try:
-            payload = json.loads(raw_body.decode("utf-8"))
-        except Exception:
-            payload = {}
-        if isinstance(payload, dict):
-            ticket = str(payload.get("ticket") or "")
-            raw_token = str(payload.get("token") or payload.get("haier_sso_token") or "")
-    else:
-        parsed_form = parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=True)
-        ticket = (parsed_form.get("ticket") or [""])[0]
-        raw_token = (parsed_form.get("token") or parsed_form.get("haier_sso_token") or [""])[0]
-
-    claims = verify_haier_auth_ticket(ticket, consume=True)
-    if claims is None:
-        msg = "认证票据无效、已过期或已使用，请返回飞书重新点击「🔐 点击进行海尔认证」。"
-        if _wants_json(request):
-            return JSONResponse({"ok": False, "error": msg}, status_code=400, headers=dict(_NO_STORE_HEADERS))
-        return _render_html_page(
-            title="海尔政企 CRM 安全认证 — 票据失效",
-            heading="⚠️ 认证票据已失效",
-            body_html=f'<p class="error">{html.escape(msg)}</p>',
-            status_code=400,
-        )
-
-    try:
-        meta = get_token_vault().put(claims.open_id, raw_token)
-    except ValueError:
-        msg = "提交的海尔单点登录 Token 为空、格式非法或已过期，请返回飞书重新发起认证。"
-        if _wants_json(request):
-            return JSONResponse({"ok": False, "error": msg}, status_code=400, headers=dict(_NO_STORE_HEADERS))
-        return _render_html_page(
-            title="海尔政企 CRM 安全认证 — 凭证无效",
-            heading="⚠️ 凭证校验未通过",
-            body_html=f'<p class="error">{html.escape(msg)}</p>',
-            status_code=400,
-        )
-
-    resumed = await _notify_resume_handler(claims.open_id, claims.pending_request_id)
-    duration_label = _format_ttl_duration_zh(meta.ttl_seconds)
-    success_text = (
-        f"海尔政企 CRM 个人凭证已安全注入进程内存（有效时长约 {duration_label}，仅您本人可用）。"
-        + ("系统正在自动继续执行您刚才发起的商机分析，请关闭本窗口返回飞书查看报告。" if resumed else "请关闭本窗口返回飞书会话继续查询商机。")
-    )
-
+    msg = "海尔统一身份认证尚未配置，请联系管理员。"
     if _wants_json(request):
-        return JSONResponse(
-            {
-                "ok": True,
-                "authenticated": True,
-                "ttl_seconds": meta.ttl_seconds,
-                "resumed_pending_query": resumed,
-                "message": success_text,
-            },
-            status_code=200,
-            headers=dict(_NO_STORE_HEADERS),
-        )
-
+        return JSONResponse({"ok": False, "error": msg}, status_code=503, headers=dict(_NO_STORE_HEADERS))
     return _render_html_page(
-        title="海尔政企 CRM 安全认证 — 认证成功",
-        heading="✅ 海尔政企 CRM 认证成功",
-        body_html=f'<p class="ok">{html.escape(success_text)}</p>',
-        status_code=200,
+        title="海尔政企 CRM 认证暂不可用",
+        heading="海尔认证暂不可用",
+        body_html=f'<p class="error">{msg}</p>',
+        status_code=503,
     )
 
 
@@ -649,16 +506,13 @@ async def haier_auth_post_callback(request: Request) -> Response:
 async def haier_auth_oauth_callback(
     request: Request,
     state: str = "",
-    ticket: str = "",
     code: str = "",
-    access_token: str = "",
     error: str = "",
 ) -> Response:
     """接收海尔集团统一身份认证（IAMA / OAuth2）授权码回调，使用固定 ``redirect_uri`` 换取凭证并存入内存保险箱。"""
-    effective_ticket = (state or ticket).strip()
-    claims = verify_haier_auth_ticket(effective_ticket, consume=True)
+    claims = verify_haier_auth_ticket(state.strip(), consume=True)
     if claims is None:
-        msg = "单点登录回调状态票据无效、已过期或已使用，请返回飞书重新点击「🔐 点击进行海尔认证」。"
+        msg = "单点登录回调状态票据无效、已过期或已使用，请返回飞书发送 /auth 获取新链接。"
         if _wants_json(request):
             return JSONResponse({"ok": False, "error": msg}, status_code=400, headers=dict(_NO_STORE_HEADERS))
         return _render_html_page(
@@ -668,7 +522,9 @@ async def haier_auth_oauth_callback(
             status_code=400,
         )
 
-    if error or (not code.strip() and not access_token.strip()):
+    # 禁止将明文凭证混入授权码回调，旧卡片与旧网页均无法直接写入登录态。
+    direct_token = any(key.lower() in {"access_token", "accesstoken", "token", "haier_sso_token", "bearer_token"} for key in request.query_params)
+    if error or not code.strip() or direct_token:
         msg = "海尔企业单点登录未返回有效授权码（code），请返回飞书重新发起认证。"
         if _wants_json(request):
             return JSONResponse({"ok": False, "error": msg}, status_code=400, headers=dict(_NO_STORE_HEADERS))
@@ -696,30 +552,16 @@ async def haier_auth_oauth_callback(
             else:
                 pinned_redirect = provider.resolve_redirect_uri()
 
-    secret = None
-    if code.strip():
-        # 将同步 OAuth2 授权码换票卸载至工作线程池，避免 10+ 用户同时回调时阻塞主事件循环
-        secret = await asyncio.to_thread(
-            provider.exchange_authorization_code,
-            code.strip(),
-            open_id=claims.open_id,
-            redirect_uri=pinned_redirect or None,
-        )
-    elif access_token.strip():
-        try:
-            vault = get_token_vault()
-            vault.put(
-                claims.open_id,
-                access_token.strip(),
-                ttl_seconds=vault.default_ttl_seconds,
-                ignore_jwt_exp=True,
-            )
-            secret = vault.get_secret(claims.open_id)
-        except ValueError:
-            secret = None
+    # 同步换票在工作线程执行，避免阻塞飞书消息和到期通知。
+    secret = await asyncio.to_thread(
+        provider.exchange_authorization_code,
+        code.strip(),
+        open_id=claims.open_id,
+        redirect_uri=pinned_redirect or None,
+    )
 
     if secret is None:
-        msg = "通过海尔统一身份认证换取政企 CRM 访问凭证失败，请稍后重试或使用飞书仅本人可见密码卡片直接提交。"
+        msg = "通过海尔统一身份认证换取政企 CRM 访问凭证失败，请返回飞书发送 /auth 重新登录。"
         if _wants_json(request):
             return JSONResponse({"ok": False, "error": msg}, status_code=502, headers=dict(_NO_STORE_HEADERS))
         return _render_html_page(
@@ -734,7 +576,7 @@ async def haier_auth_oauth_callback(
     duration_label = _format_ttl_duration_zh(ttl_seconds)
     resumed = await _notify_resume_handler(claims.open_id, claims.pending_request_id)
     success_text = (
-        f"海尔企业统一身份认证成功！个人凭证已安全注入进程内存（有效时长约 {duration_label}，仅您本人可用）。"
+        f"海尔企业统一身份认证成功！登录状态仅保存在运行内存中（有效时长约 {duration_label}，仅您本人可用）。"
         + ("系统已自动恢复您的商机分析任务，请关闭本窗口返回飞书查看报告。" if resumed else "请关闭本窗口返回飞书会话继续发起商机分析。")
     )
 

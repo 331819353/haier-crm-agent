@@ -3,11 +3,10 @@
 在飞书接入边界严格落实《战略用户商机智能分析》（`strategic-opportunity-analysis/SKILL.md` v1.3.0）全部红线：
 1. 零持久化单点登录凭证（Zero-Persistence Token）：
    - 通道启动即挂载全局日志脱敏过滤器（`install_log_redaction`）。
-   - 聊天框明文防呆守卫（`PlaintextTokenGuard`）：在进入日志、会话存储或大模型前拦截明文 JWT / Bearer，提醒用户立即撤回并推送加密认证卡。
+   - 聊天框明文防呆守卫（`PlaintextTokenGuard`）：在进入日志、会话存储或大模型前拦截明文 JWT / Bearer，提醒用户立即撤回并推送海尔认证卡。
    - 按发言人（`sender_open_id`）独立鉴权门禁，底层对接 `app.haier_crm` 内存凭证库 `InMemoryTokenVault`。
-   - 飞书卡片 2.0 密码掩码表单（`input_type="password"`，`form_action_type="submit"`）与 `[🔐 点击进行海尔认证]` 专属认证按钮：
-     群聊优先通过 `/open-apis/ephemeral/v1/send` 发送“仅对你可见”临时卡片，提交后立即调用 `/open-apis/ephemeral/v1/delete` 销毁；
-     若话题群不支持临时卡片，自动向当前用户私聊推送专属认证卡片并在群话题内附带 `[🔐 点击进行海尔认证（仅本人可见）]` 按钮（任何人点击均仅向点击者本人推送专属认证卡），认证完成后自动恢复 `PendingQueryStore` 中挂起的商机分析请求。
+   - 只通过海尔 IAMA 完成登录。普通群优先发本人可见的临时卡，话题群在原问题下用独享卡片交互。
+     登录后按请求编号恢复原问题，群内不公开个人登录链接，不另开私聊。
 2. 本地上传文件严格屏蔽（`LocalFileShield`，`SKILL.md` 数据规则第 5 条）：
    - 一律拦截 `file` / `image` / `media` / `audio` / `sticker` / `folder` 消息及纯附件富文本 `post`，直接回复合规提示卡片，绝不下载任何字节流落盘。
    - 对图文混排 `post` 消息自动剥离内嵌 `img` / `file` / `media` 节点与顶层 `files` 附件，仅提取干净查询文本送入 DeerFlow。
@@ -21,8 +20,8 @@
 
 from __future__ import annotations
 
+import asyncio
 import http.cookiejar
-import inspect
 import json
 import logging
 import os
@@ -80,15 +79,7 @@ _POSITIVE_HIGH_RISK_RE = re.compile(
 
 _KOUJING_MARKER = "口径说明"
 
-# 卡片 2.0 表单回调兼容的凭证字段名列表
-TOKEN_FORM_FIELD_NAMES: tuple[str, ...] = (
-    "haier_sso_token",
-    "haier_bearer_token",
-    "token",
-    "bearer_token",
-)
-
-# 卡片 2.0 意图/主体澄清表单自定义输入字段名列表（与凭证表单严格物理隔离）
+# 仅业务澄清允许提交文本表单。
 CLARIFICATION_CUSTOM_INPUT_FIELD_NAMES: tuple[str, ...] = (
     "clarification_custom_input",
     "custom_clarification",
@@ -160,7 +151,7 @@ def haier_get_pending_query_store() -> Any | None:
 
 
 def haier_get_token_provider() -> Any | None:
-    """获取双模可插拔 `HaierTokenProvider` 单例。"""
+    """获取海尔 IAMA `HaierTokenProvider` 单例。"""
     mod = _load_haier_crm_module()
     if mod is not None and hasattr(mod, "get_token_provider"):
         return mod.get_token_provider()
@@ -205,66 +196,16 @@ def haier_unregister_auth_resume_handler(expected_handler: Callable[[str, str], 
         pass
 
 
-async def haier_ensure_valid_token(open_id: str) -> Any | None:
-    """读取指定飞书 `open_id` 的内存态 `SecretToken`；若未命中则先尝试企业 SSO 静默换票。"""
-    if not isinstance(open_id, str) or not open_id.strip():
-        return None
-    vault = haier_get_token_vault()
-    if vault is None:
-        return None
-
-    secret = vault.get_secret(open_id)
-    if secret is not None:
-        return secret
-
-    provider = haier_get_token_provider()
-    if provider is not None and hasattr(provider, "try_silent_exchange"):
-        try:
-            exchanged = provider.try_silent_exchange(open_id)
-            if inspect.isawaitable(exchanged):
-                exchanged = await exchanged
-        except Exception:
-            logger.warning("[Feishu][HaierAuth] 企业单点登录静默换票失败: open_id=%s", open_id)
-            exchanged = None
-        if exchanged is not None:
-            current = vault.get_secret(open_id)
-            if current is None and hasattr(exchanged, "get_secret_value"):
-                try:
-                    vault.put(open_id, exchanged.get_secret_value())
-                except ValueError:
-                    return None
-                return vault.get_secret(open_id) or exchanged
-            return current or exchanged
-
-    return None
-
-
 async def haier_get_sso_authorize_url(open_id: str, pending_request_id: str | None) -> str | None:
-    """从 `HaierTokenProvider` 获取个人专属单点登录或签名票据网页认证链接（若已配置）。"""
+    """通过工作线程解析部署地址并签发海尔 IAMA 链接，避免网卡检查阻塞消息循环。"""
     provider = haier_get_token_provider()
     if provider is None:
         return None
-    for method_name in ("get_sso_authorize_url", "get_web_auth_url", "build_auth_login_url"):
-        method = getattr(provider, method_name, None)
-        if not callable(method):
-            continue
-        try:
-            url = method(open_id, pending_request_id)
-            if inspect.isawaitable(url):
-                url = await url
-        except TypeError:
-            try:
-                url = method(open_id)
-                if inspect.isawaitable(url):
-                    url = await url
-            except Exception:
-                continue
-        except Exception:
-            logger.debug("[Feishu][HaierAuth] 获取企业认证跳转链接失败: open_id=%s", open_id)
-            continue
-        if isinstance(url, str) and url.strip():
-            return url.strip()
-    return None
+    try:
+        return await asyncio.to_thread(provider.get_sso_authorize_url, open_id, pending_request_id)
+    except Exception as exc:
+        logger.warning("[Feishu][HaierAuth] 生成海尔认证链接失败 (%s)", type(exc).__name__)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -575,25 +516,6 @@ def parse_callback_mapping(raw: Any) -> dict[str, Any]:
     return {}
 
 
-def extract_submitted_token_from_form(form_value: dict[str, Any], action_value: dict[str, Any] | None = None) -> str:
-    """从卡片 2.0 `form_value` 表单数据中提取用户提交的单点登录凭证（绝不打印日志，严格排除澄清输入框字段）。"""
-    if isinstance(form_value, dict):
-        for field_name in TOKEN_FORM_FIELD_NAMES:
-            candidate = form_value.get(field_name)
-            if isinstance(candidate, str):
-                return candidate
-        if len(form_value) == 1:
-            only_key, only_val = next(iter(form_value.items()))
-            if only_key not in CLARIFICATION_CUSTOM_INPUT_FIELD_NAMES and isinstance(only_val, str):
-                return only_val
-    if isinstance(action_value, dict):
-        for field_name in TOKEN_FORM_FIELD_NAMES:
-            candidate = action_value.get(field_name)
-            if isinstance(candidate, str):
-                return candidate
-    return ""
-
-
 def extract_submitted_clarification_from_form(
     form_value: dict[str, Any],
     action_value: dict[str, Any] | None = None,
@@ -615,115 +537,59 @@ def extract_submitted_clarification_from_form(
 def build_haier_auth_card_v2(
     *,
     pending_request_id: str | None,
-    chat_id: str,
-    chat_type: str | None,
-    is_ephemeral: bool,
     sso_authorize_url: str | None = None,
     reason: str = "missing",
 ) -> dict[str, Any]:
-    """构建飞书 Card Schema 2.0 海尔单点登录专属认证卡片（仅本人可见临时卡或私聊卡）。"""
-    if reason == "expired":
-        lead_tip = "⚠️ **您的海尔政企 CRM 登录凭证已过期或失效**，请重新完成个人认证。"
-    elif reason == "plaintext_blocked":
-        lead_tip = "🛡️ **严禁在聊天框直接粘贴明文凭证**。请仅通过下方加密认证卡片安全提交。"
-    elif reason == "manual_refresh":
-        lead_tip = "🔄 **海尔政企 CRM 个人单点登录凭证绑定与更新（仅您本人可见）**。"
+    """仅在本人可见的场景展示一次性 IAMA 链接。配置缺失时提示联系管理员。"""
+    tips = {
+        "expired": "您的海尔登录已失效，请重新认证。",
+        "plaintext_blocked": "请撤回聊天中的明文凭证，通过海尔统一身份认证登录。",
+        "manual_refresh": "请通过海尔统一身份认证更新登录状态。",
+    }
+    intro = tips.get(reason, "查询政企 CRM 台账前，请先完成海尔认证。")
+    if pending_request_id:
+        intro += "认证成功后将自动继续处理原问题。"
+    if sso_authorize_url:
+        intro += "\n\n链接仅本人可用，5 分钟内有效。超时请发送 /auth。"
     else:
-        lead_tip = "🔐 **当前商机研判需调用政企CRM-MCP内部台账，请先完成个人认证（仅您本人可见）**。"
-
-    visibility_badge = "当前为群聊**“仅对你可见”**专属临时认证卡片，提交后将自动销毁不留痕。" if is_ephemeral else "当前为**仅您本人可见**的专属认证卡片，提交后表单将立即原地擦除。"
-    intro_md = (
-        f"{lead_tip}\n\n"
-        f"- **隐私保护**：{visibility_badge}\n"
-        "- **零持久化承诺**：凭证**仅保存在进程运行内存中**（随过期时间或 `/logout` 立即物理擦除），"
-        "严禁也不会写入任何磁盘文件、数据库、日志或大模型上下文。\n"
-        "- **权限隔离**：群聊多人同话题协同追问时，严格使用每位发言人各自绑定的个人凭证。"
-    )
-
-    body_elements: list[dict[str, Any]] = [
-        {
-            "tag": "markdown",
-            "content": intro_md,
-        }
-    ]
-
-    if isinstance(sso_authorize_url, str) and sso_authorize_url.strip():
-        body_elements.append(
+        intro = "海尔认证暂不可用，请联系管理员检查 IAMA 配置。"
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": intro}]
+    if sso_authorize_url:
+        elements.append(
             {
                 "tag": "button",
                 "name": "haier_sso_oauth_btn",
                 "type": "primary",
                 "text": {"tag": "plain_text", "content": "🔐 点击进行海尔认证"},
-                "behaviors": [
-                    {
-                        "type": "open_url",
-                        "default_url": sso_authorize_url.strip(),
-                    }
-                ],
+                "behaviors": [{"type": "open_url", "default_url": sso_authorize_url}],
             }
         )
-
-    submit_payload = {
-        "action": "submit_haier_token",
-        "pending_request_id": pending_request_id or "",
-        "is_ephemeral": bool(is_ephemeral),
-        "chat_id": chat_id,
-        "chat_type": chat_type or "p2p",
-    }
-
-    body_elements.append(
-        {
-            "tag": "form",
-            "name": "haier_crm_auth_form",
-            "elements": [
-                {
-                    "tag": "input",
-                    "name": "haier_sso_token",
-                    "input_type": "password",
-                    "show_icon": True,
-                    "required": True,
-                    "placeholder": {
-                        "tag": "plain_text",
-                        "content": "请粘贴海尔政企CRM单点登录 Bearer Token（输入自动掩码）",
-                    },
-                },
-                {
-                    "tag": "button",
-                    "name": "submit_auth_btn",
-                    "type": "primary",
-                    "form_action_type": "submit",
-                    "text": {
-                        "tag": "plain_text",
-                        "content": "安全注入并继续分析" if pending_request_id else "安全注入凭证",
-                    },
-                    "value": submit_payload,
-                    "behaviors": [
-                        {
-                            "type": "callback",
-                            "value": submit_payload,
-                        }
-                    ],
-                },
-            ],
-        }
-    )
-
     return {
         "schema": "2.0",
-        "config": {
-            "wide_screen_mode": True,
-            "update_multi": True,
-        },
+        "config": {"wide_screen_mode": True, "update_multi": True, "enable_forward": False},
         "header": {
             "template": "wathet",
-            "title": {
-                "tag": "plain_text",
-                "content": "🔐 海尔政企 CRM 单点登录专属认证（仅本人可见）",
-            },
+            "title": {"tag": "plain_text", "content": "海尔政企 CRM 认证（仅本人可见）"},
         },
-        "body": {
-            "elements": body_elements,
-        },
+        "body": {"elements": elements},
+    }
+
+
+def build_haier_exclusive_card(*, login_url: str | None = None) -> dict[str, Any]:
+    """使用飞书 1.0 独享卡。群内初始回复仅有通用按钮，核对操作人后仅向本人更新登录链接。"""
+    button: dict[str, Any] = {"tag": "button", "type": "primary"}
+    if login_url:
+        label = "🔐 点击进行海尔认证"
+        button["url"] = login_url
+        tip = "请完成海尔认证。链接仅本人可见，5 分钟内有效。"
+    else:
+        label = "继续处理"
+        button["value"] = {"action": "continue_haier_query"}
+        tip = "请提问者点击下方按钮继续处理。"
+    button["text"] = {"tag": "plain_text", "content": label}
+    return {
+        "config": {"update_multi": False, "enable_forward": False},
+        "elements": [{"tag": "markdown", "content": tip}, {"tag": "action", "actions": [button]}],
     }
 
 
@@ -735,38 +601,6 @@ def _format_minutes_with_hours_zh(ttl_minutes: int) -> str:
         hours_str = f"{int(hours)}" if hours == int(hours) else f"{hours:.1f}"
         return f"{hours_str} 小时（{mins} 分钟）"
     return f"{mins} 分钟"
-
-
-def build_haier_auth_success_card_v2(*, ttl_minutes: int, chat_id: str, resumed_query: bool) -> dict[str, Any]:
-    """认证提交成功后原地替换私聊表单的脱敏状态卡片（彻底移除输入框与底部冗余注销按钮）。"""
-    del chat_id
-    duration_str = _format_minutes_with_hours_zh(ttl_minutes)
-    resume_line = "\n- 🚀 已自动恢复您刚才挂起的战略商机分析请求，请稍候查看研判报告。" if resumed_query else "\n- 现在可直接输入 **商机ID** 或 **客户名称** 发起战略商机分析。"
-    return {
-        "schema": "2.0",
-        "config": {
-            "wide_screen_mode": True,
-            "update_multi": True,
-        },
-        "header": {
-            "template": "green",
-            "title": {
-                "tag": "plain_text",
-                "content": "✅ 海尔政企 CRM 凭证已安全激活",
-            },
-        },
-        "body": {
-            "elements": [
-                {
-                    "tag": "markdown",
-                    "content": (
-                        f"- **存储状态**：仅运行内存态保存（零落盘、零日志留痕），预计剩余有效时长约 **{duration_str}**。"
-                        f"{resume_line}"
-                    ),
-                },
-            ],
-        },
-    }
 
 
 def _build_v2_callback_button(
@@ -846,51 +680,6 @@ def build_v2_callout_panel(
     }
 
 
-def build_dm_fallback_notice_card(
-    *,
-    chat_id: str = "",
-    chat_type: str | None = "group",
-    pending_request_id: str | None = None,
-) -> str:
-    """话题群不支持群内临时卡片时发送的话题提示卡（Card Schema 2.0），附带点击仅本人可见的专属认证触发按钮。"""
-    auth_payload = {
-        "action": "open_haier_auth",
-        "chat_id": chat_id,
-        "chat_type": chat_type or "group",
-        "pending_request_id": pending_request_id or "",
-    }
-    elements: list[dict[str, Any]] = [
-        {
-            "tag": "markdown",
-            "content": (
-                "为确保您的海尔单点登录凭证**仅您本人可见**，系统已通过**飞书私聊**向您推送专属加密认证卡片（群内其他成员完全不可见）。\n\n"
-                "完成授权提交后，您的商机分析请求将**自动在当前会话继续执行**。群内其他成员如需协同追问，也可随时点击下方按钮获取各自的专属认证卡片："
-            ),
-        },
-        {"tag": "hr"},
-        build_v2_action_buttons_row(
-            [
-                _build_v2_callback_button(
-                    text="🔐 点击进行海尔认证（仅本人可见）",
-                    payload=auth_payload,
-                    button_type="primary",
-                    name="dm_fallback_open_auth_btn",
-                )
-            ]
-        ),
-    ]
-    card = {
-        "schema": "2.0",
-        "config": {"wide_screen_mode": True, "update_multi": True},
-        "header": {
-            "template": "wathet",
-            "title": {"tag": "plain_text", "content": "🔐 海尔政企 CRM 专属安全认证提示（仅本人可见）"},
-        },
-        "body": {"elements": elements},
-    }
-    return json.dumps(card, ensure_ascii=False)
-
-
 def build_plaintext_token_warning_card() -> str:
     """当 `PlaintextTokenGuard` 拦截到聊天消息含明文凭证时返回的红色高优撤回告警卡（Card Schema 2.0）。"""
     card = {
@@ -911,7 +700,7 @@ def build_plaintext_token_warning_card() -> str:
                     "content": (
                         "1. **已即时阻断**：该消息已在网关内存层直接丢弃，**未写入任何日志、数据库或大模型上下文**，也不会被采纳为有效登录态。\n"
                         "2. **请立即长按撤回**：为防止凭证保留在飞书聊天记录中泄露，**请立即撤回您刚才发送的消息**。\n"
-                        "3. **安全授权方式**：系统已同步向您推送**仅您本人可见的专属加密认证卡片**，请仅在认证卡片内完成授权。"
+                        "3. **安全授权方式**：系统已同步向您推送**仅您本人可见的海尔认证卡片**，请仅在认证卡片内完成授权。"
                     ),
                 },
             ]
@@ -1293,13 +1082,13 @@ def build_help_card(
                         "- **一键开启新会话**：每条返回消息底部均附带 **「开启新的探讨」** 按钮，点击该按钮（或发送 `/new`、`开启新的探讨`）即可隔离旧记忆、开启全新的探讨会话。\n\n"
                         "**2. 常用指令**\n"
                         "- `/new`（或点击卡片底部 `开启新的探讨`、发送 `开启新的探讨` / `/reset` / `新建会话`）：开启全新的探讨会话\n"
-                        "- `/auth`（或 `绑定凭证`、`更新Token`）：弹出仅本人可见的专属加密认证卡片\n"
+                        "- `/auth`：在当前会话获取仅本人可见的海尔认证链接\n"
                         "- `/logout`（或 `注销凭证`、`退出登录`）：立即从运行内存中擦除个人凭证\n"
                         "- `/status`（或 `状态`）：查看个人凭证有效状态（脱敏）与当前活跃会话信息\n"
                         "- `/compact`（或 `压缩上下文`、`压缩会话`）：主动将当前会话早期历史消息压缩为摘要（系统亦已内置全自动上下文压缩护栏）\n"
                         "- `/help`（或 `帮助`）：查看本帮助指南\n\n"
                         "**3. 安全与数据口径红线**\n"
-                        "- **零落盘凭证与仅本人可见**：个人单点登录凭证仅驻留内存（默认有效 20 小时），群聊认证卡片严格仅本人可见，绝不写入磁盘、日志或大模型提示词；严禁在聊天框直接粘贴明文凭证。\n"
+                        "- **零落盘凭证与仅本人可见**：个人单点登录凭证仅驻留内存（以实际到期时间为准），群聊认证卡片严格仅本人可见，绝不写入磁盘、日志或大模型提示词；严禁在聊天框直接粘贴明文凭证。\n"
                         "- **本地附件屏蔽**：自动忽略会话中本地上传的文件与图片，研判事实仅源自 **政企CRM-MCP** 与 **五维公开网络情报**，各模块均附独立「口径说明」标注面板。"
                     ),
                 },

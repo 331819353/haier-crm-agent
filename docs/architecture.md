@@ -36,7 +36,7 @@ flowchart TB
     subgraph Feishu["飞书客户端 (单聊 P2P / 普通群 / 话题群)"]
         U1["授权战略客户经理 (User A)"]
         U2["决策领导层 (User B)"]
-        CardAuth["Card 2.0 密码掩码与海尔 IAMA 认证卡 (仅本人可见)"]
+        CardAuth["海尔 IAMA 登录卡 (仅本人可见)"]
         CardRolling["真实运行日志终端卡片 (ThreadExecutionLogBus + text 滚动窗口 + <=1 QPS 刷新)"]
         CardReport["四模块商机研判终版报告卡片 (高危红头 + 口径说明 + 底部开启新的探讨按钮)"]
     end
@@ -51,7 +51,7 @@ flowchart TB
     end
 
     subgraph AuthVault["零持久化认证中心 (haier_crm)"]
-        Provider["HaierTokenProvider (海尔 IAMA 单点登录 + 飞书 Card 2.0 双通道)"]
+        Provider["HaierTokenProvider (海尔 IAMA 授权码换票)"]
         Vault["InMemoryTokenVault (纯内存 SecretToken, 绑定 JWT exp / TTL / /logout 擦除)"]
         Pending["PendingQueryStore (未认证挂起请求队列, 认证完成自动续跑)"]
         Redactor["SensitiveTokenRedactionFilter (全局日志与工作日志参数脱敏过滤器)"]
@@ -71,7 +71,7 @@ flowchart TB
 
     U1 & U2 -->|"创建话题 / @机器人 / 卡片交互"| WS
     WS --> Dedup --> TokenGuard --> FileShield --> Router
-    WS -->|"card.action.trigger / IAMA 回调"| Provider
+    WS -->|"独享卡按钮回调"| CardAuth
     Provider <--> CardAuth
     Provider --> Vault
     Router -->|"无有效个人凭证时挂起并推送仅本人可见认证卡"| Pending
@@ -115,7 +115,7 @@ flowchart TB
 - **3 秒回调超时防线与异步解耦**：
   - 飞书要求长连接事件与 `card.action.trigger` 回调必须在 **3 秒内**返回响应（卡片回调需返回 `P2CardActionTriggerResponse`），否则客户端会提示「操作失败」或触发服务端重推。
   - **幂等去重（`EventDeduplicator`）**：在内存中维护基于 `TTLCache(maxsize=4096, ttl=600)` 的 `header.event_id` 集合，重复投递直接快速返回空成功响应。
-  - **快收慢算**：`on_im_message_receive` 与 `on_card_action_trigger` 仅在 `< 50ms` 内完成参数校验、内存态 Token 写入与 `P2CardActionTriggerResponse`（Toast 提示或原地卡片脱敏替换）返回；耗时的 DeerFlow 商机研判任务通过主事件循环 `asyncio.run_coroutine_threadsafe(..., main_loop)` 投递至后台协程池执行。
+  - 长连接回调校验操作人和卡片归属，授权码换票在工作线程执行，避免阻塞消息处理。
 - **启动期机器人身份自发现**：
   - 服务启动时调用一次 `GET /open-apis/bot/v3/info`（使用 `lark.Client` 的 `BaseRequest`），缓存当前机器人的 `bot_open_id`（`ou_xxx`）。
   - 在群聊多用户同时被 `@` 的场景下，精确通过 `any(m.id and m.id.open_id == bot_open_id for m in (msg.mentions or []))` 判断是否 `@` 了本机器人，避免误判 `@_user_1` 占位符顺序。
@@ -136,7 +136,6 @@ flowchart TB
 | **API 权限** | `im:message.p2p_msg:readonly` | 接收用户私聊指令与商机查询 |
 | **API 权限** | `im:message.group_at_msg:readonly` | 接收群聊中 `@机器人` 的消息（最小权限原则：不订阅群内非 `@` 闲聊消息） |
 | **API 权限** | `im:message:update` | 通过 `PATCH /open-apis/im/v1/messages/:message_id` 流式刷新共享报告卡片进度 |
-| **可选权限** | `contact:user.employee_id:readonly` | 仅 Mode A 企业 SSO 自动换票模式使用：由飞书 `open_id` 映射海尔员工工号 |
 | **事件订阅** | `im.message.receive_v1` | 选择「使用长连接接收事件」 |
 | **回调订阅** | `card.action.trigger`（卡片回传交互） | 选择「使用长连接接收回调」 |
 
@@ -153,112 +152,16 @@ flowchart TB
 3. **日志与追踪全链路脱敏（`SensitiveTokenRedactionFilter`）**：
    - 在 Python 根 Logger（`logging.getLogger()`）、`lark-oapi` Logger、`httpx`/`httpcore` Logger 上统一挂载脱敏过滤器，将所有匹配 `Bearer\s+[A-Za-z0-9._\-+/=]+` 及 JWT 三段式 `eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+` 的字符串实时替换为 `[REDACTED_HAIER_TOKEN]`；强制将 `httpx` / `httpcore` 日志级别钳制在 `WARNING` 以上以杜绝 Header Dump。
 4. **聊天框明文防呆拦截（`PlaintextTokenGuard`）**：
-   - 若用户误在飞书单聊或群聊文本框中直接粘贴了形如 `eyJhbGci...`（JWT）或 `Bearer xxx` 的长串凭证，`PlaintextTokenGuard` 在消息进入任何日志、会话状态或 DeerFlow 之前**第一时间在内存中截断丢弃原消息内容**，绝不送入大模型，也绝不借此入库（惩罚不安全习惯），并立即回复高优安全告警提示用户**「请立即长按撤回刚才包含敏感凭证的消息！」**，同时自动向该用户弹出安全的加密卡片输入框。
+   - 若用户误在飞书单聊或群聊文本框中直接粘贴了形如 `eyJhbGci...`（JWT）或 `Bearer xxx` 的长串凭证，`PlaintextTokenGuard` 在消息进入任何日志、会话状态或 DeerFlow 之前**第一时间在内存中截断丢弃原消息内容**，绝不送入大模型，也绝不借此入库（惩罚不安全习惯），并立即回复高优安全告警提示用户**「请立即长按撤回刚才包含敏感凭证的消息！」**，同时在原会话提示用户通过海尔 IAMA 登录。
 
-### 4.2 双模可插拔 `HaierTokenProvider` 设计
+### 4.2 海尔 IAMA 登录与问题恢复
 
-定义统一抽象接口，支持从「开箱即用卡片安全授权」平滑演进至「海尔 IAM 企业单点登录自动换票」，业务层与 MCP 注入层代码零改动：
-
-```python
-class HaierTokenProvider(Protocol):
-    async def get_valid_token(self, feishu_open_id: str) -> SecretToken | None: ...
-    async def send_auth_challenge(
-        self,
-        *,
-        feishu_open_id: str,
-        chat_id: str,
-        chat_type: Literal["p2p", "group"],
-        thread_root_id: str | None,
-        pending_request_id: str | None,
-        reason: Literal["missing", "expired", "manual_refresh"] = "missing",
-    ) -> None: ...
-    async def revoke_token(self, feishu_open_id: str) -> bool: ...
-```
-
-#### 模式 A（企业级目标态）：`HaierTokenProvider`（`HAIER_AUTH_MODE=sso`）
-- **子模式 A1（工号/OpenID 静默换票 / RFC 8693 Token Exchange）**：通过 `HAIER_SSO_TOKEN_EXCHANGE_URL` 携带受信任应用凭证向海尔 IAM / SSO 网关实时换取代表该飞书 `open_id` 的短期 CRM Bearer Token，写入 `InMemoryTokenVault`（缓存至 JWT `exp`）。用户全程零感知。
-- **子模式 A2（专属签名票据网页弹窗 / OAuth2 授权回调）**：Gateway 挂载轻量级内存签名票据路由（`/api/haier-auth/login?ticket=...` 与 `/api/haier-auth/callback`），并在个人专属认证卡片中渲染 **`[🔐 点击进行海尔认证]`** 按钮；用户在飞书内嵌网页窗口或企业单点登录页完成认证后，凭证直接写入 `InMemoryTokenVault[open_id]` 并自动恢复挂起的商机分析任务。
-
-#### 模式 B（立即可用开箱态，默认启用）：`HaierTokenProvider`（`HAIER_AUTH_MODE=card`）+ 群聊 100% 仅本人可见认证
-无需依赖外部网关新增审批，利用 **飞书卡片 Schema 2.0 密码掩码表单 + 群聊“仅对你可见”临时卡片（Ephemeral Card）+ 点击者专属触发按钮** 确保群聊中每位成员的认证过程 **100% 仅其本人可见**：
-
-1. **按会话场景精准投递个人专属认证卡片**：
-   - **普通群聊（`chat_type == "group"`，主路径）**：调用 `POST /open-apis/ephemeral/v1/send`，传入 `chat_id` 与当前触发者 `open_id`。飞书客户端直接在群聊内弹出顶部标有**「仅对你可见」**的专属认证卡片（包含 `[🔐 点击进行海尔认证]` 链接按钮（若配置）+ 密码掩码输入框 + 提交按钮），群内领导及其他成员完全不可见。
-   - **群聊按钮触发与话题群自动降级（`action: "open_haier_auth"`）**：
-     - 当话题群（Topic Group）不支持 `/ephemeral/v1/send` 时，系统自动通过一对一私聊（`receive_id_type="open_id"`）向当前发言人推送专属认证卡片，并在群话题内回复附带 **`[🔐 点击进行海尔认证（仅本人可见）]`** 按钮的提示卡片（研判报告卡、状态卡与帮助卡底部不再冗余挂载认证或注销按钮）。
-     - 群内**任何成员**点击 **`[🔐 点击进行海尔认证（仅本人可见）]`** 时，`card.action.trigger` 回调读取点击者自身的 `operator.open_id`，向点击者返回专属 Toast（`已为您开启专属认证卡片，仅您本人可见`），并仅向该 `operator.open_id` 推送临时认证卡片（不支持时自动发至该点击者一对一私聊），提交后严格写入 `InMemoryTokenVault[operator.open_id]` 并自动续跑其本人挂起的查询。
-   - **单聊（`chat_type == "p2p"`）**：直接在单聊中发送 Card 2.0 专属认证表单卡片，提交后原地替换为无输入框的脱敏状态卡。
-2. **Card Schema 2.0 密码掩码表单结构**（注意：飞书 Card 2.0 强制要求 `"update_multi": true`，按钮回调需声明 `behaviors`）：
-   ```json
-   {
-     "schema": "2.0",
-     "config": { "wide_screen_mode": true, "update_multi": true },
-     "header": {
-       "template": "wathet",
-       "title": { "tag": "plain_text", "content": "🔐 海尔政企 CRM 单点登录专属认证（仅本人可见）" }
-     },
-     "body": {
-       "elements": [
-         {
-           "tag": "markdown",
-           "content": "当前操作需要调用 **政企CRM-MCP** 内部商机台账。您的 Token **仅保存在服务运行内存中**（随过期时间或 `/logout` 立即销毁），严禁也不会写入任何日志、文件或大模型上下文。"
-         },
-         {
-           "tag": "form",
-           "name": "haier_crm_auth_form",
-           "elements": [
-             {
-               "tag": "input",
-               "name": "haier_sso_token",
-               "input_type": "password",
-               "show_icon": true,
-               "required": true,
-               "placeholder": {
-                 "tag": "plain_text",
-                 "content": "请粘贴海尔单点登录 Bearer Token（输入自动掩码）"
-               }
-             },
-             {
-               "tag": "button",
-               "name": "submit_auth_btn",
-               "type": "primary",
-               "form_action_type": "submit",
-               "text": { "tag": "plain_text", "content": "安全注入并继续分析" },
-               "value": {
-                 "action": "submit_haier_token",
-                 "pending_request_id": "<uuid_or_empty>",
-                 "is_ephemeral": true
-               },
-               "behaviors": [
-                 {
-                   "type": "callback",
-                   "value": {
-                     "action": "submit_haier_token",
-                     "pending_request_id": "<uuid_or_empty>",
-                     "is_ephemeral": true
-                   }
-                 }
-               ]
-             }
-           ]
-         }
-       ]
-     }
-   }
-   ```
-3. **回调处理、TTL 绑定与卡片即刻销毁（阅后即焚）**：
-   - `on_card_action_trigger` 收到 `action == "submit_haier_token"` 时：
-     - **校验操作者一致性**：直接以飞书服务端签发回调中的 `operator_open_id = data.event.operator.open_id` 作为 `InMemoryTokenVault` 的唯一主键（杜绝伪造他人 `open_id`）。
-     - **提取并归一化 Token**：从 `data.event.action.form_value["haier_sso_token"]` 读取文本，自动剥离首尾空白及可选的 `"Bearer "` 前缀；拒绝空串或包含非法控制字符的输入。
-     - **JWT `exp` 自解析与 20 小时存活期保护**：通过海尔 IAM 授权换取或静默换票的个人凭证在进程内存中默认保存 **20 小时**（`DEFAULT_TOKEN_TTL_SECONDS = MAX_TOKEN_TTL_SECONDS = 72000`，当远端返回 HTTP 401 时立即自动吊销）；手动提交的卡片凭证自动校验过期时间并受 `TOKEN_MAX_TTL (20h)` 上限保护。后台定时清理扫描并物理删除已过期条目。
-     - **阅后即焚销毁表单**：
-       - 若为群聊临时卡片（`is_ephemeral == True`），异步调用 `POST /open-apis/ephemeral/v1/delete`（传入 `data.event.context.open_message_id`）彻底从群界面抹除该临时卡片，同时在回调返回值 `P2CardActionTriggerResponse` 中返回成功 Toast。
-       - 若为单聊卡片，通过 `P2CardActionTriggerResponse` 的 `card` 字段**原地替换**卡片内容为无输入框、无冗余底部按钮的「✅ 凭证已激活」脱敏卡片，确保聊天界面不残留表单。
-     - **挂起任务无缝续跑**：若 `pending_request_id` 命中 `PendingQueryStore`（10 分钟存活期），立即在后台协程唤醒刚才因缺票暂停的商机分析请求，用户无需二次输入查询指令。
-4. **运行时 401/403 自动熔断重认证**：
-   - 若海尔 CRM MCP 返回 HTTP `401 Unauthorized` 或 `403 Forbidden`，MCP 注入层抛出专用异常 `HaierMCPAuthError(status_code)`：
-     - 若 `401`（Token 失效/被服务端吊销）：立即调用 `InMemoryTokenVault.revoke(sender_open_id)` 清除失效票据，将当前查询存入 `PendingQueryStore`，并向用户弹出重新认证临时卡片。
-     - 若 `403`（该用户工号无权访问目标战略商机）：保留有效登录态，如实向用户反馈「政企 CRM-MCP 权限校验未通过（403）：当前登录账号无该商机访问权限，严禁编造数据，请核实授权范围」。
+1. 飞书应用凭证和海尔 IAM 应用配置从项目根目录 `.env` 读取。每次提问、追问和卡片澄清入队前，按实际发言人的 `open_id` 查询内存中的登录态。缺失或过期时暂存原请求，暂停进入模型及 CRM。
+2. 在原会话发出登录卡。普通群使用[仅特定人可见的消息卡片](https://open.feishu.cn/document/server-docs/im-v1/message-card/send-message-cards-that-are-only-visible-to-certain-people)，按 `chat_id` 和 `open_id` 投递给在线用户。飞书该接口不接受父消息编号，无法指定回复位置。
+3. 话题群或临时卡不可用时，在原问题下回复[独享卡片](https://open.feishu.cn/document/common-capabilities/message-card/add-card-interaction/interactive-components/button?lang=zh-CN)。首次回复只有通用按钮，不包含用户标识、问题、票据或链接。服务端校验消息、会话和操作人后，以 `update_multi=false` 仅向提问人更新登录按钮。单聊仅回复用户主动发来的消息。
+4. 网关签发有效期 5 分钟的一次性票据，将用户、请求编号和回调地址绑定。海尔 IAMA 登录后，`GET /api/haier-auth/callback` 校验 `state` 并用 `code` 向 IAMA 换票。禁止直接提交 Token。只有原用户可恢复对应的挂起请求，默认保留 10 分钟。
+5. 凭证过期时间取 IAMA 返回的 `expires_in` 或 `expiresIn`、JWT `exp`、`HAIER_TOKEN_DEFAULT_TTL_SECONDS` 和 `HAIER_TOKEN_MAX_TTL_SECONDS` 的最早值。两个本地时限默认均为 72000 秒。请求 CRM 时传输层再次检查会话身份和有效期。
+6. 网关每秒检查一次失效记录。HTTP 401 和 MCP 明确的凭证失效响应只吊销实际被拒绝的那次登录。通过本轮 `channel_message_id` 优先匹配当前问题，空闲到期时沿最近会话提醒本人，不重放已完成的问题。每次失效只认领一次提醒。用户重新登录或主动注销时清除旧提醒。403 权限不足保留登录态。
 
 ---
 
@@ -317,7 +220,7 @@ sequenceDiagram
 | 指令 / 卡片按钮 | 适用场景 | 行为定义 |
 | :--- | :--- | :--- |
 | 点击返回消息底部的 **`[开启新的探讨]`** 或发送 `/new`、`开启新的探讨`、`/reset`、`新建会话` | 群聊 / 单聊 | 立即隔离重置当前群组（或单聊）绑定的历史会话映射并发送「✅ 已开启新的探讨」确认卡片；下一次 `@机器人` 询问将在全新 DeerFlow 会话中执行。 |
-| `/auth`、`绑定凭证`、`更新Token` 或点击 **`[🔐 点击进行海尔认证（仅本人可见）]`** | 群聊 / 单聊 | 仅向当前触发者/点击者本人推送专属海尔政企 CRM 认证卡片（群聊优先发仅本人可见临时卡，不支持时自动走一对一私聊专属卡），保护个人凭证隐私。 |
+| `/auth`、`绑定凭证`、`更新Token` | 群聊 / 单聊 | 在当前会话获取个人海尔 IAMA 登录链接。 |
 | `/logout`、`退出登录`、`注销凭证` 或点击 **`[🔒 注销凭证]`** | 群聊 / 单聊 | 立即从 `InMemoryTokenVault` 中彻底擦除当前操作人（`sender_open_id`）的内存凭证，返回脱敏确认提示（不影响群内其他成员的登录态）。 |
 | `/status`、`状态` | 群聊 / 单聊 | 返回当前用户的认证状态（仅展示：`已认证 / 未认证` 及剩余有效分钟数，**绝不回显任何凭证字符**）及当前群组/单聊活跃会话 ID。 |
 | `/compact`、`压缩上下文`、`压缩会话` | 群聊 / 单聊 | 主动将当前活跃会话早期历史消息压缩为结构化摘要（超大存量会话自动走零阻塞确定性 Checkpoint 压缩落盘）。 |
@@ -408,7 +311,7 @@ sequenceDiagram
         │   │   ├── secret.py                  # SecretToken 禁序列化封装 + SensitiveTokenRedactionFilter 全局日志脱敏
         │   │   ├── vault.py                   # InMemoryTokenVault (绑定 feishu_open_id 与 JWT exp/TTL) + PendingQueryStore
         │   │   ├── live_log.py                # ThreadExecutionLogBus (按 thread_id 隔离的跨线程安全真实运行日志事件队列)
-        │   │   ├── provider.py                # HaierTokenProvider (海尔 IAMA 单点登录 + 部署网卡 IP 自适应 + 卡片直填兜底)
+        │   │   ├── provider.py                # HaierTokenProvider (海尔 IAMA 单点登录 + 部署网卡 IP 自适应)
         │   │   ├── auth_router.py             # 内存签名票据与请求 Host 自适应认证路由 (/api/haier-auth/login & /callback)
         │   │   ├── mcp_bridge.py              # 按调用者实时注入 Bearer 头连接海尔 Streamable-HTTP MCP 并推送 [mcp] 真实日志
         │   │   ├── cn_web_tools.py            # 中国大陆境内公开情报直连检索/正文提取并推送 [cn_search]/[cn_fetch] 真实日志
@@ -429,5 +332,5 @@ sequenceDiagram
 | 模块分组 | 代码路径边界 | 核心职责与安全合规验收项 |
 | :--- | :--- | :--- |
 | **海尔认证、真实日志总线、MCP 与国内情报层** | `deer-flow/backend/app/haier_crm/**`<br>`deer-flow/config.yaml`<br>`deer-flow/extensions_config.json`<br>`deer-flow/skills/public/**` | 1. 维护纯内存态 `InMemoryTokenVault`、`SecretToken` 反序列化锁死与全量密钥日志脱敏。<br>2. 维护按 `thread_id` 隔离的 `ThreadExecutionLogBus`（`live_log.py`），在 `[llm]`、`[tool]`、`[mcp]`、`[cn_search]`、`[cn_fetch]` 各子步骤实时发射带真实参数、状态码、字节数与毫秒耗时的脱敏执行日志。<br>3. 按 `runtime.context["channel_user_id"]` 动态取票调用海尔政企 CRM MCP；通过 `cn_web_tools.py` 直连检索与抓取中国大陆境内公开权威网站（硬过滤海外站点、防 SSRF、兼容 `UTF-8`/`GB18030` 解码）。 |
-| **飞书原生接入、真实终端日志与 Card 2.0 可视化渲染层** | `deer-flow/backend/app/channels/manager.py`<br>`deer-flow/backend/app/channels/feishu_haier.py`<br>`deer-flow/backend/app/channels/feishu.py`<br>`deer-flow/backend/app/channels/commands.py`<br>`docs/architecture.md`<br>`docs/feishu-bot-setup-guide.md` | 1. 启动期安装日志脱敏并自发现 `bot_open_id`，强制群聊 `@机器人` 过滤与群组无子话题（`reply_in_thread=False`）共享历史会话记忆路由。<br>2. 执行 `PlaintextTokenGuard` 与 `LocalFileShield`（拒绝下载附件、剥离富文本内嵌图片）。<br>3. 全链路统一输出飞书 Card Schema 2.0：包括群内“仅对你可见”认证卡、`<= 1 QPS` 实时运行日志滚动终端、GFM Markdown -> 原生 `table` / `interactive_container` / `header.text_tag_list` / 底部 **`开启新的探讨`** 按钮可视化 AST 编译、组件级 24KB/4 表无损分片及 `230099` 自动安全降级重试。 |
+| **飞书原生接入、真实终端日志与 Card 2.0 可视化渲染层** | `deer-flow/backend/app/channels/manager.py`<br>`deer-flow/backend/app/channels/feishu_haier.py`<br>`deer-flow/backend/app/channels/feishu.py`<br>`deer-flow/backend/app/channels/commands.py`<br>`docs/architecture.md`<br>`docs/feishu-bot-setup-guide.md` | 1. 启动期安装日志脱敏并自发现 `bot_open_id`，强制群聊 `@机器人` 过滤与群组无子话题（`reply_in_thread=False`）共享历史会话记忆路由。<br>2. 执行 `PlaintextTokenGuard` 与 `LocalFileShield`（拒绝下载附件、剥离富文本内嵌图片）。<br>3. 独享登录卡使用 1.0，其他卡片使用 2.0，包括群内“仅对你可见”认证卡、`<= 1 QPS` 实时运行日志滚动终端、GFM Markdown -> 原生 `table` / `interactive_container` / `header.text_tag_list` / 底部 **`开启新的探讨`** 按钮可视化 AST 编译、组件级 24KB/4 表无损分片及 `230099` 自动安全降级重试。 |
 | **安全与端到端质量验证层** | `deer-flow/backend/tests/haier_crm/**` | 通过自动化测试严格验证：全盘零明文凭证残留、同话题多用户并发调用 MCP 零串票、四层本地文件屏蔽、中国大陆公开情报检索与海外站点硬拦截、真实运行日志流零预设话术及按会话隔离、以及 100% 简体中文规范。 |

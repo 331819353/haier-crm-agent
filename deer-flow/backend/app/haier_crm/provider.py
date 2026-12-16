@@ -1,4 +1,4 @@
-"""海尔政企 CRM 双模可插拔认证凭证提供器与部署服务器 IP 自适应解析模块。
+"""海尔政企 CRM 海尔 IAMA 认证凭证提供器与部署服务器 IP 自适应解析模块。
 
 原生支持海尔集团统一身份认证平台（``HAIER_IAM_HOST=https://iama.haier.net``）与多机部署场景：
 1. 自动识别部署服务器真实网卡局域网/内网/公网 IPv4 地址（:func:`detect_deployment_host_ip`），
@@ -17,12 +17,12 @@ from __future__ import annotations
 import http.cookiejar
 import ipaddress
 import logging
+import math
 import os
 import re
 import socket
 import subprocess
 import threading
-from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlencode, urlparse, urlunparse
 
@@ -516,41 +516,48 @@ def _extract_access_token_from_body(body: Any) -> str | None:
     return None
 
 
+def _extract_iam_ttl(body: dict[str, Any]) -> float | None:
+    """读取 IAMA 顶层及嵌套响应中的有效秒数。多项同时返回时取最短值，拒绝无效时限。"""
+    lifetimes: list[float] = []
+    for section in (body, body.get("data"), body.get("result")):
+        if not isinstance(section, dict):
+            continue
+        for key in ("expires_in", "expiresIn"):
+            if key not in section:
+                continue
+            value = section[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                raise ValueError("无效的 IAMA 凭证时限")
+            seconds = float(value)
+            if not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError("无效的 IAMA 凭证时限")
+            lifetimes.append(seconds)
+    return min(lifetimes, default=None)
+
+
 class HaierTokenProvider:
-    """基于 :class:`InMemoryTokenVault` 的双模海尔政企 CRM 凭证提供器（原生适配海尔 IAMA 与多机部署 IP 识别）。"""
+    """基于 :class:`InMemoryTokenVault` 的海尔政企 CRM 授权码换票服务（原生适配海尔 IAMA 与多机部署 IP 识别）。"""
 
     def __init__(
         self,
         *,
         vault: InMemoryTokenVault | None = None,
-        auth_mode: str | None = None,
         iam_host: str | None = None,
         authorize_path: str | None = None,
         token_path: str | None = None,
-        exchange_url: str | None = None,
-        token_url: str | None = None,
-        authorize_url: str | None = None,
         redirect_uri: str | None = None,
         public_base_url: str | None = None,
         client_id: str | None = None,
         client_secret: str | None = None,
-        exchange_fn: Callable[[str], str | None] | None = None,
-        code_exchange_fn: Callable[[str, str], str | None] | None = None,
     ) -> None:
         self._vault = vault
-        self._explicit_auth_mode = auth_mode.strip().lower() if isinstance(auth_mode, str) and auth_mode.strip() else None
         self._iam_host = iam_host
         self._authorize_path = authorize_path
         self._token_path = token_path
-        self._exchange_url = exchange_url
-        self._token_url = token_url
-        self._authorize_url = authorize_url
         self._redirect_uri = redirect_uri
         self._public_base_url = public_base_url
         self._client_id = client_id
         self._client_secret = client_secret
-        self._exchange_fn = exchange_fn
-        self._code_exchange_fn = code_exchange_fn
 
     @property
     def vault(self) -> InMemoryTokenVault:
@@ -565,51 +572,28 @@ class HaierTokenProvider:
 
     @property
     def client_id(self) -> str:
-        """返回海尔 IAM / SSO 客户端标识（优先 ``HAIER_IAM_CLIENT_ID``，回退 ``HAIER_SSO_CLIENT_ID``）。"""
-        if self._client_id is not None and _clean_non_placeholder(self._client_id):
-            return _clean_non_placeholder(self._client_id)
-        return (
-            _clean_non_placeholder(os.getenv("HAIER_IAM_CLIENT_ID"))
-            or _clean_non_placeholder(os.getenv("HAIER_SSO_CLIENT_ID"))
-        )
+        """读取部署环境中的海尔 IAMA 应用标识。"""
+        return _clean_non_placeholder(self._client_id or os.getenv("HAIER_IAM_CLIENT_ID"))
 
     @property
     def client_secret(self) -> str:
-        """返回海尔 IAM / SSO 客户端密钥（优先 ``HAIER_IAM_CLIENT_SECRET``，回退 ``HAIER_SSO_CLIENT_SECRET``）。"""
-        if self._client_secret is not None and _clean_non_placeholder(self._client_secret):
-            return _clean_non_placeholder(self._client_secret)
-        return (
-            _clean_non_placeholder(os.getenv("HAIER_IAM_CLIENT_SECRET"))
-            or _clean_non_placeholder(os.getenv("HAIER_SSO_CLIENT_SECRET"))
-        )
+        """读取用于服务端换票的海尔 IAMA 应用密钥。"""
+        return _clean_non_placeholder(self._client_secret or os.getenv("HAIER_IAM_CLIENT_SECRET"))
 
     @property
-    def auth_mode(self) -> str:
-        """返回当前生效的认证模式（``card`` 或 ``sso``）。"""
-        if self._explicit_auth_mode:
-            return "sso" if self._explicit_auth_mode == "sso" else "card"
-        env_mode = os.getenv("HAIER_AUTH_MODE", "").strip().lower()
-        if env_mode:
-            return "sso" if env_mode == "sso" else "card"
-        if self.iam_host and self.client_id:
-            return "sso"
-        return "card"
+    def is_configured(self) -> bool:
+        """仅在海尔 IAMA 授权与换票配置完整时发放登录链接。"""
+        return bool(self.iam_host and self.client_id and self.client_secret)
 
     def has_explicit_non_loopback_redirect_uri(self) -> bool:
         """判断是否已显式配置了非回环的固定 ``redirect_uri``。"""
         if self._redirect_uri is not None and _clean_non_placeholder(self._redirect_uri):
             return True
-        for env_key in ("HAIER_IAM_REDIRECT_URI", "HAIER_SSO_REDIRECT_URI"):
-            raw = _clean_non_placeholder(os.getenv(env_key))
-            if raw and not is_loopback_or_wildcard_host(urlparse(raw).hostname):
-                return True
-        return False
+        raw = _clean_non_placeholder(os.getenv("HAIER_IAM_REDIRECT_URI"))
+        return bool(raw and not is_loopback_or_wildcard_host(urlparse(raw).hostname))
 
     def resolve_authorize_url(self) -> str:
         """解析企业统一身份认证授权跳转端点。"""
-        explicit = _clean_non_placeholder(self._authorize_url) or _clean_non_placeholder(os.getenv("HAIER_SSO_AUTHORIZE_URL"))
-        if explicit:
-            return explicit
         host = self.iam_host
         if not host:
             return ""
@@ -622,14 +606,6 @@ class HaierTokenProvider:
 
     def resolve_token_url(self) -> str:
         """解析授权码换票端点。"""
-        explicit = (
-            _clean_non_placeholder(self._token_url)
-            or _clean_non_placeholder(os.getenv("HAIER_SSO_TOKEN_URL"))
-            or _clean_non_placeholder(self._exchange_url)
-            or _clean_non_placeholder(os.getenv("HAIER_SSO_TOKEN_EXCHANGE_URL"))
-        )
-        if explicit:
-            return explicit
         host = self.iam_host
         if not host:
             return ""
@@ -649,9 +625,7 @@ class HaierTokenProvider:
                 return f"{base}/api/haier-auth/callback"
             return explicit_kw
 
-        env_redirect = _clean_non_placeholder(os.getenv("HAIER_IAM_REDIRECT_URI")) or _clean_non_placeholder(
-            os.getenv("HAIER_SSO_REDIRECT_URI")
-        )
+        env_redirect = _clean_non_placeholder(os.getenv("HAIER_IAM_REDIRECT_URI"))
         if env_redirect:
             if env_redirect.lower() == "auto":
                 base = resolve_public_base_url("auto")
@@ -671,7 +645,7 @@ class HaierTokenProvider:
     ) -> str | None:
         """使用短期内存签名票据 ``ticket`` 构建跳转海尔 IAMA / OAuth2 的完整授权 URL。"""
         authorize_url = self.resolve_authorize_url()
-        if not authorize_url:
+        if not self.is_configured or not authorize_url:
             return None
 
         params: dict[str, str] = {
@@ -690,109 +664,13 @@ class HaierTokenProvider:
         updated = parsed._replace(query=f"{existing_query}{urlencode(params)}")
         return urlunparse(updated)
 
-    def has_silent_exchange_capability(self) -> bool:
-        """判断当前是否配置了可发起外部静默换票的钩子或端点（供异步快速路径判断是否需切换工作线程）。"""
-        if self.auth_mode != "sso":
-            return False
-        if self._exchange_fn is not None:
-            return True
-        exchange_url = _clean_non_placeholder(self._exchange_url) or _clean_non_placeholder(
-            os.getenv("HAIER_SSO_TOKEN_EXCHANGE_URL")
-        )
-        return bool(exchange_url)
-
-    def try_silent_exchange(self, open_id: str) -> SecretToken | None:
-        """优先读取内存已有凭证；若未命中且处于 ``sso`` 模式且配置了静默换票端点，则尝试静默换票。"""
-        if not isinstance(open_id, str) or not open_id.strip():
-            return None
-        normalized_open_id = open_id.strip()
-
-        existing = self.vault.get_secret(normalized_open_id)
-        if existing is not None:
-            return existing
-
-        if self.auth_mode != "sso":
-            return None
-
-        if self._exchange_fn is not None:
-            try:
-                exchanged = self._exchange_fn(normalized_open_id)
-                if isinstance(exchanged, str) and exchanged.strip():
-                    self.vault.put(
-                        normalized_open_id,
-                        exchanged,
-                        ttl_seconds=self.vault.default_ttl_seconds,
-                        ignore_jwt_exp=True,
-                    )
-                    return self.vault.get_secret(normalized_open_id)
-            except Exception as exc:
-                logger.warning("海尔自定义静默换票钩子执行失败 open_id=%s (%s)", normalized_open_id, type(exc).__name__)
-            return None
-
-        exchange_url = _clean_non_placeholder(self._exchange_url) or _clean_non_placeholder(
-            os.getenv("HAIER_SSO_TOKEN_EXCHANGE_URL")
-        )
-        if not exchange_url:
-            return None
-
-        cid = self.client_id
-        csecret = self.client_secret
-
-        form_payload: dict[str, str] = {
-            "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
-            "subject_token": normalized_open_id,
-            "subject_token_type": "urn:feishu:params:oauth:token-type:open_id",
-        }
-        if cid:
-            form_payload["client_id"] = cid
-        if csecret:
-            form_payload["client_secret"] = csecret
-
-        headers: dict[str, str] = {"Accept": "application/json"}
-        if cid:
-            headers["Application-Key"] = cid
-
-        try:
-            client = _get_shared_oauth_http_client()
-            response = client.post(exchange_url, data=form_payload, headers=headers, timeout=5.0)
-            if response.status_code == 401 and cid and csecret:
-                basic_payload = {k: v for k, v in form_payload.items() if k not in {"client_id", "client_secret"}}
-                response = client.post(
-                    exchange_url,
-                    data=basic_payload,
-                    headers=headers,
-                    auth=(cid, csecret),
-                    timeout=5.0,
-                )
-            response.raise_for_status()
-            body = response.json()
-        except Exception as exc:
-            logger.warning("海尔企业 SSO 静默换票失败 open_id=%s (%s)", normalized_open_id, type(exc).__name__)
-            return None
-
-        access_token = _extract_access_token_from_body(body)
-        if not access_token:
-            return None
-
-        try:
-            self.vault.put(
-                normalized_open_id,
-                access_token,
-                ttl_seconds=self.vault.default_ttl_seconds,
-                ignore_jwt_exp=True,
-            )
-        except ValueError as exc:
-            logger.warning("海尔企业 SSO 静默换票返回凭证校验未通过 open_id=%s (%s)", normalized_open_id, exc)
-            return None
-        return self.vault.get_secret(normalized_open_id)
-
     def get_sso_authorize_url(
         self,
         open_id: str,
         pending_request_id: str | None = None,
     ) -> str | None:
         """构建飞书「🔐 点击进行海尔认证」按钮跳转链接（自动解析部署服务器 IP，拒绝回环 ``127.0.0.1``）。"""
-        if not isinstance(open_id, str) or not open_id.strip():
+        if not self.is_configured or not isinstance(open_id, str) or not open_id.strip():
             return None
         normalized_open_id = open_id.strip()
 
@@ -803,12 +681,6 @@ class HaierTokenProvider:
                 pending_request_id,
                 public_base_url=public_base,
             )
-
-        if self.auth_mode != "sso":
-            return None
-
-        if not self.resolve_authorize_url():
-            return None
 
         effective_redirect = self.resolve_redirect_uri()
         signed_ticket = issue_haier_auth_ticket(normalized_open_id, pending_request_id)
@@ -833,25 +705,10 @@ class HaierTokenProvider:
         """
         if not isinstance(code, str) or not code.strip():
             return None
-        if not isinstance(open_id, str) or not open_id.strip():
+        if not self.is_configured or not isinstance(open_id, str) or not open_id.strip():
             return None
         normalized_open_id = open_id.strip()
         normalized_code = code.strip()
-
-        if self._code_exchange_fn is not None:
-            try:
-                exchanged = self._code_exchange_fn(normalized_code, normalized_open_id)
-                if isinstance(exchanged, str) and exchanged.strip():
-                    self.vault.put(
-                        normalized_open_id,
-                        exchanged,
-                        ttl_seconds=self.vault.default_ttl_seconds,
-                        ignore_jwt_exp=True,
-                    )
-                    return self.vault.get_secret(normalized_open_id)
-            except Exception as exc:
-                logger.warning("海尔自定义授权码换票钩子失败 open_id=%s (%s)", normalized_open_id, type(exc).__name__)
-            return None
 
         token_endpoint = self.resolve_token_url()
         if not token_endpoint:
@@ -918,14 +775,9 @@ class HaierTokenProvider:
             return None
 
         try:
-            self.vault.put(
-                normalized_open_id,
-                access_token,
-                ttl_seconds=self.vault.default_ttl_seconds,
-                ignore_jwt_exp=True,
-            )
-        except ValueError as exc:
-            logger.warning("海尔企业 IAM/SSO 授权码返回凭证无效 open_id=%s (%s)", normalized_open_id, exc)
+            self.vault.put(normalized_open_id, access_token, ttl_seconds=_extract_iam_ttl(body))
+        except (ValueError, OverflowError):
+            logger.warning("海尔 IAMA 返回的凭证或有效期无效")
             return None
         return self.vault.get_secret(normalized_open_id)
 

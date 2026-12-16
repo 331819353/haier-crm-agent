@@ -387,7 +387,18 @@ def _point_lark_at(monkeypatch, ws_url: str) -> None:
 
 
 def test_feishu_stop_closes_real_sdk_connection(monkeypatch):
+    import lark_oapi.ws.client as ws_client_mod
     from websockets.asyncio.server import serve
+
+    disconnect = ws_client_mod.Client._disconnect
+    closing_tasks = []
+
+    async def record_disconnect(client):
+        """记录关闭发起方，验证 SDK 接收循环不会与通道停机同时关闭同一条连接。"""
+        closing_tasks.append(asyncio.current_task())
+        await disconnect(client)
+
+    monkeypatch.setattr(ws_client_mod.Client, "_disconnect", record_disconnect)
 
     async def go():
         connected = asyncio.Event()
@@ -417,6 +428,7 @@ def test_feishu_stop_closes_real_sdk_connection(monkeypatch):
             await asyncio.wait_for(closed.wait(), 5)
             assert not thread.is_alive()
             assert channel._thread is None
+            assert len(closing_tasks) == 1
 
     asyncio.run(go())
 
@@ -1450,10 +1462,12 @@ def test_feishu_post_with_text_and_top_level_files_extracts_attachments():
         pytest.param(False, "/task start the migration", id="disabled-start"),
     ],
 )
-def test_feishu_task_skill_post_preserves_attachments(monkeypatch, coordination_enabled, caption):
+@pytest.mark.parametrize("haier", [False, True], ids=["generic", "haier"])
+def test_feishu_task_skill_post_preserves_attachments(monkeypatch, coordination_enabled, caption, haier):
+    """同一条任务消息在通用通道保留附件，在默认海尔通道仅保留文字供登录后继续处理。"""
     bus = MessageBus()
     bus.coordination_tasks_enabled = coordination_enabled
-    channel = FeishuChannel(bus, {})
+    channel = FeishuChannel(bus, {} if haier else {"haier_crm_enabled": False})
     event = _make_post_event(
         {
             "content": [[{"tag": "text", "text": caption}]],
@@ -1471,6 +1485,12 @@ def test_feishu_task_skill_post_preserves_attachments(monkeypatch, coordination_
     schedule.assert_called_once()
     _, inbound = schedule.call_args.args
     assert inbound.msg_type == InboundMessageType.CHAT
+    if haier:
+        assert inbound.text == caption
+        assert not inbound.files
+        assert inbound.metadata["haier_stripped_attachments"] == 1
+        receive.assert_not_awaited()
+        return
     assert inbound.text == f"{caption}\n\n[file]"
     assert inbound.files == [{"file_key": "file_notes"}]
     assert inbound.metadata[feishu_module._POST_FILES_COUNT_METADATA_KEY] == 1
@@ -2428,10 +2448,12 @@ def test_feishu_leading_mention_before_chat_keeps_mention():
         (False, "@_user_1 /task start Write a report", InboundMessageType.CHAT, "@_user_1 /task start Write a report"),
     ],
 )
-def test_feishu_task_routing_preserves_chat_mentions(monkeypatch, coordination_enabled, text, msg_type, expected_text):
+@pytest.mark.parametrize("haier", [False, True], ids=["generic", "haier"])
+def test_feishu_task_routing_preserves_chat_mentions(monkeypatch, coordination_enabled, text, msg_type, expected_text, haier):
+    """海尔群聊先去除机器人提及，通用通道保留聊天中的提及，两者的任务指令分类保持一致。"""
     bus = MessageBus()
     bus.coordination_tasks_enabled = coordination_enabled
-    channel = FeishuChannel(bus, {})
+    channel = FeishuChannel(bus, {} if haier else {"haier_crm_enabled": False})
     event = _make_text_event(text)
     event.event.message.chat_type = "group"
     schedule = MagicMock()
@@ -2442,7 +2464,7 @@ def test_feishu_task_routing_preserves_chat_mentions(monkeypatch, coordination_e
     schedule.assert_called_once()
     _, inbound = schedule.call_args.args
     assert inbound.msg_type == msg_type
-    assert inbound.text == expected_text
+    assert inbound.text == (expected_text.removeprefix("@_user_1 ") if haier else expected_text)
 
 
 @pytest.mark.parametrize("bus_factory", [MagicMock, SimpleNamespace])

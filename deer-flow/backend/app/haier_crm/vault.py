@@ -46,6 +46,11 @@ def bind_feishu_open_id(open_id: str | None) -> Iterator[None]:
 
 
 def resolve_active_feishu_open_id(runtime: Any | None = None) -> str | None:
+    """从本轮运行上下文解析实际发言人，绝不使用群组会话归属人。"""
+    return resolve_feishu_request(runtime)[0]
+
+
+def resolve_feishu_request(runtime: Any | None = None) -> tuple[str | None, str | None]:
     """严格解析当前轮次实际发言人的飞书 ``open_id``，绝不回退至群聊共享会话归属人。
 
     解析优先级：
@@ -77,12 +82,21 @@ def resolve_active_feishu_open_id(runtime: Any | None = None) -> str | None:
         for key in ("feishu_open_id", "channel_user_id"):
             val = ctx.get(key)
             if isinstance(val, str) and val.strip():
-                return val.strip()
+                message_id = ctx.get("channel_message_id")
+                return val.strip(), message_id.strip() if isinstance(message_id, str) and message_id.strip() else None
 
     ctx_var_val = current_feishu_open_id.get()
     if isinstance(ctx_var_val, str) and ctx_var_val.strip():
-        return ctx_var_val.strip()
-    return None
+        return ctx_var_val.strip(), None
+    return None, None
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ExpirationNotice:
+    """失效提醒仅携带原问题编号和清理时限，以对象身份区分同一用户的不同登录。"""
+
+    message_id: str | None
+    deadline: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +190,8 @@ class InMemoryTokenVault:
         self._clock = clock
         self._lock = threading.RLock()
         self._entries: dict[str, tuple[SecretToken, float]] = {}
+        # 通知只保留接收人和一次性标记。不同登录周期使用不同对象，不延长凭证生命周期。
+        self._pending_expirations: dict[str, ExpirationNotice] = {}
 
     @property
     def default_ttl_seconds(self) -> int:
@@ -193,7 +209,6 @@ class InMemoryTokenVault:
         raw_token: str,
         *,
         ttl_seconds: int | float | None = None,
-        ignore_jwt_exp: bool = False,
     ) -> TokenMetadata:
         """校验并将 *raw_token* 封装为 ``SecretToken`` 存入 *open_id* 专属内存槽位。"""
         if not isinstance(open_id, str) or not open_id.strip():
@@ -202,35 +217,28 @@ class InMemoryTokenVault:
         cleaned_token = normalize_bearer_token(raw_token)
 
         now = float(self._clock())
-        max_expires_at = now + float(self._max_ttl_seconds)
-
+        expires_at = now + min(self._default_ttl_seconds, self._max_ttl_seconds)
         jwt_exp = _extract_jwt_exp(cleaned_token)
-        if jwt_exp is not None and jwt_exp <= now:
-            raise ValueError("该凭证已过期（JWT exp 早于当前时间）")
-
-        if jwt_exp is not None and not ignore_jwt_exp:
-            expires_at = min(jwt_exp, max_expires_at)
-            if ttl_seconds is not None:
-                override_ttl = float(ttl_seconds)
-                if not math.isfinite(override_ttl) or override_ttl <= 0:
-                    raise ValueError("ttl_seconds 必须为正数")
-                expires_at = min(expires_at, now + override_ttl)
-        else:
-            effective_ttl = float(self._default_ttl_seconds) if ttl_seconds is None else float(ttl_seconds)
-            if not math.isfinite(effective_ttl) or effective_ttl <= 0:
+        if jwt_exp is not None:
+            if jwt_exp <= now:
+                raise ValueError("该凭证已过期（JWT exp 早于当前时间）")
+            expires_at = min(expires_at, jwt_exp)
+        if ttl_seconds is not None:
+            lifetime = float(ttl_seconds)
+            if not math.isfinite(lifetime) or lifetime <= 0:
                 raise ValueError("ttl_seconds 必须为正数")
-            expires_at = min(now + effective_ttl, max_expires_at)
+            expires_at = min(expires_at, now + lifetime)
 
         remaining_ttl = max(1, int(math.ceil(expires_at - now)))
         secret = SecretToken(cleaned_token)
 
         with self._lock:
-            self._purge_expired_locked(now)
+            self._pending_expirations.pop(normalized_open_id, None)
             self._entries[normalized_open_id] = (secret, expires_at)
 
         return TokenMetadata(expires_at=expires_at, ttl_seconds=remaining_ttl)
 
-    def get_secret(self, open_id: str) -> SecretToken | None:
+    def get_secret(self, open_id: str, *, message_id: str | None = None) -> SecretToken | None:
         """读取 *open_id* 当前有效的 ``SecretToken``；若未认证或已过期则返回 ``None``。"""
         if not isinstance(open_id, str) or not open_id.strip():
             return None
@@ -242,7 +250,7 @@ class InMemoryTokenVault:
                 return None
             secret, expires_at = entry
             if now >= expires_at:
-                self._entries.pop(normalized_open_id, None)
+                self._expire_locked(normalized_open_id, message_id)
                 return None
             return secret
 
@@ -261,7 +269,7 @@ class InMemoryTokenVault:
                 return {"authenticated": False, "remaining_seconds": 0, "expires_at": None}
             _, expires_at = entry
             if now >= expires_at:
-                self._entries.pop(normalized_open_id, None)
+                self._expire_locked(normalized_open_id)
                 return {"authenticated": False, "remaining_seconds": 0, "expires_at": None}
             remaining = max(0, int(expires_at - now))
             return {
@@ -270,14 +278,45 @@ class InMemoryTokenVault:
                 "expires_at": expires_at,
             }
 
+    def _expire_locked(self, open_id: str, message_id: str | None = None) -> None:
+        """持锁清除失效会话并登记一次原会话通知，读取时发现超期与后台清理共用这一路径。"""
+        if self._entries.pop(open_id, None) is not None:
+            self._pending_expirations[open_id] = ExpirationNotice(message_id, self._clock() + DEFAULT_PENDING_QUERY_TTL_SECONDS)
+
+    def invalidate(self, open_id: str, rejected: SecretToken, message_id: str | None = None) -> bool:
+        """只吊销服务端拒绝的那次登录，防止并发旧请求的 401 误删重新登录的凭证。"""
+        with self._lock:
+            entry = self._entries.get(open_id)
+            if entry is None or entry[0] is not rejected:
+                return False
+            self._expire_locked(open_id, message_id)
+            return True
+
+    def pending_expirations(self) -> dict[str, ExpirationNotice]:
+        """清理闲置用户的过期会话，向飞书通道返回待提醒用户和标记的快照。"""
+        with self._lock:
+            now = self._clock()
+            self._purge_expired_locked(now)
+            for uid, notice in list(self._pending_expirations.items()):
+                if now >= notice.deadline:
+                    del self._pending_expirations[uid]
+            return self._pending_expirations.copy()
+
+    def claim_expiration(self, open_id: str, marker: ExpirationNotice | None = None) -> bool:
+        """发送前原子认领提醒。已登录、已注销或已通过查询门禁提醒的用户跳过旧通知。"""
+        with self._lock:
+            if marker is not None and self._pending_expirations.get(open_id) is not marker:
+                return False
+            return self._pending_expirations.pop(open_id, None) is not None
+
     def revoke(self, open_id: str) -> bool:
-        """立即从内存中物理移除 *open_id* 的凭证（用于 ``/logout`` 或 HTTP 401 自动吊销）。"""
+        """用户主动注销时取消未发送的提醒，同时清除当前凭证。"""
         if not isinstance(open_id, str) or not open_id.strip():
             return False
         normalized_open_id = open_id.strip()
         with self._lock:
-            existed = self._entries.pop(normalized_open_id, None) is not None
-            return existed
+            self._pending_expirations.pop(normalized_open_id, None)
+            return self._entries.pop(normalized_open_id, None) is not None
 
     def purge_expired(self) -> int:
         """清理所有已过期的内存凭证并返回清理数量。"""
@@ -286,15 +325,17 @@ class InMemoryTokenVault:
             return self._purge_expired_locked(now)
 
     def _purge_expired_locked(self, now: float) -> int:
+        """持锁收集超时用户，统一移除凭证并登记登录提醒。"""
         expired_keys = [uid for uid, (_, exp) in self._entries.items() if now >= exp]
         for uid in expired_keys:
-            self._entries.pop(uid, None)
+            self._expire_locked(uid)
         return len(expired_keys)
 
     def clear(self) -> None:
         """清空进程内存中的所有用户凭证。"""
         with self._lock:
             self._entries.clear()
+            self._pending_expirations.clear()
 
     def __len__(self) -> int:
         self.purge_expired()
@@ -378,22 +419,14 @@ class PendingQueryStore:
             self._entries.pop(req_id, None)
             return dict(entry.payload)
 
-    def pop_latest_for_user(self, open_id: str) -> dict[str, Any] | None:
-        """取出指定飞书用户最近一次未过期的挂起商机查询（若存在）。"""
-        if not isinstance(open_id, str) or not open_id.strip():
-            return None
-        exp_uid = open_id.strip()
-        now = float(self._clock())
+    def latest_request_id(self, open_id: str, chat_id: str) -> str | None:
+        """刷新登录链接时只关联同一用户在同一会话的最近挂起问题，完成认证前不消费它。"""
         with self._lock:
-            self._purge_expired_locked(now)
-            matched_key: str | None = None
-            for req_id, entry in self._entries.items():
-                if entry.open_id == exp_uid:
-                    matched_key = req_id
-            if matched_key is None:
-                return None
-            entry = self._entries.pop(matched_key)
-            return dict(entry.payload)
+            self._purge_expired_locked(self._clock())
+            for entry in reversed(self._entries.values()):
+                if entry.open_id == open_id and entry.payload.get("chat_id") == chat_id:
+                    return entry.request_id
+        return None
 
     def _purge_expired_locked(self, now: float) -> int:
         expired = [k for k, v in self._entries.items() if now >= v.expires_at]

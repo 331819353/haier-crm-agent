@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import io
 import json
 import logging
@@ -19,12 +18,6 @@ from .conftest import make_test_jwt
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 REAL_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
-
-
-async def _maybe_await(val):
-    if inspect.isawaitable(val):
-        return await val
-    return val
 
 
 class TestSecretTokenNonSerializable:
@@ -408,16 +401,37 @@ class TestInMemoryTokenVaultAndPendingStore:
             monkeypatch.setattr(store, "_clock", lambda: now + 605.0)
         assert store.pop(req_id_2, expected_open_id="ou_owner") is None
 
-    @pytest.mark.asyncio
-    async def test_token_provider_modes(self, monkeypatch):
-        from app.haier_crm import get_token_provider
+    def test_login_only_accepts_iam_and_limits_expiration(self, monkeypatch):
+        """旧配置无法启用静默换票。服务端时限、JWT 声明和部署时限均只能缩短登录。"""
+        from app.haier_crm import InMemoryTokenVault, get_token_provider
 
         monkeypatch.setenv("HAIER_AUTH_MODE", "card")
+        monkeypatch.setenv("HAIER_SSO_TOKEN_EXCHANGE_URL", "https://unused.invalid")
+        monkeypatch.setenv("HAIER_AUTH_PUBLIC_BASE_URL", "https://bot.invalid")
         provider = get_token_provider()
-        exchanged = await _maybe_await(provider.try_silent_exchange("ou_card_user"))
-        assert exchanged is None
-        sso_url = provider.get_sso_authorize_url("ou_card_user", "req_123")
-        assert sso_url is None or isinstance(sso_url, str)
+        assert not hasattr(provider, "try_silent_exchange")
+        assert provider.get_sso_authorize_url("ou_card_user", "req_123") is None
+        vault = InMemoryTokenVault(default_ttl_seconds=300, max_ttl_seconds=400)
+        assert vault.put("ou_a", make_test_jwt(exp_offset_seconds=60), ttl_seconds=120).ttl_seconds <= 60
+        assert vault.put("ou_a", make_test_jwt(), ttl_seconds=90).ttl_seconds == 90
+        assert vault.put("ou_a", make_test_jwt(), ttl_seconds=350).ttl_seconds == 300
+
+    def test_expiration_is_once_per_session_and_logout_is_silent(self):
+        """并发 401、主动注销和重新认证不得让旧会话打扰新登录。"""
+        from app.haier_crm import get_token_vault
+
+        vault = get_token_vault()
+        vault.put("ou_a", "session_a")
+        previous = vault.get_secret("ou_a")
+        assert vault.invalidate("ou_a", previous)
+        assert not vault.invalidate("ou_a", previous)
+        marker = vault.pending_expirations()["ou_a"]
+        vault.put("ou_a", "session_a")
+        assert not vault.claim_expiration("ou_a", marker)
+        assert not vault.invalidate("ou_a", previous)
+        assert vault.get_secret("ou_a") is not None
+        assert vault.revoke("ou_a")
+        assert not vault.pending_expirations()
 
 
 class TestZeroDiskPersistenceAudit:
@@ -520,7 +534,7 @@ class TestZeroDiskPersistenceAudit:
         configured_csecret = env_entries.get("HAIER_IAM_CLIENT_SECRET", "")
         assert len(configured_cid) >= 16 and not configured_cid.startswith("<")
         assert len(configured_csecret) >= 16 and not configured_csecret.startswith("<")
-        assert env_entries.get("HAIER_AUTH_MODE") == "sso"
+        assert "HAIER_AUTH_MODE=" not in example_text and "HAIER_SSO_TOKEN_EXCHANGE_URL=" not in example_text
         pub_base = env_entries.get("HAIER_AUTH_PUBLIC_BASE_URL", "auto")
         assert pub_base == "auto" or (
             pub_base.startswith(("http://", "https://")) and "127.0.0.1" not in pub_base and "localhost" not in pub_base

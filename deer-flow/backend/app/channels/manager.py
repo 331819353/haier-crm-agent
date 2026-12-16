@@ -2324,6 +2324,9 @@ class ChannelManager:
             run_context_identity["user_id"] = run_user_id
         if msg.user_id:
             run_context_identity["channel_user_id"] = msg.user_id
+        if msg.channel_name == "feishu" and msg.thread_ts:
+            # 同一人可以在多个群同时提问。只在本次运行上下文传递原消息编号，供认证失效时定位原问题。
+            run_context_identity["channel_message_id"] = msg.thread_ts
 
         run_context = _merge_dicts(
             DEFAULT_RUN_CONTEXT,

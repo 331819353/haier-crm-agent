@@ -49,9 +49,8 @@ from app.haier_crm.live_log import (
     resolve_active_haier_thread_id,
     sanitize_live_log_message,
 )
-from app.haier_crm.provider import get_token_provider
 from app.haier_crm.secret import SecretToken, redact_sensitive_text
-from app.haier_crm.vault import get_token_vault, resolve_active_feishu_open_id
+from app.haier_crm.vault import get_token_vault, resolve_feishu_request
 from deerflow.mcp.headers import apply_header_overrides, illegal_header_value_reason
 from deerflow.tools.types import Runtime
 
@@ -228,11 +227,17 @@ class HaierMCPAuthError(RuntimeError):
 class _PerCallBearerAuth(httpx.Auth):
     """按单次 HTTP 请求注入 ``Authorization: Bearer <token>``，不缓存也不记录任何凭证。"""
 
-    def __init__(self, secret: SecretToken) -> None:
+    def __init__(self, open_id: str, secret: SecretToken, message_id: str | None = None) -> None:
+        """保留本次请求的身份，用于在收到 HTTP 401 时及时撤销对应的登录。"""
+        self._open_id = open_id
+        self._message_id = message_id
         self._secret = secret
         self.last_status_code: int | None = None
 
     def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        """每次发送前重查有效期与会话身份，避免排队或多步握手期间已过期的凭证离开网关。"""
+        if get_token_vault().get_secret(self._open_id, message_id=self._message_id) is not self._secret:
+            raise HaierMCPAuthError(401, _missing_token_message(self._open_id), open_id=self._open_id)
         header_val = self._secret.as_bearer_header()
         reason = illegal_header_value_reason(header_val)
         if reason is not None:
@@ -240,6 +245,9 @@ class _PerCallBearerAuth(httpx.Auth):
         request.headers["Authorization"] = header_val
         response = yield request
         self.last_status_code = response.status_code
+        # 不等待 MCP 流关闭或超时。外层异常处理再次收到同一 401 时会按凭证身份去重。
+        if response.status_code == 401:
+            get_token_vault().invalidate(self._open_id, self._secret, self._message_id)
 
 
 # 当前协程作用域内的单次 MCP 调用鉴权器 ContextVar：
@@ -310,23 +318,25 @@ def _classify_mcp_tool_error_status(call_result: Any) -> int | None:
     """识别线上 ``opportunity-mcp-server`` 在 HTTP 200 下通过 ``CallToolResult(isError=True)`` 返回的鉴权错误。"""
     if not getattr(call_result, "isError", False):
         return None
-    combined = "\n".join(_extract_result_text_parts(call_result))
-    if not combined:
-        return None
-    for chunk in _extract_result_text_parts(call_result):
+    parts = _extract_result_text_parts(call_result)
+    # MCP 可以同时返回说明文本和结构化错误，此时优先采用明确的错误码。
+    errors = [getattr(call_result, "structuredContent", None)]
+    for chunk in parts:
         if chunk.startswith("{"):
             try:
-                parsed = json.loads(chunk)
-            except Exception:
-                parsed = None
-            if isinstance(parsed, dict):
-                err_code = str(parsed.get("code") or "").strip().upper()
-                if err_code in {"UNAUTHORIZED", "UNAUTHENTICATED", "401", "TOKEN_EXPIRED", "INVALID_TOKEN"}:
-                    return 401
-                if err_code in {"FORBIDDEN", "PERMISSION_DENIED", "ACCESS_DENIED", "403"}:
-                    return 403
+                errors.append(json.loads(chunk))
+            except ValueError:
+                continue
+    for error in errors:
+        if isinstance(error, dict):
+            code = str(error.get("code") or "").strip().upper()
+            if code in {"UNAUTHORIZED", "UNAUTHENTICATED", "401", "TOKEN_EXPIRED", "INVALID_TOKEN"}:
+                return 401
+            if code in {"FORBIDDEN", "PERMISSION_DENIED", "ACCESS_DENIED", "403"}:
+                return 403
+    combined = "\n".join(parts)
     upper = combined.upper()
-    if '"CODE":"UNAUTHORIZED"' in upper or "UNAUTHORIZED" in upper or "TOKEN 无效" in upper or "TOKEN无效" in upper:
+    if any(marker in upper for marker in ("UNAUTHORIZED", "TOKEN_EXPIRED", "INVALID_TOKEN", "TOKEN 无效", "TOKEN无效", "TOKEN已过期", "TOKEN 已过期")):
         return 401
     if '"CODE":"FORBIDDEN"' in upper or "PERMISSION_DENIED" in upper:
         return 403
@@ -337,7 +347,7 @@ def _missing_token_message(open_id: str | None) -> str:
     user_hint = f"（当前用户 `{open_id}`）" if open_id else ""
     return (
         f"🔐 **需要海尔政企 CRM 单点登录授权**{user_hint}：当前内存中未找到有效的海尔单点登录凭证。"
-        "请点击飞书会话中的「🔐 点击进行海尔认证」（仅本人可见）或发送 `/auth` 安全注入凭证后再执行商机查询。"
+        "请点击飞书会话中的「🔐 点击进行海尔认证」（仅本人可见）或发送 `/auth` 完成海尔认证后再执行商机查询。"
         "根据《战略用户商机智能分析》合规要求，在获取政企CRM-MCP内部数据前**严禁编造任何商机台账数据**。"
     )
 
@@ -409,36 +419,16 @@ async def _borrow_mcp_http_client(auth: _PerCallBearerAuth, timeout: httpx.Timeo
         _ACTIVE_MCP_CALL_AUTH.reset(token)
 
 
-def _resolve_sender_secret(runtime: Any | None = None) -> tuple[str, SecretToken]:
-    """解析当前轮次发言人的 ``(open_id, SecretToken)``，缺失时抛出 ``HaierMCPAuthError``。"""
-    open_id = resolve_active_feishu_open_id(runtime)
+def _resolve_sender_secret(runtime: Any | None = None) -> tuple[str, SecretToken, str | None]:
+    """解析当前发言人、有效凭证及原消息编号，缺失时抛出 ``HaierMCPAuthError``。"""
+    open_id, message_id = resolve_feishu_request(runtime)
     if not open_id:
         raise HaierMCPAuthError(401, _missing_token_message(None), open_id=None)
 
-    secret = get_token_vault().get_secret(open_id)
-    if secret is None:
-        secret = get_token_provider().try_silent_exchange(open_id)
+    secret = get_token_vault().get_secret(open_id, message_id=message_id)
     if secret is None:
         raise HaierMCPAuthError(401, _missing_token_message(open_id), open_id=open_id)
-    return open_id, secret
-
-
-async def _resolve_sender_secret_async(runtime: Any | None = None) -> tuple[str, SecretToken]:
-    """异步非阻塞解析当前发言人凭证：内存命中 O(1) 直返，外部静默换票卸载至工作线程。"""
-    open_id = resolve_active_feishu_open_id(runtime)
-    if not open_id:
-        raise HaierMCPAuthError(401, _missing_token_message(None), open_id=None)
-
-    secret = get_token_vault().get_secret(open_id)
-    if secret is not None:
-        return open_id, secret
-
-    provider = get_token_provider()
-    if provider.has_silent_exchange_capability():
-        secret = await asyncio.to_thread(provider.try_silent_exchange, open_id)
-    if secret is None:
-        raise HaierMCPAuthError(401, _missing_token_message(open_id), open_id=open_id)
-    return open_id, secret
+    return open_id, secret, message_id
 
 
 def _normalize_key_lookup(name: str) -> str:
@@ -877,7 +867,7 @@ async def list_haier_crm_mcp_tools(
     """以当前发言人内存凭证连接海尔政企 CRM Streamable-HTTP MCP 并列出远端可用工具。"""
     tid = resolve_active_haier_thread_id(runtime=runtime)
     try:
-        open_id, secret = await _resolve_sender_secret_async(runtime)
+        open_id, secret, message_id = _resolve_sender_secret(runtime)
     except HaierMCPAuthError as err:
         emit_live_log(
             "mcp",
@@ -889,7 +879,7 @@ async def list_haier_crm_mcp_tools(
         return err.message
 
     url = (mcp_url or get_haier_crm_mcp_url()).strip()
-    auth = _PerCallBearerAuth(secret)
+    auth = _PerCallBearerAuth(open_id, secret, message_id)
     timeout = httpx.Timeout(30.0, read=120.0)
     t0 = time.perf_counter()
     emit_live_log("mcp", f"连接 POST {url} (initialize + tools/list)", thread_id=tid)
@@ -922,7 +912,7 @@ async def list_haier_crm_mcp_tools(
         elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
         status_code = _extract_http_status_code(exc, auth)
         if status_code == 401:
-            get_token_vault().revoke(open_id)
+            get_token_vault().invalidate(open_id, secret, message_id)
             emit_live_log("mcp", f"传输异常 POST {url} tools/list -> HTTP 401 已吊销失效凭证 ({elapsed_ms}ms)", thread_id=tid)
             err = HaierMCPAuthError(401, _unauthorized_401_message(open_id), open_id=open_id)
             if raise_on_auth_error:
@@ -971,7 +961,7 @@ async def call_haier_crm_mcp(
         if v is not None and v != "" and v != {}
     }
     try:
-        open_id, secret = await _resolve_sender_secret_async(runtime)
+        open_id, secret, message_id = _resolve_sender_secret(runtime)
     except HaierMCPAuthError as err:
         emit_live_log(
             "mcp",
@@ -984,7 +974,7 @@ async def call_haier_crm_mcp(
         return err.message
 
     url = (mcp_url or get_haier_crm_mcp_url()).strip()
-    auth = _PerCallBearerAuth(secret)
+    auth = _PerCallBearerAuth(open_id, secret, message_id)
     timeout = httpx.Timeout(30.0, read=120.0)
     t0 = time.perf_counter()
     emit_live_log("mcp", f"连接 POST {url} (initialize + tools/list)", thread_id=tid, meta=base_crm_meta)
@@ -1046,7 +1036,7 @@ async def call_haier_crm_mcp(
 
                     tool_err_status = _classify_mcp_tool_error_status(result)
                     if tool_err_status == 401:
-                        get_token_vault().revoke(open_id)
+                        get_token_vault().invalidate(open_id, secret, message_id)
                         emit_live_log(
                             "mcp",
                             f"响应 {selected_name} -> 状态=error(UNAUTHORIZED/401) 字节={raw_byte_count}B 已吊销失效凭证 ({call_ms}ms)",
@@ -1102,7 +1092,7 @@ async def call_haier_crm_mcp(
         elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
         status_code = _extract_http_status_code(exc, auth)
         if status_code == 401:
-            get_token_vault().revoke(open_id)
+            get_token_vault().invalidate(open_id, secret, message_id)
             emit_live_log(
                 "mcp",
                 f"传输异常 POST {url} -> HTTP 401 Unauthorized 已吊销失效凭证 ({elapsed_ms}ms)",
@@ -1243,14 +1233,14 @@ def build_haier_crm_interceptor() -> Callable[[Any, Any], Any]:
 
         runtime = getattr(request, "runtime", None)
         try:
-            open_id, secret = await _resolve_sender_secret_async(runtime)
+            open_id, secret, message_id = _resolve_sender_secret(runtime)
         except HaierMCPAuthError as err:
             raise ToolException(err.message) from None
 
         bearer_value = secret.as_bearer_header()
         reason = illegal_header_value_reason(bearer_value)
         if reason is not None:
-            get_token_vault().revoke(open_id)
+            get_token_vault().invalidate(open_id, secret, message_id)
             raise ToolException("海尔单点登录凭证包含非法 HTTP 头字符，已自动清除，请点击「🔐 点击进行海尔认证」或发送 `/auth` 重新授权。")
 
         updated_headers = apply_header_overrides(
@@ -1261,7 +1251,7 @@ def build_haier_crm_interceptor() -> Callable[[Any, Any], Any]:
             result = await handler(request.override(headers=updated_headers))
             tool_err_status = _classify_mcp_tool_error_status(result)
             if tool_err_status == 401:
-                get_token_vault().revoke(open_id)
+                get_token_vault().invalidate(open_id, secret, message_id)
                 raise ToolException(_unauthorized_401_message(open_id))
             if tool_err_status == 403:
                 raise ToolException(_forbidden_403_message(open_id))
@@ -1273,7 +1263,7 @@ def build_haier_crm_interceptor() -> Callable[[Any, Any], Any]:
                 raise
             status_code = _extract_http_status_code(exc, None)
             if status_code == 401:
-                get_token_vault().revoke(open_id)
+                get_token_vault().invalidate(open_id, secret, message_id)
                 raise ToolException(_unauthorized_401_message(open_id)) from None
             if status_code == 403:
                 raise ToolException(_forbidden_403_message(open_id)) from None
