@@ -23,6 +23,7 @@ import re
 import socket
 import subprocess
 import threading
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlencode, urlparse, urlunparse
 
@@ -668,8 +669,10 @@ class HaierTokenProvider:
         self,
         open_id: str,
         pending_request_id: str | None = None,
+        *,
+        on_authenticated: Callable[[], None] | None = None,
     ) -> str | None:
-        """构建飞书「🔐 点击进行海尔认证」按钮跳转链接（自动解析部署服务器 IP，拒绝回环 ``127.0.0.1``）。"""
+        """生成网关或直连 IAMA 的授权地址，两条路径都将登录成功通知绑定在一次性票据上。"""
         if not self.is_configured or not isinstance(open_id, str) or not open_id.strip():
             return None
         normalized_open_id = open_id.strip()
@@ -680,10 +683,11 @@ class HaierTokenProvider:
                 normalized_open_id,
                 pending_request_id,
                 public_base_url=public_base,
+                on_authenticated=on_authenticated,
             )
 
         effective_redirect = self.resolve_redirect_uri()
-        signed_ticket = issue_haier_auth_ticket(normalized_open_id, pending_request_id)
+        signed_ticket = issue_haier_auth_ticket(normalized_open_id, pending_request_id, on_authenticated=on_authenticated)
         if effective_redirect:
             get_auth_ticket_store().pin_redirect_uri(signed_ticket, effective_redirect)
         return self.build_iam_authorize_redirect_url(

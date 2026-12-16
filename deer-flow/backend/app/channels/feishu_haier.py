@@ -34,6 +34,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from urllib.parse import quote, urlencode, urlsplit
 
 from app.channels.commands import strip_leading_mentions
 
@@ -196,13 +197,13 @@ def haier_unregister_auth_resume_handler(expected_handler: Callable[[str, str], 
         pass
 
 
-async def haier_get_sso_authorize_url(open_id: str, pending_request_id: str | None) -> str | None:
-    """通过工作线程解析部署地址并签发海尔 IAMA 链接，避免网卡检查阻塞消息循环。"""
+async def haier_get_sso_authorize_url(open_id: str, pending_request_id: str | None, *, on_authenticated: Callable[[], None] | None = None) -> str | None:
+    """在线程中解析部署地址、签发 IAMA 链接并绑定本次卡片的登录成功通知。"""
     provider = haier_get_token_provider()
     if provider is None:
         return None
     try:
-        return await asyncio.to_thread(provider.get_sso_authorize_url, open_id, pending_request_id)
+        return await asyncio.to_thread(provider.get_sso_authorize_url, open_id, pending_request_id, on_authenticated=on_authenticated)
     except Exception as exc:
         logger.warning("[Feishu][HaierAuth] 生成海尔认证链接失败 (%s)", type(exc).__name__)
         return None
@@ -534,13 +535,38 @@ def extract_submitted_clarification_from_form(
     return ""
 
 
+def _haier_login_applink(login_url: str | None, feishu_domain: str) -> str | None:
+    """让飞书桌面端从聊天侧栏、移动端从端内网页打开登录页。
+
+    只在出卡时对完整地址编码一次，保留网关票据、IAMA 的嵌套回调地址和 #/login。
+    AppLink 域名只从两个官方地址中选择，避免将个人链接交给自定义 API 代理。
+    """
+    if not login_url:
+        return None
+    try:
+        target = urlsplit(login_url)
+        if target.scheme not in {"https", "http"} or not target.hostname or target.username is not None:
+            return None
+    except ValueError:
+        return None
+    is_lark = feishu_domain.lower().rstrip("/") == "https://open.larksuite.com"
+    host = "applink.larksuite.com" if is_lark else "applink.feishu.cn"
+    query = urlencode({"mode": "sidebar-semi", "max_width": 800, "reload": "true", "url": login_url}, quote_via=quote)
+    return f"https://{host}/client/web_url/open?{query}"
+
+
+_HAIER_LOGIN_HINT = "点击后在飞书内完成登录。链接 5 分钟内有效，超时请发送 /auth 获取新卡片。"
+
+
 def build_haier_auth_card_v2(
     *,
     pending_request_id: str | None,
     sso_authorize_url: str | None = None,
     reason: str = "missing",
+    feishu_domain: str = "https://open.feishu.cn",
 ) -> dict[str, Any]:
-    """仅在本人可见的场景展示一次性 IAMA 链接。配置缺失时提示联系管理员。"""
+    """单聊和群内临时卡使用同一端内登录入口。地址缺失或非法时不显示按钮。"""
+    applink = _haier_login_applink(sso_authorize_url, feishu_domain)
     tips = {
         "expired": "您的海尔登录已失效，请重新认证。",
         "plaintext_blocked": "请撤回聊天中的明文凭证，通过海尔统一身份认证登录。",
@@ -549,19 +575,19 @@ def build_haier_auth_card_v2(
     intro = tips.get(reason, "查询政企 CRM 台账前，请先完成海尔认证。")
     if pending_request_id:
         intro += "认证成功后将自动继续处理原问题。"
-    if sso_authorize_url:
-        intro += "\n\n链接仅本人可用，5 分钟内有效。超时请发送 /auth。"
+    if applink:
+        intro += f"\n\n{_HAIER_LOGIN_HINT}"
     else:
         intro = "海尔认证暂不可用，请联系管理员检查 IAMA 配置。"
     elements: list[dict[str, Any]] = [{"tag": "markdown", "content": intro}]
-    if sso_authorize_url:
+    if applink:
         elements.append(
             {
                 "tag": "button",
                 "name": "haier_sso_oauth_btn",
                 "type": "primary",
                 "text": {"tag": "plain_text", "content": "🔐 点击进行海尔认证"},
-                "behaviors": [{"type": "open_url", "default_url": sso_authorize_url}],
+                "behaviors": [{"type": "open_url", "default_url": applink}],
             }
         )
     return {
@@ -575,13 +601,19 @@ def build_haier_auth_card_v2(
     }
 
 
-def build_haier_exclusive_card(*, login_url: str | None = None) -> dict[str, Any]:
-    """使用飞书 1.0 独享卡。群内初始回复仅有通用按钮，核对操作人后仅向本人更新登录链接。"""
+def build_haier_exclusive_card(*, login_url: str | None = None, feishu_domain: str = "https://open.feishu.cn") -> dict[str, Any]:
+    """群内初始独享卡只含回传按钮，身份核对通过后再为提问人生成端内登录入口。"""
     button: dict[str, Any] = {"tag": "button", "type": "primary"}
-    if login_url:
+    applink = _haier_login_applink(login_url, feishu_domain)
+    if applink:
         label = "🔐 点击进行海尔认证"
-        button["url"] = login_url
-        tip = "请完成海尔认证。链接仅本人可见，5 分钟内有效。"
+        button["url"] = applink
+        tip = _HAIER_LOGIN_HINT
+    elif login_url is not None:
+        return {
+            "config": {"update_multi": False, "enable_forward": False},
+            "elements": [{"tag": "markdown", "content": "海尔认证暂不可用，请联系管理员检查 IAMA 配置。"}],
+        }
     else:
         label = "继续处理"
         button["value"] = {"action": "continue_haier_query"}
@@ -590,6 +622,25 @@ def build_haier_exclusive_card(*, login_url: str | None = None) -> dict[str, Any
     return {
         "config": {"update_multi": False, "enable_forward": False},
         "elements": [{"tag": "markdown", "content": tip}, {"tag": "action", "actions": [button]}],
+    }
+
+
+def build_haier_auth_success_card(*, exclusive_open_id: str | None = None) -> dict[str, Any]:
+    """用不含链接和凭证的回执替换登录按钮，独享卡只更新已核对的提问人视图。"""
+    header = {"template": "green", "title": {"tag": "plain_text", "content": "海尔认证已完成"}}
+    elements = [{"tag": "markdown", "content": "您可以在当前会话继续提问。"}]
+    if exclusive_open_id:
+        return {
+            "open_ids": [exclusive_open_id],
+            "config": {"update_multi": False, "enable_forward": False},
+            "header": header,
+            "elements": elements,
+        }
+    return {
+        "schema": "2.0",
+        "config": {"update_multi": True, "enable_forward": False},
+        "header": header,
+        "body": {"elements": elements},
     }
 
 
@@ -700,7 +751,7 @@ def build_plaintext_token_warning_card() -> str:
                     "content": (
                         "1. **已即时阻断**：该消息已在网关内存层直接丢弃，**未写入任何日志、数据库或大模型上下文**，也不会被采纳为有效登录态。\n"
                         "2. **请立即长按撤回**：为防止凭证保留在飞书聊天记录中泄露，**请立即撤回您刚才发送的消息**。\n"
-                        "3. **安全授权方式**：系统已同步向您推送**仅您本人可见的海尔认证卡片**，请仅在认证卡片内完成授权。"
+                        "3. **安全授权方式**：请点击本人专属认证卡上的按钮，在飞书内打开的海尔统一身份认证页面完成登录。"
                     ),
                 },
             ]
@@ -2372,6 +2423,11 @@ def downgrade_card_v2_to_safe_markdown_card(
             ensure_ascii=False,
         )
 
+    # 1.0 独享卡只能在原来的可见范围内重试。转换成 2.0 共享卡会让后续的个人登录入口对全群可见。
+    config = parsed_card.get("config") if isinstance(parsed_card.get("config"), dict) else {}
+    if config.get("update_multi") is False:
+        return card_json_or_markdown
+
     orig_header = parsed_card.get("header") if isinstance(parsed_card.get("header"), dict) else {}
     raw_template = str(orig_header.get("template") or "blue")
     safe_template = raw_template if raw_template in {"blue", "wathet", "red", "orange", "green", "grey"} else "blue"
@@ -2461,6 +2517,9 @@ def downgrade_card_v2_to_safe_markdown_card(
         },
         "body": {"elements": flattened},
     }
+    # 临时卡和单聊卡的登录按钮包含一次性链接，简化布局时仍需禁止转发。
+    if config.get("enable_forward") is False:
+        safe_card["config"]["enable_forward"] = False
     return json.dumps(safe_card, ensure_ascii=False)
 
 

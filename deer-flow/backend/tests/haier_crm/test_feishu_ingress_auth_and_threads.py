@@ -67,25 +67,42 @@ def _extract_button_callback_value(btn: dict[str, Any]) -> dict[str, Any]:
 
 def _configure_iam(monkeypatch) -> None:
     """配置仅用于测试链接的海尔应用，所有换票由离线 HTTP 传输模拟。"""
+    monkeypatch.setenv("FEISHU_DOMAIN", "https://open.feishu.cn")
     monkeypatch.setenv("HAIER_IAM_HOST", "https://iama.internal.test")
     monkeypatch.setenv("HAIER_IAM_CLIENT_ID", "iam_unit_client")
     monkeypatch.setenv("HAIER_IAM_CLIENT_SECRET", "iam_unit_secret")
     monkeypatch.setenv("HAIER_AUTH_PUBLIC_BASE_URL", "https://haier-bot.internal.test")
 
 
-def _auth_url(card: dict[str, Any]) -> str:
-    """确认卡片只允许跳转海尔认证，没有表单、凭证输入框或提交回调。"""
+def _applink_target(link: str, host: str = "applink.feishu.cn") -> str:
+    """按客户端的方式解开一层 AppLink，校验外层只指定端内打开方式与唯一的登录地址。"""
+    from urllib.parse import parse_qs, urlsplit
+
+    parsed = urlsplit(link)
+    assert (parsed.scheme, parsed.netloc, parsed.path, parsed.fragment) == ("https", host, "/client/web_url/open", "")
+    params = parse_qs(parsed.query, strict_parsing=True)
+    assert params["mode"] == ["sidebar-semi"]
+    assert params["reload"] == ["true"]
+    assert params.keys() <= {"url", "mode", "max_width", "reload"}
+    (target,) = params["url"]
+    return target
+
+
+def _auth_url(card: dict[str, Any], host: str = "applink.feishu.cn") -> str:
+    """校验单聊及群内临时卡的各端入口，不允许表单、明文凭证或外部浏览器直链。"""
     assert card["schema"] == "2.0" and card["config"]["update_multi"] is True
     assert card["config"]["enable_forward"] is False
     nodes = _walk_card_elements(card)
     assert not any(n.get("tag") in {"input", "form"} or n.get("type") == "callback" for n in nodes)
     buttons = [n for n in nodes if n.get("tag") == "button"]
     assert len(buttons) == 1
-    assert buttons[0]["behaviors"][0]["type"] == "open_url"
-    return buttons[0]["behaviors"][0]["default_url"]
+    (behavior,) = buttons[0]["behaviors"]
+    assert behavior["type"] == "open_url"
+    assert all(behavior.get(key, behavior["default_url"]) == behavior["default_url"] for key in ("pc_url", "ios_url", "android_url"))
+    return _applink_target(behavior["default_url"], host)
 
 
-async def _complete_iam_login(monkeypatch, url: str, issued: str) -> None:
+async def _complete_iam_login(monkeypatch, url: str, issued: str, *, expect_resume: bool = True) -> None:
     """模拟 IAMA 返回授权码并经真实网关路由换票，确认票据只可消费一次。"""
     from urllib.parse import parse_qs, urlparse
 
@@ -112,7 +129,7 @@ async def _complete_iam_login(monkeypatch, url: str, issued: str) -> None:
             result = await client.get("/api/haier-auth/callback", params=params, headers={"Accept": "application/json"})
             assert result.status_code == 200 and issued not in result.text
             assert 0 < result.json()["ttl_seconds"] <= 90
-            assert result.json()["resumed_pending_query"] is True
+            assert result.json()["resumed_pending_query"] is expect_resume
             assert (await client.get("/api/haier-auth/callback", params=params)).status_code == 400
 
 
@@ -471,6 +488,74 @@ class TestStrictGroupMentionAndThreadPerOpportunity:
 class TestCard20AuthOpenButtonPrivacyWipeAndAutoResume:
     """验证群聊仅本人可见认证卡、[🔐 点击进行海尔认证] (open_haier_auth) 按钮、阅后即焚销毁与自动续跑。"""
 
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "http://10.0.0.8:8001/api/haier-auth/login?ticket=abc.def",
+            "https://iama.internal.test/?response_type=code&state=a%2Bb%3D&redirect_uri=https%3A%2F%2Fbot.test%2Fcb%3Fx%3D1%26y%3D2#/login",
+        ],
+    )
+    def test_login_applink_preserves_gateway_ticket_and_direct_iam_url(self, target):
+        """两种卡片均需保留网关票据或直连 IAMA 的嵌套参数与路由片段。"""
+        from app.channels.feishu_haier import build_haier_auth_card_v2, build_haier_exclusive_card, downgrade_card_v2_to_safe_markdown_card
+
+        card = build_haier_auth_card_v2(pending_request_id=None, sso_authorize_url=target)
+        assert _auth_url(card) == target
+        assert _auth_url(json.loads(downgrade_card_v2_to_safe_markdown_card(json.dumps(card)))) == target
+        exclusive = build_haier_exclusive_card()
+        assert json.loads(downgrade_card_v2_to_safe_markdown_card(json.dumps(exclusive))) == exclusive
+        button = build_haier_exclusive_card(login_url=target)["elements"][1]["actions"][0]
+        assert "multi_url" not in button and _applink_target(button["url"]) == target
+
+    @pytest.mark.parametrize("bad_url", ["javascript:alert(1)", "//example.test", "https://user@host.test", "http://[invalid"])
+    def test_invalid_login_target_has_no_clickable_fallback(self, bad_url):
+        """即使配置异常，两种卡片均不得把非法地址交给客户端打开。"""
+        from app.channels.feishu_haier import build_haier_auth_card_v2, build_haier_exclusive_card
+
+        for card in (build_haier_auth_card_v2(pending_request_id=None, sso_authorize_url=bad_url), build_haier_exclusive_card(login_url=bad_url)):
+            assert not any(n.get("tag") == "button" for n in _walk_card_elements(card))
+            assert bad_url not in json.dumps(card)
+
+    @pytest.mark.asyncio
+    async def test_manual_login_only_finishes_the_card_whose_ticket_succeeded(self, tmp_path, monkeypatch):
+        """同一人从单聊与群聊分别发起登录。取消群内登录不会更新卡片，单聊成功只替换对应入口。"""
+        from urllib.parse import parse_qs, urlsplit
+
+        from fastapi import FastAPI
+
+        from app.haier_crm import get_token_vault, haier_auth_router
+
+        _configure_iam(monkeypatch)
+        monkeypatch.setenv("FEISHU_DOMAIN", "https://open.larksuite.com")
+        async with create_feishu_harness(tmp_path, monkeypatch) as harness:
+            for chat_type in ("p2p", "group"):
+                await harness.deliver_message(
+                    make_feishu_message_event(
+                        chat_id=f"oc_{chat_type}",
+                        msg_id=f"om_{chat_type}",
+                        sender_open_id="ou_same",
+                        chat_type=chat_type,
+                        content={"text": "@_user_1 /auth" if chat_type == "group" else "/auth"},
+                        mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}] if chat_type == "group" else [],
+                    )
+                )
+            direct, group = [_auth_url(card, "applink.larksuite.com") for card in _all_sent_cards(harness.client)]
+            app = FastAPI()
+            app.include_router(haier_auth_router)
+            state = parse_qs(urlsplit(group).query)["ticket"][0]
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://haier-bot.internal.test") as client:
+                assert (await client.get(group)).status_code == 302
+                denied = await client.get("/api/haier-auth/callback", params={"state": state, "error": "access_denied"})
+                assert denied.status_code == 400
+            await harness.drain()
+            assert get_token_vault().get_secret("ou_same") is None and not harness.client.patched_messages
+            await _complete_iam_login(monkeypatch, direct, make_test_jwt(), expect_resume=False)
+            await harness.drain()
+            (receipt,) = harness.client.patched_messages
+            assert receipt["target_message_id"] == harness.client.replied_messages[0]["message_id"]
+            assert not any("/ephemeral/v1/delete" in r["uri"] for r in harness.client.raw_requests)
+            assert not harness.drain_inbound_messages()
+
     @pytest.mark.asyncio
     async def test_group_ephemeral_iam_login_wipes_card_and_autoresumes_pending_query(
         self,
@@ -548,20 +633,31 @@ class TestCard20AuthOpenButtonPrivacyWipeAndAutoResume:
 
             async def click(operator, chat_id="oc_topic", card_id=reply["message_id"]):
                 """还原卡片操作事件，允许独立检查身份、会话及消息编号。"""
-                return await harness.deliver_card_action(
-                    make_feishu_card_action_event(
-                        operator_open_id=operator, action_value=action, open_message_id=card_id, open_chat_id=chat_id,
-                    )
+                event = make_feishu_card_action_event(
+                    operator_open_id=operator,
+                    action_value=action,
+                    open_message_id=card_id,
+                    open_chat_id=chat_id,
                 )
+                event.event.token = "c-test-exclusive-update"
+                return await harness.deliver_card_action(event)
 
             for denied in (await click("ou_other"), await click("ou_origin", "oc_other"), await click("ou_origin", card_id="om_other")):
                 assert getattr(denied, "card", None) is None
             accepted = await click("ou_origin")
             private = accepted.card.data
             assert private["config"]["update_multi"] is False
-            login_url = private["elements"][1]["actions"][0]["url"]
+            login_url = _applink_target(private["elements"][1]["actions"][0]["url"])
+            assert "c-test-exclusive-update" not in json.dumps(private)
             assert not harness.client.created_messages and not harness.client.patched_messages
             await _complete_iam_login(monkeypatch, login_url, make_test_jwt())
+            await harness.drain()
+            updates = [r["body"] for r in harness.client.raw_requests if r["uri"] == "/open-apis/interactive/v1/card/update"]
+            assert len(updates) == 1 and updates[0]["token"] == "c-test-exclusive-update"
+            receipt = updates[0]["card"]
+            assert receipt["open_ids"] == ["ou_origin"] and receipt["config"]["update_multi"] is False
+            assert not any(n.get("tag") == "button" for n in _walk_card_elements(receipt))
+            assert not any(m["target_message_id"] == reply["message_id"] for m in harness.client.patched_messages)
             assert get_token_vault().get_secret("ou_other") is None
             resumed = harness.drain_inbound_messages()
             assert len(resumed) == 1 and resumed[0].user_id == "ou_origin"
@@ -635,6 +731,10 @@ class TestCard20AuthOpenButtonPrivacyWipeAndAutoResume:
             assert get_token_vault().get_secret("ou_p2p_am") is None
             assert not harness.drain_inbound_messages()
             await _complete_iam_login(monkeypatch, url, make_test_jwt())
+            await harness.drain()
+            receipts = [m for m in harness.client.patched_messages if m["target_message_id"] == reply["message_id"]]
+            assert len(receipts) == 1
+            assert not any(n.get("tag") == "button" for n in _walk_card_elements(receipts[0]["content"]))
             resumed = harness.drain_inbound_messages()
             assert len(resumed) == 1
             assert "SJ20267700" in resumed[0].text
@@ -745,6 +845,12 @@ class TestCard20AuthOpenButtonPrivacyWipeAndAutoResume:
                 assert harness.client.replied_messages[-1]["target_message_id"] == "om_idle"
             claims = verify_haier_auth_ticket(_auth_url(cards[0]).split("ticket=")[1])
             assert claims.open_id == "ou_idle" and not claims.pending_request_id
+            await _complete_iam_login(monkeypatch, _auth_url(cards[0]), make_test_jwt(), expect_resume=False)
+            await harness.drain()
+            if chat_type == "group":
+                assert len([r for r in harness.client.raw_requests if "/ephemeral/v1/delete" in r["uri"]]) == 1
+            else:
+                assert harness.client.patched_messages[-1]["target_message_id"] == harness.client.replied_messages[-1]["message_id"]
             assert not harness.drain_inbound_messages()
 
     @pytest.mark.asyncio
@@ -1089,6 +1195,7 @@ class TestHaierIAMNativeIntegration:
             monkeypatch.setenv("HAIER_IAM_CLIENT_ID", synthetic_cid)
             monkeypatch.setenv("HAIER_IAM_CLIENT_SECRET", synthetic_secret)
             monkeypatch.setenv("HAIER_AUTH_PUBLIC_BASE_URL", "https://haier-gateway.internal.test")
+            monkeypatch.setenv("FEISHU_DOMAIN", "https://open.feishu.cn")
 
             async with create_feishu_harness(tmp_path, monkeypatch, bot_open_id="ou_haier_bot") as harness:
                 # 1. 未认证用户在飞书群发起查询 -> 挂起查询并下发包含 [🔐 点击进行海尔认证] 按钮的仅本人可见卡片
@@ -1115,7 +1222,7 @@ class TestHaierIAMNativeIntegration:
                     and n.get("behaviors")
                 ]
                 assert url_buttons, f"配置 HAIER_IAM_* 后卡片必须提供 [🔐 点击进行海尔认证] 按钮: {card_obj}"
-                login_url = url_buttons[0]["behaviors"][0]["default_url"]
+                login_url = _auth_url(card_obj)
                 parsed_login = urlparse(login_url)
                 assert parsed_login.path == "/api/haier-auth/login"
                 ticket = parse_qs(parsed_login.query)["ticket"][0]
@@ -1285,10 +1392,16 @@ class TestCommandsButtonsAndHighRiskReportCards:
                     content={"text": "/auth"},
                 )
             )
-            assert _auth_url(_all_sent_cards(harness.client)[0])
+            url = _auth_url(_all_sent_cards(harness.client)[0])
 
             # 2. 登录后执行 /status（严禁回显任何凭证字符，且无冗余按钮）
-            vault.put("ou_cmd_user", secret_jwt)
+            await _complete_iam_login(monkeypatch, url, secret_jwt, expect_resume=False)
+            await harness.drain()
+            (receipt,) = harness.client.patched_messages
+            assert receipt["target_message_id"] == harness.client.replied_messages[0]["message_id"]
+            assert receipt["content"]["header"]["template"] == "green"
+            assert not any(term in receipt["content_raw"] for term in ("button", "ticket", "http", secret_jwt))
+            assert not harness.drain_inbound_messages()
             before_replies = len(harness.client.replied_messages) + len(harness.client.created_messages)
             await harness.deliver_message(
                 make_feishu_message_event(

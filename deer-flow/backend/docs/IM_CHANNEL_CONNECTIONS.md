@@ -433,6 +433,22 @@ their existing routing. Upgrade all Gateway workers together. If a previously
 mixed deployment switches off channel connections, clear its old Feishu topic
 aliases before reopening legacy routing.
 
+## Haier CRM sign-in from Feishu
+
+The personal sign-in button uses a [Feishu AppLink](https://open.feishu.cn/document/feishu-cards/configuring-card-interactions)
+to open IAMA in the desktop chat sidebar or mobile web view. The card builder
+encodes the complete login URL as one parameter. Keep the gateway callback URL
+registered with IAMA. After upgrading the gateway, request a new card with
+`/auth` because existing buttons retain their original URLs.
+
+After a successful code exchange, the gateway replaces the direct chat button
+with a receipt or removes the group’s temporary card. For an exclusive card,
+the gateway uses the [delayed update API](https://open.feishu.cn/document/server-docs/im-v1/message-card/delay-update-message-card)
+with the original callback token and the verified sender’s Open ID. The
+completion handler lives only in the process holding the one-time ticket.
+Card updates run independently of pending queries, so a failed update does
+not prevent the original query from resuming.
+
 ## Connect Flow
 
 In **Settings → Channels**, **Add connection** starts a new binding even if

@@ -19,9 +19,12 @@ gate raises ``BlockingError`` from the thread-join lock wait.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 
+import lark_oapi as lark
 import pytest
+import requests
 
 from app.channels.base import ChannelStopTimeout
 from app.channels.dingtalk import DingTalkChannel
@@ -32,6 +35,47 @@ from app.channels.slack import SlackChannel
 from app.channels.telegram import TelegramChannel
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture
+def feishu_receipt_channel() -> FeishuChannel:
+    """在同步准备阶段加载网关认证模块和 SDK，使检测覆盖卡片请求及通道关闭。"""
+    channel = FeishuChannel(MessageBus(), {})
+    channel._lark = lark
+    channel._api_client = lark.Client.builder().app_id("cli_offline_receipt").app_secret("offline").build()
+    return channel
+
+
+async def test_feishu_stop_releases_exclusive_card_update_worker(monkeypatch, feishu_receipt_channel) -> None:
+    """通过 SDK 实际构造独享卡更新请求，验证网络操作在工作线程执行，停止时释放线程池。"""
+    channel = feishu_receipt_channel
+    deliveries = []
+
+    def capture_request(_session, request, **kwargs):
+        """只在传输层替代鉴权和更新响应，保留 SDK 的请求序列化与返回值解析。"""
+        if request.url.endswith("/auth/v3/tenant_access_token/internal"):
+            result = {"code": 0, "tenant_access_token": "offline", "expire": 7200}
+        else:
+            deliveries.append((threading.get_ident(), request.url, json.loads(request.body)))
+            result = {"code": 0}
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["Content-Type"] = "application/json"
+        response._content = json.dumps(result).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "send", capture_request)
+    try:
+        await channel._finish_haier_exclusive_card("ou_reader", "c-offline")
+        (delivery,) = deliveries
+        worker, url, body = delivery
+        assert worker != threading.get_ident()
+        assert url.endswith("/interactive/v1/card/update")
+        assert body["token"] == "c-offline" and body["card"]["open_ids"] == ["ou_reader"]
+        assert channel._feishu_api_executor is not None
+    finally:
+        await channel.stop()
+    assert channel._feishu_api_executor is None
 
 
 async def test_slack_stop_closes_real_socket_mode_client_off_loop() -> None:

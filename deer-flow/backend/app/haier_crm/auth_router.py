@@ -23,7 +23,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
@@ -74,6 +74,8 @@ class AuthTicketClaims:
     nonce: str
     expires_at: float
     pinned_redirect_uri: str = ""
+    # 仅随本进程的票据保存，不进入签名载荷、URL 或日志。即使没有挂起问题也能更新发起登录的那张卡。
+    on_authenticated: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
 class HaierAuthTicketStore:
@@ -103,8 +105,9 @@ class HaierAuthTicketStore:
         *,
         ttl_seconds: int | float | None = None,
         pinned_redirect_uri: str = "",
+        on_authenticated: Callable[[], None] | None = None,
     ) -> str:
-        """为指定飞书 ``open_id`` 签发短期内存签名票据（默认有效期 5 分钟）。"""
+        """签发有效期默认 5 分钟的单人票据，仅在服务端绑定换票成功后的通知。"""
         if not isinstance(open_id, str) or not open_id.strip():
             raise ValueError("open_id 不能为空")
         normalized_open_id = open_id.strip()
@@ -122,6 +125,7 @@ class HaierAuthTicketStore:
             nonce=nonce,
             expires_at=expires_at,
             pinned_redirect_uri=pinned_redirect_uri.strip() if isinstance(pinned_redirect_uri, str) else "",
+            on_authenticated=on_authenticated,
         )
 
         with self._lock:
@@ -239,6 +243,7 @@ def issue_haier_auth_ticket(
     *,
     ttl_seconds: int | float | None = None,
     pinned_redirect_uri: str = "",
+    on_authenticated: Callable[[], None] | None = None,
 ) -> str:
     """签发绑定 ``open_id`` 的短期内存签名认证票据。"""
     return get_auth_ticket_store().issue_ticket(
@@ -246,6 +251,7 @@ def issue_haier_auth_ticket(
         pending_request_id,
         ttl_seconds=ttl_seconds,
         pinned_redirect_uri=pinned_redirect_uri,
+        on_authenticated=on_authenticated,
     )
 
 
@@ -272,6 +278,7 @@ def build_haier_auth_login_url(
     pending_request_id: str | None = None,
     *,
     public_base_url: str | None = None,
+    on_authenticated: Callable[[], None] | None = None,
 ) -> str | None:
     """构建飞书「🔐 点击进行海尔认证」专属单人认证页面链接（自动将环境变量中的回环地址升级为部署服务 IP）。"""
     if not isinstance(open_id, str) or not open_id.strip():
@@ -281,7 +288,7 @@ def build_haier_auth_login_url(
     base_url = resolve_public_base_url(public_base_url, default_auto=False)
     if not base_url:
         return None
-    ticket = issue_haier_auth_ticket(open_id.strip(), pending_request_id)
+    ticket = issue_haier_auth_ticket(open_id.strip(), pending_request_id, on_authenticated=on_authenticated)
     query = urlencode({"ticket": ticket})
     return f"{base_url.rstrip('/')}/api/haier-auth/login?{query}"
 
@@ -571,14 +578,19 @@ async def haier_auth_oauth_callback(
             status_code=502,
         )
 
+    # 票据已单次消费，且 IAMA 换票成功。通知只调度界面更新，失败不能阻止原问题续跑。
+    if claims.on_authenticated is not None:
+        try:
+            claims.on_authenticated()
+        except Exception as exc:
+            logger.warning("海尔认证成功后调度登录卡更新失败 (%s)", type(exc).__name__)
+
     status_info = get_token_vault().get_status(claims.open_id)
     ttl_seconds = int(status_info.get("remaining_seconds") or 0)
     duration_label = _format_ttl_duration_zh(ttl_seconds)
     resumed = await _notify_resume_handler(claims.open_id, claims.pending_request_id)
-    success_text = (
-        f"海尔企业统一身份认证成功！登录状态仅保存在运行内存中（有效时长约 {duration_label}，仅您本人可用）。"
-        + ("系统已自动恢复您的商机分析任务，请关闭本窗口返回飞书查看报告。" if resumed else "请关闭本窗口返回飞书会话继续发起商机分析。")
-    )
+    next_step = "已继续处理原问题。可关闭此页面，在原会话查看结果。" if resumed else "可关闭此页面，在原会话继续提问。"
+    success_text = f"本次登录约 {duration_label} 内有效，仅限本人使用。{next_step}"
 
     if _wants_json(request):
         return JSONResponse(

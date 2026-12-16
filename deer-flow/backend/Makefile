@@ -31,6 +31,7 @@ test-feishu:
 		tests/test_channels.py::TestFeishuChannel tests/test_channels.py::TestFeishuCardSuccessChecks \
 		tests/test_channels.py::TestFeishuSendFileSuccessChecks tests/test_channels.py::TestFeishuSendRetry \
 		tests/blocking_io/test_feishu_receive_file.py tests/blocking_io/test_channel_outbound_files.py::test_feishu_outbound_uploads_do_not_block_event_loop \
+		tests/blocking_io/test_channel_stop_offloop.py::test_feishu_stop_releases_exclusive_card_update_worker \
 		tests/test_persistence_engine_postgres_config.py tests/test_agent_assembly_descriptor.py \
 		tests/test_agent_storage_backend.py::test_agent_postgres_connection_timeout_respects_operator_settings \
 		tests/test_custom_agent.py tests/test_lead_agent_model_resolution.py \
