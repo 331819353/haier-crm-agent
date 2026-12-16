@@ -1707,9 +1707,15 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
             assert template[key] == ""
         deployment = yaml.safe_load((REPO_ROOT / "compose.yaml").read_text(encoding="utf-8"))
         dev = yaml.safe_load((REPO_ROOT / "compose.dev.yaml").read_text(encoding="utf-8"))
+        # 只检查模板声明和解析后的变量引用，忽略注释，允许各环境在自己的 .env 中选择实际服务。
+        config = yaml.safe_load((DEERFLOW_ROOT / "config.yaml").read_text(encoding="utf-8"))
+        names = set(template)
+        names.update(re.findall(r"\$\{?([A-Za-z_]\w*)", json.dumps([config, deployment, dev])))
         for manifest in (deployment, dev):
             assert set(manifest["services"]) == {"gateway"}
             assert not manifest["services"]["gateway"].get("depends_on")
+            names.update(manifest["services"]["gateway"].get("environment", {}))
+        assert not {name for name in names if "mock" in name.casefold().split("_")}
         assert "networks" not in deployment
         assert deployment["services"]["gateway"]["network_mode"] == "${PODMAN_NETWORK:-bridge}"
         assert set(deployment["volumes"]) == {"runtime"}
