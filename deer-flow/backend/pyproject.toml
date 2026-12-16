@@ -99,7 +99,9 @@ markers = [
 ]
 
 [tool.uv]
-index-url = "https://pypi.org/simple"
+# 国内网络无法直连 pypi.org（元数据与下载均超时），默认走阿里云 PyPI 镜像。
+# 如需改回官方源，修改此地址后重新执行 `uv lock`。
+index-url = "https://mirrors.aliyun.com/pypi/simple"
 default-groups = ["dev", "extensions"]
 # langgraph-sdk 0.4.2 (pulled in by langgraph 1.2.9 for DeltaChannel) pins
 # `websockets<16,>=14`, silently downgrading websockets 16.0 -> 15.0.1. The
