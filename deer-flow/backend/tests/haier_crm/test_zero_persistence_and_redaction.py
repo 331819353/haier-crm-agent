@@ -474,7 +474,6 @@ class TestZeroDiskPersistenceAudit:
 
         # 校验核心配置文件与技能资产包中绝无硬编码真实 JWT
         critical_config_paths = [
-            REPO_ROOT / "skills" / "strategic-opportunity-analysis" / "assets" / "mcp-config.json",
             REPO_ROOT / "deer-flow" / "skills" / "public" / "strategic-opportunity-analysis" / "assets" / "mcp-config.json",
             REPO_ROOT / "deer-flow" / "config.yaml",
             REPO_ROOT / "deer-flow" / "extensions_config.json",

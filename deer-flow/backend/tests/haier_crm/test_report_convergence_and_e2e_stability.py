@@ -641,6 +641,25 @@ class TestReportConvergenceAndE2EStability:
         assert live_api_key not in joined_live_logs
         assert elapsed_sec < 180.0
 
+    def test_customer_page_compaction_keeps_counts_pagination_and_order(self):
+        """客户档案超长时保留分页口径、母子公司分布与原始顺序，零值与缺失值保持可区分。"""
+        from types import SimpleNamespace
+
+        from app.haier_crm import compact_oversized_mcp_body
+
+        rows = [{"CUS_NAME": f"客户{i}", "CUS_TYPE": "子公司" if i else "母公司", "OPP_COUNT": i, "FOLLOW_OPP_CODE": None} for i in range(100)]
+        page = {"table": "DM_GECRM.VW_DMGECRM_CUS_D_DTL", "totalRows": 350, "page": 2, "pageSize": 100, "hasMore": True}
+        raw = json.dumps({**page, "items": rows}, ensure_ascii=False)
+        compact = compact_oversized_mcp_body(raw, parts=[raw], call_result=SimpleNamespace(structuredContent=None), max_chars=2000)
+        assert len(compact) <= 2000
+        result = json.loads(compact)
+        assert {k: result[k] for k in page} == page
+        assert result["pageSummary"]["CUS_TYPE"] == {"母公司": 1, "子公司": 99}
+        shown = len(result["items"])
+        assert 0 < shown < len(rows)
+        assert result["pageSummary"]["omittedRows"] == len(rows) - shown
+        assert result["items"] == rows[:shown]
+
     def test_oversized_crm_mcp_records_lossless_statistical_aggregation_and_detail_cap(self):
         """证明超大政企CRM-MCP返回（例如集团客户 200 条商机台账 >90KB）自动产出 100% 精确的全量聚合统计并将输出严格控制在安全字符预算内。"""
         from types import SimpleNamespace
@@ -1691,6 +1710,10 @@ class TestCrossSessionMemoryIsolationAndProactiveClarification:
             "华为",
             "查询商机 SJ20260088",
             "91370000729248862X",
+            "查询科技通讯行业跟进中商机至少5个的战略用户",
+            "有哪些战略客户的最新签约日期在2026年10月",
+            "查询战略客户清单",
+            "查询医疗行业战略客户明细",
         ):
             reason_ok, _ = detect_new_session_clarification_need([HumanMessage(id="u_clear", content=clear_prompt)])
             assert reason_ok is None, f"明确主体提问不应触发强制澄清提示: {clear_prompt!r}"

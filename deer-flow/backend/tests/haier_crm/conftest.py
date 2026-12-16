@@ -22,7 +22,7 @@ from urllib.parse import quote
 
 import pytest
 
-# strategic-opportunity-analysis/SKILL.md 第 2.1 节规定的 10 个核心商机字段
+# 保留旧版 query_opportunity 夹具的字段，验证兼容性。线上两个明细工具的字段由 tools/list 声明。
 HAIER_CRM_REQUIRED_10_FIELDS: tuple[str, ...] = (
     "商机ID",
     "商机名称",
@@ -267,7 +267,7 @@ class MockHaierMCPServer:
             self.forbidden_403_tokens.add(raw_token)
 
     def build_opportunities_for(self, caller_user: str, args: dict[str, Any]) -> list[dict[str, Any]]:
-        """构造完整包含 SKILL.md 全部 10 项标准字段的海尔政企 CRM 商机台账记录。"""
+        """为旧版 query_opportunity 接口构造带查询条件和授权人标识的商机记录。"""
         opp_id = str(args.get("opportunity_id") or args.get("id") or "SJ2026098812")
         credit_code = str(args.get("credit_code") or "91370000863000102A")
         customer_name = str(args.get("customer_name") or args.get("username") or "山东重工集团有限公司")

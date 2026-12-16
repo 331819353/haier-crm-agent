@@ -196,6 +196,71 @@ class FakeMCPToolCallRequest:
 class TestWireLevelStreamableHTTPMCPAndIsolation:
     """基于本地真实 TCP Streamable-HTTP MCP 服务端验证零静态凭证启动、10 字段返回与多用户隔离。"""
 
+    @pytest.mark.asyncio
+    async def test_customer_and_opportunity_filters_reach_the_correct_remote_tool(self, monkeypatch):
+        """仅替换 HTTP 传输，验证两个只读工具的参数、空页以及不支持的筛选不会变成无条件查询。"""
+        from app.haier_crm import get_token_vault, mcp_bridge
+
+        customer = "query_strategic_customer_details"
+        opportunity = "query_opportunity_details"
+        schemas = {
+            customer: ("CUS_NAME", "CUS_UNIFORM_CREDIT", "CUS_TYPE", "LATEST_SIGNING_DATEStart", "FOLLOW_OPP_CODEMin", "OPP_COUNTMax"),
+            opportunity: ("USER_NAME", "STAGE_NAME", "publishDateStart"),
+        }
+        calls = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            """在 SDK 下方应答无状态 JSON-RPC 握手，记录真正发送的工具名和原始参数类型。"""
+            rpc = json.loads(request.content)
+            if rpc["method"] == "notifications/initialized":
+                return httpx.Response(202)
+            if rpc["method"] == "initialize":
+                result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "crm", "version": "1"}}
+            elif rpc["method"] == "tools/list":
+                result = {"tools": []}
+                for name, fields in schemas.items():
+                    properties = dict.fromkeys((*fields, "page", "pageSize"), {})
+                    schema = {"type": "object", "properties": properties, "additionalProperties": False}
+                    result["tools"].append({"name": name, "inputSchema": schema})
+            else:
+                assert rpc["method"] == "tools/call"
+                calls.append(rpc["params"])
+                result = {"content": [], "structuredContent": {"totalRows": 0, "items": [], "hasMore": False}}
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": result})
+
+        async def query(**inputs: Any) -> str:
+            """从模型实际调用的入口发送请求，保留当前飞书发言人上下文。"""
+            return await _invoke_tool_for_user(mcp_bridge.opportunity_mcp_query_tool, inputs, open_id="ou_filters")
+
+        monkeypatch.setenv("HAIER_CRM_MCP_URL", "https://crm.invalid/mcp")
+        get_token_vault().put("ou_filters", make_test_jwt())
+        mcp_bridge.set_haier_mcp_shared_pool_transport(httpx.MockTransport(respond))
+        try:
+            filters = {"CUS_TYPE": "子公司", "LATEST_SIGNING_DATEStart": "2026-10-01", "FOLLOW_OPP_CODEMin": 5, "page": 1, "pageSize": 20}
+            output = await query(tool_name=customer, customer_name="甲公司", arguments=filters)
+            assert json.loads(output.split("\n", 1)[1]) == {"totalRows": 0, "items": [], "hasMore": False}
+            await query(credit_code="91370000729248862X", arguments={"opp_countmax": 0})
+            await query(tool_name=opportunity, customer_name="甲公司", arguments={"STAGE_NAME": "赢单"})
+            await query(customer_name="乙公司")
+            assert [(call["name"], call["arguments"]) for call in calls] == [
+                (customer, {**filters, "CUS_NAME": "甲公司"}),
+                (customer, {"CUS_UNIFORM_CREDIT": "91370000729248862X", "OPP_COUNTMax": 0}),
+                (opportunity, {"USER_NAME": "甲公司", "STAGE_NAME": "赢单"}),
+                (opportunity, {"USER_NAME": "乙公司"}),
+            ]
+
+            # 字段拼错、跨工具混传或仅提供不支持的商机 ID 时，不得丢弃条件继续拉取全表。
+            sent = len(calls)
+            for invalid in (
+                {"tool_name": customer, "arguments": {"OPP_COUTMin": 1}},
+                {"tool_name": customer, "arguments": {"STAGE_NAME": "赢单"}},
+                {"tool_name": opportunity, "opportunity_id": "SJ20260088"},
+            ):
+                error = await query(**invalid)
+                assert "参数错误" in error and len(calls) == sent
+        finally:
+            mcp_bridge.set_haier_mcp_shared_pool_transport(None)
+
     @pytest.mark.integration
     @pytest.mark.asyncio
     async def test_works_without_static_startup_token_and_returns_all_10_haier_fields(
@@ -228,7 +293,7 @@ class TestWireLevelStreamableHTTPMCPAndIsolation:
             thread_id="thread_opp_sj2026098812",
         )
 
-        # 3. 校验 SKILL.md 要求的全部 10 个海尔 CRM 标准字段完整返回
+        # 3. 旧版 query_opportunity 的 10 个字段仍须完整透传
         for required_field in HAIER_CRM_REQUIRED_10_FIELDS:
             assert required_field in raw_output, f"缺少海尔政企 CRM 必填字段 '{required_field}': {raw_output}"
 

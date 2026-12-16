@@ -8,8 +8,7 @@
    全程零磁盘、零数据库、零 Checkpoint、零日志落盘。
 2. **零启动静态 Token 按需发现与海尔线上 Schema 自适应**：通过 ``streamable_http_client``
    与 ``mcp.ClientSession`` 按需连接，自动适配线上 ``opportunity-mcp-server`` 的
-   ``query_opportunity_details``（严格 ``additionalProperties: false`` 与大写字段名 ``USER_NAME`` /
-   ``GROUP_NAME`` 等）及通用商机查询 Schema。
+   ``query_opportunity_details`` 和 ``query_strategic_customer_details``，并兼容旧版商机查询 Schema。
 3. **HTTP 层与 MCP 业务层双重 401 / 403 精准熔断**：
    - HTTP ``401`` 或 MCP 工具返回 ``isError=True`` 且 ``code="UNAUTHORIZED"``：立即自动销毁该用户内存中
      已失效的 Token，并提示点击「🔐 点击进行海尔认证」或发送 ``/auth`` 重新认证。
@@ -59,10 +58,14 @@ logger = logging.getLogger(__name__)
 DEFAULT_HAIER_CRM_MCP_URL = "https://pregecrm.haier.net/crm-mcp-server/mcp"
 DEFAULT_HAIER_MCP_SERVER_NAMES = frozenset({"opportunity", "haier-crm", "haier_crm"})
 DEFAULT_HAIER_MCP_MAX_RESULT_CHARS = 18_000
+CUSTOMER_DETAILS_TOOL = "query_strategic_customer_details"
+OPPORTUNITY_DETAILS_TOOL = "query_opportunity_details"
+_DETAIL_TOOLS = frozenset({CUSTOMER_DETAILS_TOOL, OPPORTUNITY_DETAILS_TOOL})
 
 _AMOUNT_NUMBER_RE = re.compile(r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?")
 _INACTIVE_STAGE_KEYWORDS = ("丢单", "关闭", "终止", "取消", "废标", "战败", "作废", "closed", "lost")
 
+# 旧版 query_opportunity 的导出字段仅供兼容。两个明细工具按各自的远端 Schema 查询。
 HAIER_CRM_EXPECTED_FIELDS: tuple[str, ...] = (
     "商机ID",
     "商机名称",
@@ -76,7 +79,7 @@ HAIER_CRM_EXPECTED_FIELDS: tuple[str, ...] = (
     "商机金额",
 )
 
-# 远端 MCP 工具参数名同义词映射表，同时兼容通用命名与海尔线上 query_opportunity_details 大写字段。
+# 按所选工具的 Schema 翻译通用参数，避免向商机明细传入客户视图专用字段。
 _PARAM_SYNONYMS: dict[str, tuple[str, ...]] = {
     "opportunity_id": (
         "opportunity_id",
@@ -90,6 +93,7 @@ _PARAM_SYNONYMS: dict[str, tuple[str, ...]] = {
     ),
     "credit_code": (
         "credit_code",
+        "CUS_UNIFORM_CREDIT",
         "unified_social_credit_code",
         "social_credit_code",
         "creditCode",
@@ -101,6 +105,7 @@ _PARAM_SYNONYMS: dict[str, tuple[str, ...]] = {
     "customer_name": (
         "customer_name",
         "USER_NAME",
+        "CUS_NAME",
         "user_name",
         "customer",
         "customerName",
@@ -111,7 +116,7 @@ _PARAM_SYNONYMS: dict[str, tuple[str, ...]] = {
         "客户名称",
         "用户名",
     ),
-    "query": ("query", "keyword", "keywords", "q", "search", "USER_NAME", "user_name"),
+    "query": ("query", "keyword", "keywords", "q", "search", "USER_NAME", "user_name", "CUS_NAME"),
 }
 
 HttpClientFactory = Callable[[httpx.Auth, httpx.Timeout], httpx.AsyncClient]
@@ -478,12 +483,14 @@ def _select_tool_and_map_args(
             lower_props = {p.lower() for p in prop_names}
             t_name = str(getattr(candidate, "name", "")).lower()
             t_desc = str(getattr(candidate, "description", "")).lower()
-            score = 0
+            # 只有名称或分页时两者都可匹配。保留旧调用默认查商机，客户查询可显式指定工具。
+            score = 1 if t_name == OPPORTUNITY_DETAILS_TOOL else 0
             for canonical_key in provided_canonical:
                 synonyms = _PARAM_SYNONYMS.get(canonical_key, (canonical_key,))
                 if any(syn in prop_names or syn.lower() in lower_props for syn in synonyms):
                     score += 10
-                if any(syn.lower() in t_name or syn.lower() in t_desc for syn in synonyms):
+                # 两个已知接口只按字段匹配，避免工具名中的 customer 改变旧调用的默认路由。
+                if t_name not in _DETAIL_TOOLS and any(syn.lower() in t_name or syn.lower() in t_desc for syn in synonyms):
                     score += 4
             for explicit_key in raw_explicit_args:
                 if explicit_key in prop_names or explicit_key.lower() in lower_props:
@@ -498,6 +505,7 @@ def _select_tool_and_map_args(
     props = schema.get("properties") if isinstance(schema, dict) else None
     prop_names = list(props.keys()) if isinstance(props, dict) else []
     strict_no_additional = isinstance(schema, dict) and schema.get("additionalProperties") is False and bool(prop_names)
+    is_detail_query = target_name in _DETAIL_TOOLS
     lower_to_actual = {p.lower(): p for p in prop_names}
     compact_to_actual = {_normalize_key_lookup(p): p for p in prop_names}
 
@@ -514,6 +522,9 @@ def _select_tool_and_map_args(
             normalized_explicit[compact_to_actual[_normalize_key_lookup(k)]] = v
         elif not strict_no_additional:
             normalized_explicit[k] = v
+        elif is_detail_query:
+            # 忽略拼错或跨工具的筛选会无意扩大数据范围，单个条件也不能静默丢失。
+            raise ValueError(f"{target_name} 不支持筛选参数 {k!r}，请核对工具和字段。")
 
     final_args: dict[str, Any] = {}
     for canonical_key, value in provided_canonical.items():
@@ -530,7 +541,7 @@ def _select_tool_and_map_args(
                 if _normalize_key_lookup(syn) in compact_to_actual:
                     matched_prop = compact_to_actual[_normalize_key_lookup(syn)]
                     break
-            if matched_prop is None and len(prop_names) == 1 and not normalized_explicit:
+            if matched_prop is None and not is_detail_query and len(prop_names) == 1 and not normalized_explicit:
                 matched_prop = prop_names[0]
 
         if matched_prop is not None:
@@ -539,6 +550,8 @@ def _select_tool_and_map_args(
                 final_args[matched_prop] = value
         elif not strict_no_additional:
             final_args[canonical_key] = value
+        elif is_detail_query:
+            raise ValueError(f"{target_name} 不支持 {canonical_key}，请核对工具或提供可用的客户名称。")
 
     final_args.update(normalized_explicit)
     return target_name, final_args
@@ -556,8 +569,8 @@ def _resolve_mcp_max_result_chars() -> int:
     return DEFAULT_HAIER_MCP_MAX_RESULT_CHARS
 
 
-def _extract_mcp_record_list(parts: list[str], call_result: Any) -> tuple[list[dict[str, Any]], int | None]:
-    """尝试从远端 MCP 返回载荷中提取完整商机字典列表与远端声明总条数（若存在）。"""
+def _extract_mcp_record_list(parts: list[str], call_result: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """从结构化或文本结果提取本页记录与分页字段，兼容旧接口的 total 和嵌套列表。"""
     candidates: list[Any] = []
     structured = getattr(call_result, "structuredContent", None)
     if structured is not None:
@@ -570,26 +583,40 @@ def _extract_mcp_record_list(parts: list[str], call_result: Any) -> tuple[list[d
             except Exception:
                 continue
 
+    page_keys = ("table", "totalRows", "page", "pageSize", "hasMore")
     for obj in candidates:
         if isinstance(obj, list) and obj and all(isinstance(item, Mapping) for item in obj):
-            return [dict(item) for item in obj], len(obj)
+            return [dict(item) for item in obj], {}
         if isinstance(obj, Mapping):
-            declared_total = obj.get("total") if isinstance(obj.get("total"), int) else None
-            for list_key in ("records", "rows", "list", "items", "opportunities"):
-                val = obj.get(list_key)
-                if isinstance(val, list) and val and all(isinstance(item, Mapping) for item in val):
-                    return [dict(item) for item in val], declared_total
-            for container_key in ("data", "result", "payload"):
-                sub = obj.get(container_key)
-                if isinstance(sub, list) and sub and all(isinstance(item, Mapping) for item in sub):
-                    return [dict(item) for item in sub], declared_total
-                if isinstance(sub, Mapping):
-                    sub_total = sub.get("total") if isinstance(sub.get("total"), int) else declared_total
-                    for list_key in ("records", "rows", "list", "items", "opportunities"):
-                        sub_list = sub.get(list_key)
-                        if isinstance(sub_list, list) and sub_list and all(isinstance(item, Mapping) for item in sub_list):
-                            return [dict(item) for item in sub_list], sub_total
-    return [], None
+            for block in (obj, obj.get("data"), obj.get("result"), obj.get("payload")):
+                if not isinstance(block, Mapping):
+                    continue
+                page = {key: block.get(key, obj.get(key)) for key in page_keys if key in block or key in obj}
+                if "totalRows" not in page and isinstance(total := block.get("total", obj.get("total")), int):
+                    page["totalRows"] = total
+                for key in ("records", "rows", "list", "items", "opportunities", "data", "result", "payload"):
+                    rows = block.get(key)
+                    if isinstance(rows, list) and rows and all(isinstance(row, Mapping) for row in rows):
+                        return [dict(row) for row in rows], page
+    return [], {}
+
+
+def _compact_customer_page(records: list[dict[str, Any]], page: dict[str, Any], max_chars: int) -> str:
+    """统计本页客户类型与状态，按服务端原顺序保留预算内完整档案，避免混算母子公司的商机数。"""
+    summary: dict[str, Any] = {"returnedRows": len(records), "omittedRows": len(records)}
+    for key in ("CUS_TYPE", "IS_SIGNED", "IS_CONTACT"):
+        summary[key] = dict(Counter(str(row[key]) if row.get(key) is not None else "未知" for row in records))
+    result: dict[str, Any] = {**page, "pageSummary": summary, "items": []}
+    # 先扣除分页和统计占用的字符，再按完整 JSON 行计费，避免截断字段或把 null 当作零。
+    remaining = max_chars - len(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    for row in records:
+        size = len(json.dumps(row, ensure_ascii=False, separators=(",", ":"))) + 1
+        if size > remaining:
+            break
+        result["items"].append(row)
+        remaining -= size
+    summary["omittedRows"] = len(records) - len(result["items"])
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
 
 def _pick_record_field(rec: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
@@ -644,14 +671,18 @@ def compact_oversized_mcp_body(
     parts: list[str],
     call_result: Any,
     max_chars: int,
+    tool_name: str | None = None,
 ) -> str:
-    """对超大政企CRM-MCP返回载荷执行「全量无损统计聚合 + 在途高价值代表明细保留」，彻底防止单次工具调用撑爆大模型上下文。"""
+    """按客户档案或商机明细分别压缩超长结果，区分本页汇总和服务端匹配总数。"""
     if len(raw_body) <= max_chars:
         return raw_body
 
-    records, declared_total = _extract_mcp_record_list(parts, call_result)
+    records, page = _extract_mcp_record_list(parts, call_result)
+    if records and (tool_name == CUSTOMER_DETAILS_TOOL or "CUS_NAME" in records[0]):
+        return _compact_customer_page(records, page, max_chars)
     if len(records) >= 2:
         total_n = len(records)
+        declared_total = page.get("totalRows")
         amount_sum = 0.0
         amount_count = 0
         raw_amount_unit_hint = ""
@@ -703,11 +734,7 @@ def compact_oversized_mcp_body(
                 owner_counts[owner_tag] += 1
 
         unit_suffix = raw_amount_unit_hint or "（按台账原登记数值口径）"
-        total_banner = (
-            f"本次返回 {total_n} 条（远端匹配总数 {declared_total} 条）"
-            if (declared_total is not None and declared_total > total_n)
-            else f"共 {total_n} 条"
-        )
+        total_banner = f"本次返回 {total_n} 条（远端匹配总数 {declared_total} 条）" if isinstance(declared_total, int) and declared_total > total_n else f"共 {total_n} 条"
         amt_line = (
             f"{amount_sum:,.2f}{unit_suffix}（含有效金额记录 {amount_count}/{total_n} 条）"
             if amount_count > 0
@@ -734,6 +761,9 @@ def compact_oversized_mcp_body(
         ]
         if owner_parts:
             summary_lines.append(f"- 主要跟进负责人分布：{'、'.join(owner_parts)}")
+        if "page" in page:
+            summary_lines[0] = f"【本页商机统计，覆盖 {total_n} 条记录】"
+            summary_lines.insert(1, f"- 分页信息：{json.dumps(page, ensure_ascii=False)}")
         summary_block = "\n".join(summary_lines)
 
         def _record_priority(rec: Mapping[str, Any]) -> tuple[int, float]:
@@ -804,6 +834,7 @@ def _format_mcp_call_result(call_result: Any, *, tool_name: str) -> str:
         parts=parts,
         call_result=call_result,
         max_chars=max_chars,
+        tool_name=tool_name,
     )
     return (
         f"【政企CRM-MCP 内部台账数据快照 | 日期：{snapshot_date} | 调用工具：{tool_name}】\n"
@@ -812,7 +843,7 @@ def _format_mcp_call_result(call_result: Any, *, tool_name: str) -> str:
 
 
 def _count_mcp_result_records(parts: list[str], call_result: Any) -> int:
-    """从 MCP ``CallToolResult`` 结构化载荷或 JSON/文本内容中统计真实返回的商机记录条数。"""
+    """统计本次实际返回的档案或商机条数，分页时只计当前页。"""
     candidates: list[Any] = []
     structured = getattr(call_result, "structuredContent", None)
     if structured is not None:
@@ -953,6 +984,7 @@ async def call_haier_crm_mcp(
         k: v
         for k, v in {
             "opportunity_id": opportunity_id,
+            "tool_name": tool_name,
             "customer_name": customer_name,
             "credit_code": credit_code,
             "query": query,
@@ -985,43 +1017,37 @@ async def call_haier_crm_mcp(
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     cached_tools = _get_cached_remote_tool_specs(url)
-                    used_schema_cache = cached_tools is not None
-                    if cached_tools is None:
-                        listed = await session.list_tools()
-                        remote_tools: list[Any] = _store_cached_remote_tool_specs(url, list(listed.tools))
-                    else:
-                        _hydrate_session_output_schemas(session, cached_tools)
-                        remote_tools = cached_tools
+                    # 优先使用已有 Schema。旧缓存无法映射新增工具或参数时，只重新发现一次。
+                    while True:
+                        if cached_tools is None:
+                            listed = await session.list_tools()
+                            remote_tools = _store_cached_remote_tool_specs(url, list(listed.tools))
+                        else:
+                            _hydrate_session_output_schemas(session, cached_tools)
+                            remote_tools = cached_tools
+                        try:
+                            selected_name, call_args = _select_tool_and_map_args(
+                                remote_tools,
+                                requested_tool_name=tool_name,
+                                opportunity_id=opportunity_id,
+                                customer_name=customer_name,
+                                credit_code=credit_code,
+                                query=query,
+                                extra_arguments=arguments,
+                            )
+                            break
+                        except ValueError as exc:
+                            if cached_tools is not None:
+                                cached_tools = None
+                                continue
+                            # 在 SDK 任务组退出前处理映射错误，避免 ExceptionGroup 掩盖具体字段名。
+                            reason = sanitize_live_log_message(str(exc), max_chars=140)
+                            emit_live_log("mcp", f"参数映射错误 -> {reason}", thread_id=tid, meta={**base_crm_meta, "is_error": True})
+                            return f"⚠️ 政企CRM-MCP 调用参数错误：{reason}"
                     handshake_ms = int(round((time.perf_counter() - t0) * 1000))
-                    try:
-                        selected_name, call_args = _select_tool_and_map_args(
-                            remote_tools,
-                            requested_tool_name=tool_name,
-                            opportunity_id=opportunity_id,
-                            customer_name=customer_name,
-                            credit_code=credit_code,
-                            query=query,
-                            extra_arguments=arguments,
-                        )
-                    except ValueError:
-                        if not used_schema_cache:
-                            raise
-                        # 若显式请求了服务端新增工具但旧缓存尚未收录，自动实时刷新一次 tools/list
-                        listed = await session.list_tools()
-                        remote_tools = _store_cached_remote_tool_specs(url, list(listed.tools))
-                        handshake_ms = int(round((time.perf_counter() - t0) * 1000))
-                        selected_name, call_args = _select_tool_and_map_args(
-                            remote_tools,
-                            requested_tool_name=tool_name,
-                            opportunity_id=opportunity_id,
-                            customer_name=customer_name,
-                            credit_code=credit_code,
-                            query=query,
-                            extra_arguments=arguments,
-                        )
                     discovered_names = [str(getattr(t, "name", "")) for t in remote_tools]
                     args_json = format_compact_tool_args(call_args, max_chars=200)
-                    call_meta = {**base_crm_meta, "arguments": dict(call_args) if isinstance(call_args, Mapping) else None}
+                    call_meta = {**base_crm_meta, "tool_name": selected_name, "arguments": call_args}
                     emit_live_log(
                         "mcp",
                         f"发现远端工具={discovered_names} ({handshake_ms}ms) -> 调用远端 {selected_name}({args_json})",
@@ -1078,14 +1104,6 @@ async def call_haier_crm_mcp(
         if raise_on_auth_error:
             raise
         return auth_err.message
-    except ValueError as val_err:
-        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
-        emit_live_log(
-            "mcp",
-            f"参数映射错误 -> {sanitize_live_log_message(val_err, max_chars=140)} ({elapsed_ms}ms)",
-            thread_id=tid,
-        )
-        return f"⚠️ 政企CRM-MCP 调用参数错误：{redact_sensitive_text(str(val_err))}"
     except BaseException as exc:
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
@@ -1128,15 +1146,15 @@ class OpportunityMcpQueryInput(BaseModel):
 
     customer_name: str | None = Field(
         default=None,
-        description="客户名称或用户名（自动映射至政企CRM-MCP 的 USER_NAME 模糊匹配参数）",
+        description="客户全称，按工具映射为客户档案 CUS_NAME 或商机 USER_NAME，均为模糊匹配",
     )
     opportunity_id: str | None = Field(
         default=None,
-        description="商机ID（按商机编号查询内部商机底数时传入）",
+        description="仅当远端工具明确声明支持商机 ID 时使用，当前两种明细查询均不支持",
     )
     credit_code: str | None = Field(
         default=None,
-        description="18位统一社会信用代码（用于聚合该战略客户名下全部在途与历史商机清单）",
+        description="按统一社会信用代码查客户档案，映射至 CUS_UNIFORM_CREDIT，命中后核对完整代码",
     )
     query: str | None = Field(
         default=None,
@@ -1144,15 +1162,18 @@ class OpportunityMcpQueryInput(BaseModel):
     )
     tool_name: str | None = Field(
         default=None,
-        description="可选：指定远端 opportunity MCP 的具体工具名（如 query_opportunity_details）；默认自动匹配",
+        description="按维度指定远端工具 query_strategic_customer_details（客户）或 query_opportunity_details（商机）",
     )
     arguments: dict[str, Any] | None = Field(
         default=None,
         description=(
-            "可选：透传给远端 query_opportunity_details 等工具的筛选参数字典，支持 USER_NAME（用户名）、"
-            "GROUP_NAME（集团母公司）、ST_PT_NAME（产业生态）、PT_NAME（产业名称）、REGION_NAME（小微名称）、"
-            "STAGE_NAME（商机阶段）、STATUS_NAME（商机状态）、publishDateStart/publishDateEnd（yyyy-MM-dd）、"
-            "page、pageSize（严禁传入任何 token 或密码）"
+            "按所选工具传筛选字典。客户支持 CUS_NAME、CUS_NAME_SHORT、CUS_UNIFORM_CREDIT、CUS_INDUSTRY_CODE、"
+            "CUS_INDUSTRY_NAME、CUS_OWNER_CODE、CUS_OWNER_NAME、CUS_TYPE、IS_SIGNED、IS_CONTACT、"
+            "LATEST_SIGNING_DATEStart、LATEST_SIGNING_DATEEnd、OPP_COUNTMin、OPP_COUNTMax、FOLLOW_OPP_CODEMin、"
+            "FOLLOW_OPP_CODEMax。商机支持 USER_NAME、GROUP_NAME、ST_PT_NAME、PT_NAME、REGION_NAME、STAGE_NAME、"
+            "STATUS_NAME、OPPORTUNITY_AMOUNT、CREATED_DATE、publishDateStart、publishDateEnd。"
+            "Start/End 日期 yyyy-MM-dd 和 Min/Max 数值均含边界。其他条件含裸 OPP_COUNT、FOLLOW_OPP_CODE 均按字符串模糊匹配。"
+            "共用 page（从 1 开始）和 pageSize（1～10000，默认 1000）。"
         ),
     )
 
@@ -1194,11 +1215,9 @@ opportunity_mcp_query_tool = StructuredTool.from_function(
     coroutine=_opportunity_mcp_query_coro,
     name="opportunity_mcp_query",
     description=(
-        "调用海尔政企 CRM 唯一内部事实源（opportunity MCP: https://pregecrm.haier.net/crm-mcp-server/mcp，"
-        "远端工具 query_opportunity_details）获取商机台账明细（包含商机ID、商机名称、统一社会信用代码、用户名、"
-        "产业生态、产业名称、商机阶段、商机负责人工号与姓名、商机金额等字段）。"
-        "支持通过 customer_name（客户名称/USER_NAME）、arguments（如 GROUP_NAME、ST_PT_NAME、PT_NAME、"
-        "STAGE_NAME、publishDateStart、publishDateEnd、page、pageSize）或 opportunity_id / credit_code 查询。"
+        "只读查询海尔政企 CRM。用 tool_name 指定 query_strategic_customer_details 查战略客户档案、母子公司类型、"
+        "签约、合作、商机总数和跟进中数量，或 query_opportunity_details 查商机明细及阶段、金额、产业、发布日期统计。"
+        "筛选条件放入 arguments，不混用两种工具的字段。"
         "当前发言用户的海尔单点登录 Bearer Token 由底层传输层从内存中自动注入，严禁在参数中传递任何 token。"
     ),
     args_schema=OpportunityMcpQueryInput,

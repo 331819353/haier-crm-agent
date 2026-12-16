@@ -1,6 +1,6 @@
 """海尔政企 CRM 飞书通道安全护栏、Card Schema 2.0 专属认证卡片与研判报告渲染辅助模块。
 
-在飞书接入边界严格落实《战略用户商机智能分析》（`strategic-opportunity-analysis/SKILL.md` v1.3.0）全部红线：
+在飞书接入边界严格落实《战略用户商机智能分析》（`strategic-opportunity-analysis/SKILL.md`）全部红线：
 1. 零持久化单点登录凭证（Zero-Persistence Token）：
    - 通道启动即挂载全局日志脱敏过滤器（`install_log_redaction`）。
    - 聊天框明文防呆守卫（`PlaintextTokenGuard`）：在进入日志、会话存储或大模型前拦截明文 JWT / Bearer，提醒用户立即撤回并推送海尔认证卡。
@@ -520,7 +520,7 @@ def extract_submitted_clarification_from_form(
     form_value: dict[str, Any],
     action_value: dict[str, Any] | None = None,
 ) -> str:
-    """从卡片 2.0 澄清表单 `form_value` 中提取用户填写的自定义补充说明（如客户全称、商机ID或具体分析诉求）。"""
+    """从卡片 2.0 澄清表单 `form_value` 中提取用户填写的自定义补充说明（如客户全称、信用代码或具体分析诉求）。"""
     if isinstance(form_value, dict):
         for field_name in CLARIFICATION_CUSTOM_INPUT_FIELD_NAMES:
             candidate = form_value.get(field_name)
@@ -726,7 +726,7 @@ def build_file_shield_card() -> str:
                         "根据《战略用户商机智能分析》数据合规规则（**数据源屏蔽**）：\n\n"
                         "- 分析过程中**一律屏蔽并忽略用户在会话中本地上传的文件、图片或音视频附件**（系统绝不下载或读取任何本地附件）。\n"
                         "- 研判事实依据严格限定为两类：**海尔政企CRM-MCP 内部商机台账** + **网络公开情报**。\n\n"
-                        "👉 请直接发送文字输入 **商机ID** 或 **客户名称**（群聊中请 `@机器人`）发起分析。"
+                        "👉 请直接发送文字输入 **客户名称** 或 **信用代码**（群聊中请 `@机器人`）发起分析。"
                     ),
                 }
             ]
@@ -761,7 +761,7 @@ def build_logout_card(*, revoked: bool) -> str:
 NEW_DISCUSSION_BUTTON_TEXT = "开启新的探讨"
 NEW_SESSION_STARTED_TEXT = (
     "当前已开启全新的探讨会话（历史会话记忆已隔离重置）。\n\n"
-    "- **直接提问**：请直接在群组中 `@机器人`（单聊可直接输入）发送 **商机ID**、**客户名称** 或探讨问题。\n"
+    "- **直接提问**：请直接在群组中 `@机器人`（单聊可直接输入）发送 **客户名称**、**信用代码** 或查询条件。\n"
     "- **连续记忆追问**：在同一探讨会话中，继续 `@机器人` 提问将自动结合当前询问与历史会话记忆作答；如需切换新主题，点击回复消息底部的 **「开启新的探讨」** 按钮即可开启新会话。"
 )
 TOPIC_PER_SESSION_GUIDANCE_TEXT = NEW_SESSION_STARTED_TEXT
@@ -771,7 +771,7 @@ def build_new_session_started_card(*, chat_type: str | None = None) -> str:
     """当用户点击底部「开启新的探讨」按钮或发送 `/new` / `开启新的探讨` 指令时返回的新会话确认卡片（Card Schema 2.0）。"""
     is_p2p = isinstance(chat_type, str) and chat_type.strip().lower() == "p2p"
     scope_label = "当前私聊" if is_p2p else "当前群组"
-    ask_hint = "直接发送 **商机ID**、**客户名称** 或探讨问题" if is_p2p else "在群内 `@机器人` 发送 **商机ID**、**客户名称** 或探讨问题"
+    ask_hint = "直接发送 **客户名称**、**信用代码** 或查询条件" if is_p2p else "在群内 `@机器人` 发送 **客户名称**、**信用代码** 或查询条件"
     card = {
         "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
@@ -837,7 +837,7 @@ def build_haier_clarification_card_v2(
             )
         )
 
-    question_text = str(getattr(request, "question", "") or "").strip() or "请明确您希望分析的客户名称、商机ID或具体研判方向："
+    question_text = str(getattr(request, "question", "") or "").strip() or "请明确您希望分析的客户名称、信用代码或具体研判方向："
     question_md = question_text if ("\n" in question_text or "**" in question_text) else f"**{question_text}**"
     field_hints = tuple(getattr(request, "form_field_hints", ()) or ())
     if field_hints:
@@ -882,17 +882,14 @@ def build_haier_clarification_card_v2(
             body_elements.extend(option_buttons)
 
         body_elements.append({"tag": "hr"})
-        custom_heading = "✍️ **方式二：自定义输入（填写具体客户全称 / 商机ID / 个性化分析要求）**"
+        custom_heading = "✍️ **方式二：自定义输入（填写具体客户全称 / 信用代码 / 个性化分析要求）**"
     else:
         body_elements.append({"tag": "hr"})
-        custom_heading = "✍️ **请在下方输入具体客户全称、商机ID或补充说明**"
+        custom_heading = "✍️ **请在下方输入具体客户全称、信用代码或补充说明**"
 
     body_elements.append({"tag": "markdown", "content": custom_heading})
 
-    placeholder_text = (
-        str(getattr(request, "placeholder", "") or "").strip()
-        or "例如：山东重工集团有限公司 / 商机ID / 具体关注的产业与风险维度..."
-    )
+    placeholder_text = str(getattr(request, "placeholder", "") or "").strip() or "例如：山东重工集团有限公司 / 信用代码 / 具体关注的产业与风险维度..."
     submit_custom_payload = {
         "action": "submit_haier_clarification_custom",
         "callback_token": callback_token,
@@ -1132,9 +1129,7 @@ def build_compact_result_card(
     elif status == "no_thread":
         template = "blue"
         title = "ℹ️ 当前暂无活跃历史对话记录"
-        body_md = (
-            "- **状态说明**：当前会话尚未积累多轮历史记录，无需手动压缩；直接发送 **商机ID** 或 **客户名称**（群聊请 `@机器人`）即可开始研判。"
-        )
+        body_md = "- **状态说明**：当前会话尚未积累多轮历史记录，无需手动压缩；直接发送 **客户名称** 或 **信用代码**（群聊请 `@机器人`）即可开始研判。"
     else:
         template = "blue"
         title = "🛡️ 自动上下文压缩护栏已就绪"
@@ -3106,10 +3101,7 @@ _EMPTY_TERMINAL_FALLBACK_RE = re.compile(
 )
 
 _EXACT_SYSTEM_FALLBACK_MAP: dict[str, str] = {
-    "New conversation started.": (
-        "✅ **已开启新的探讨**（历史会话记忆已隔离重置）。\n\n"
-        "请直接发送 **商机ID**、**客户名称** 或探讨问题（群聊中请 `@机器人`）开始新的探讨。"
-    ),
+    "New conversation started.": "✅ **已开启新的探讨**（历史会话记忆已隔离重置）。\n\n请直接发送 **客户名称**、**信用代码** 或查询条件（群聊中请 `@机器人`）开始新的探讨。",
     "An error occurred while processing your request. Please try again.": (
         "⚠️ **提示：处理您的商机研判请求时发生临时异常**（可能由模型网关或网络波动引起），"
         "请稍后在当前会话内重试。"
@@ -3121,9 +3113,7 @@ _EXACT_SYSTEM_FALLBACK_MAP: dict[str, str] = {
     "This message is already being processed. Its answer will appear in this conversation in DeerFlow.": (
         "⏳ **该商机研判请求已在处理中**，分析完成后报告将直接回复在当前聊天窗口内，请稍候。"
     ),
-    "(No response from agent)": (
-        "⚠️ **智能体本轮未返回有效文本内容**，请在当前会话内重试或补充具体 **商机ID** / **客户名称**。"
-    ),
+    "(No response from agent)": "⚠️ **智能体本轮未返回有效文本内容**，请在当前会话内重试或补充具体 **客户名称** / **信用代码**。",
 }
 
 

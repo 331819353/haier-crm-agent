@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+from app.haier_crm.mcp_bridge import CUSTOMER_DETAILS_TOOL, OPPORTUNITY_DETAILS_TOOL
 from app.haier_crm.secret import redact_sensitive_text
 
 LiveLogStyle = Literal["business", "technical"]
@@ -184,8 +185,8 @@ def describe_crm_query_target(args: Mapping[str, Any] | None) -> str:
         return ""
 
     opp_id = _pick("opportunity_id", "OPPORTUNITY_ID", "opportunityId", "sj_id")
-    credit_code = _pick("credit_code", "CREDIT_CODE", "creditCode", "unified_social_credit_code")
-    customer = _pick("customer_name", "USER_NAME", "GROUP_NAME", "customerName", "userName")
+    credit_code = _pick("credit_code", "CUS_UNIFORM_CREDIT", "CREDIT_CODE", "creditCode", "unified_social_credit_code")
+    customer = _pick("customer_name", "CUS_NAME", "CUS_NAME_SHORT", "USER_NAME", "GROUP_NAME", "customerName", "userName")
     industry = _pick("PT_NAME", "ST_PT_NAME", "industry")
     generic_q = _pick("query", "keyword")
 
@@ -196,7 +197,12 @@ def describe_crm_query_target(args: Mapping[str, Any] | None) -> str:
         parts.append(f"商机编号：{opp_id}")
     if credit_code and not opp_id:
         short_code = credit_code if len(credit_code) <= 20 else f"{credit_code[:18]}…"
-        parts.append(f"信用代码：{short_code} 全量商机")
+        parts.append(f"信用代码：{short_code}")
+    if args.get("tool_name") == CUSTOMER_DETAILS_TOOL:
+        industry_name = _pick("CUS_INDUSTRY_NAME")
+        if industry_name:
+            parts.append(f"行业：{industry_name}")
+        return "｜".join(parts) or "战略客户档案"
     if industry and len(parts) < 2:
         parts.append(f"产业：{industry}")
     if not parts and generic_q:
@@ -232,6 +238,7 @@ class BusinessProgressTracker:
     )
     crm_query_count: int = 0
     crm_record_total: int = 0
+    crm_customer_total: int = 0
     search_round_count: int = 0
     search_hit_total: int = 0
     fetched_article_count: int = 0
@@ -240,6 +247,7 @@ class BusinessProgressTracker:
     _open_step_keys_by_kind: dict[str, list[str]] = field(default_factory=dict)
     _step_index_by_key: dict[str, int] = field(default_factory=lambda: {"init": 0})
     _crm_targets_by_key: dict[str, str] = field(default_factory=dict)
+    _crm_customer_keys: set[str] = field(default_factory=set)
     _search_queries_by_key: dict[str, tuple[str, str]] = field(default_factory=dict)
     _fetch_sources_by_key: dict[str, str] = field(default_factory=dict)
     _counted_done_keys: set[str] = field(default_factory=set)
@@ -317,6 +325,32 @@ class BusinessProgressTracker:
             )
         return False
 
+    def _start_crm_step(self, key: str, target: str, remote_tool: Any) -> bool:
+        """记录这次查询的业务维度，供工具回执和 MCP 子事件共用。"""
+        self._crm_targets_by_key[key] = target
+        if remote_tool == CUSTOMER_DETAILS_TOOL:
+            self._crm_customer_keys.add(key)
+        label = "战略客户档案" if key in self._crm_customer_keys else "内部商机台账"
+        self.stage_label = "核验海尔政企 CRM 内部台账"
+        return self._upsert_step(key, "crm", "running", f"正在核验海尔政企 CRM {label}（{target}）…")
+
+    def _finish_crm_step(self, key: str, target: str, count: int | None) -> bool:
+        """按查询维度分别累计实际返回的行数，同一工具的多个事件只计一次。"""
+        customer_query = key in self._crm_customer_keys
+        if key not in self._counted_done_keys:
+            self._counted_done_keys.add(key)
+            self.crm_query_count += 1
+            if count and count > 0:
+                if customer_query:
+                    self.crm_customer_total += count
+                else:
+                    self.crm_record_total += count
+        if count is None:
+            return self._upsert_step(key, "crm", "done", f"已完成海尔政企 CRM 内部台账数据核验（{target}）")
+        label = "客户档案" if customer_query else "商机记录"
+        outcome = f"调取到 {count} 条{label}" if count else "台账暂无匹配记录"
+        return self._upsert_step(key, "crm", "done", f"已核验海尔政企 CRM 内部台账（{target}） → {outcome}")
+
     def ingest_tool_start(self, tool_name: str, args: Any, *, tool_call_id: str | None = None) -> bool:
         """记录工具调用开始事件，转换为面向业务人员的『正在核验…』步骤。"""
         name = (tool_name or "").strip()
@@ -337,11 +371,7 @@ class BusinessProgressTracker:
                 if name == "opportunity_mcp_list_tools"
                 else describe_crm_query_target(args_map)
             )
-            self._crm_targets_by_key[key] = target
-            self.stage_label = "核验海尔政企 CRM 内部台账"
-            if self._upsert_step(key, "crm", "running", f"正在核验海尔政企 CRM 内部商机台账（{target}）…"):
-                changed = True
-            return changed
+            return self._start_crm_step(key, target, args_map.get("tool_name")) or changed
 
         if name in {"web_search", "cn_web_search_tool"}:
             existing_open = self._find_open_key("search", tool_call_id)
@@ -407,46 +437,27 @@ class BusinessProgressTracker:
             if idx is not None and self.steps[idx].status != "running":
                 return False
             target = self._crm_targets_by_key.get(key, "目标客户商机底数")
-            if is_error or "401" in text_content or "未认证" in text_content or "过期" in text_content:
+            # 正常档案中的信用代码可能含 401 或 403，只在明确的错误响应内判断鉴权状态。
+            if is_error or text_content.lstrip().startswith(("⚠", "🔐", "⛔", "HTTP 401", "HTTP 403", "未认证")):
                 if "403" in text_content or "无权" in text_content or "权限" in text_content:
                     return self._upsert_step(
                         key,
                         "crm",
                         "warn",
-                        f"当前账号暂无该商机的政企 CRM 查看权限（{target}），将按规范标注线下核实",
+                        f"当前账号暂无该项政企 CRM 数据的查看权限（{target}），将按规范标注线下核实",
                     )
-                if "401" in text_content or "未认证" in text_content or "过期" in text_content:
+                if "401" in text_content or "未认证" in text_content or "过期" in text_content or "登录" in text_content:
                     return self._upsert_step(
                         key,
                         "crm",
                         "warn",
                         "您的海尔登录凭证待更新，请完成专属认证后自动继续核验",
                     )
-                if is_error or text_content.lstrip().startswith("⚠️"):
-                    return self._upsert_step(
-                        key,
-                        "crm",
-                        "warn",
-                        f"政企 CRM 台账服务暂时响应受限（{target}），报告将如实标注线下核实",
-                    )
-
-            rec_count = _estimate_crm_records_from_text(text_content)
-            if key not in self._counted_done_keys:
-                self._counted_done_keys.add(key)
-                self.crm_query_count += 1
-                if rec_count is not None and rec_count > 0:
-                    self.crm_record_total += rec_count
+                return self._upsert_step(key, "crm", "warn", f"政企 CRM 查询未完成（{target}），请核实查询条件或服务状态")
 
             if name == "opportunity_mcp_list_tools":
                 return self._upsert_step(key, "crm", "done", "已完成海尔政企 CRM 内部台账接口连通核验")
-            if rec_count is not None and rec_count > 0:
-                return self._upsert_step(
-                    key,
-                    "crm",
-                    "done",
-                    f"已核验海尔政企 CRM 内部台账（{target}） → 调取到 {rec_count} 条商机记录",
-                )
-            return self._upsert_step(key, "crm", "done", f"已完成海尔政企 CRM 内部台账数据核验（{target}）")
+            return self._finish_crm_step(key, target, _estimate_crm_records_from_text(text_content))
 
         if name in {"web_search", "cn_web_search_tool"}:
             key = self._find_open_key("search", tool_call_id) or self._next_key("search", tool_call_id)
@@ -659,33 +670,32 @@ class BusinessProgressTracker:
 
         # 5. 海尔政企 CRM-MCP 子事件 [mcp]（屏蔽底层 POST/initialize/tools/list 握手噪音，提取真实命中记录条数）
         if tag == "mcp":
+            remote_tool = meta.get("tool_name")
+            key = self._find_open_key("crm", tool_call_id)
+            # 两类查询可并行返回。没有调用 ID 的子事件优先匹配同一维度，避免交叉记账。
+            if not tool_call_id and remote_tool in (CUSTOMER_DETAILS_TOOL, OPPORTUNITY_DETAILS_TOOL):
+                for candidate in self._open_step_keys_by_kind.get("crm", []):
+                    if (candidate in self._crm_customer_keys) == (remote_tool == CUSTOMER_DETAILS_TOOL):
+                        key = candidate
+                        break
             if msg.startswith("连接 POST ") or msg.startswith("响应 tools/list"):
-                key = self._find_open_key("crm")
                 if key is None:
                     key = self._next_key("crm")
-                    target = describe_crm_query_target(meta)
-                    self._crm_targets_by_key[key] = target
-                    self.stage_label = "核验海尔政企 CRM 内部台账"
                     self._has_started_tools = True
                     self._complete_init_step_if_running()
-                    return self._upsert_step(key, "crm", "running", f"正在核验海尔政企 CRM 内部商机台账（{target}）…")
+                    return self._start_crm_step(key, describe_crm_query_target(meta), remote_tool)
                 return False
 
             if msg.startswith("发现远端工具="):
-                key = self._find_open_key("crm")
                 if key is not None and meta:
                     enriched_target = describe_crm_query_target(meta)
-                    if enriched_target != "目标客户商机底数" and self._crm_targets_by_key.get(key) == "目标客户商机底数":
-                        self._crm_targets_by_key[key] = enriched_target
-                        return self._upsert_step(
-                            key,
-                            "crm",
-                            "running",
-                            f"正在核验海尔政企 CRM 内部商机台账（{enriched_target}）…",
-                        )
+                    if remote_tool == CUSTOMER_DETAILS_TOOL or (enriched_target != "目标客户商机底数" and self._crm_targets_by_key.get(key) == "目标客户商机底数"):
+                        return self._start_crm_step(key, enriched_target, remote_tool)
                 return False
 
-            key = self._find_open_key("crm") or self._next_key("crm")
+            key = key or self._next_key("crm", tool_call_id)
+            if remote_tool == CUSTOMER_DETAILS_TOOL:
+                self._crm_customer_keys.add(key)
             target = (
                 describe_crm_query_target(meta)
                 if meta and describe_crm_query_target(meta) != "目标客户商机底数"
@@ -696,19 +706,19 @@ class BusinessProgressTracker:
             self._complete_init_step_if_running()
 
             status_code = meta.get("status_code")
-            if status_code == 401 or "401" in msg or "未找到当前发言人有效内存凭证" in msg:
+            if status_code == 401 or "HTTP 401" in msg or "UNAUTHORIZED/401" in msg or "未找到当前发言人有效内存凭证" in msg:
                 return self._upsert_step(
                     key,
                     "crm",
                     "warn",
                     "您的海尔单点登录凭证待更新，请完成专属认证后自动继续核验",
                 )
-            if status_code == 403 or "403" in msg or "权限不足" in msg:
+            if status_code == 403 or "HTTP 403" in msg or "FORBIDDEN/403" in msg or "权限不足" in msg:
                 return self._upsert_step(
                     key,
                     "crm",
                     "warn",
-                    f"当前账号暂无该商机的政企 CRM 查看权限（{target}），将按规范标注线下核实",
+                    f"当前账号暂无该项政企 CRM 数据的查看权限（{target}），将按规范标注线下核实",
                 )
             if "状态=error" in msg or "传输异常" in msg or "参数映射错误" in msg or meta.get("is_error"):
                 return self._upsert_step(
@@ -723,27 +733,7 @@ class BusinessProgressTracker:
                 rec_m = _MCP_RECORDS_RE.search(msg)
                 rec_count = int(rec_m.group(1)) if rec_m else None
 
-            if key not in self._counted_done_keys:
-                self._counted_done_keys.add(key)
-                self.crm_query_count += 1
-                if isinstance(rec_count, int) and rec_count > 0:
-                    self.crm_record_total += rec_count
-
-            if isinstance(rec_count, int):
-                if rec_count > 0:
-                    return self._upsert_step(
-                        key,
-                        "crm",
-                        "done",
-                        f"已核验海尔政企 CRM 内部台账（{target}） → 调取到 {rec_count} 条商机记录",
-                    )
-                return self._upsert_step(
-                    key,
-                    "crm",
-                    "done",
-                    f"已核验海尔政企 CRM 内部台账（{target}） → 台账暂无匹配记录，将结合公开情报研判",
-                )
-            return self._upsert_step(key, "crm", "done", f"已完成海尔政企 CRM 内部台账数据核验（{target}）")
+            return self._finish_crm_step(key, target, rec_count)
 
         # 6. 国内多引擎公开检索子事件 [cn_search]（完全折叠单搜索引擎请求与验证码跳过，仅在聚合过滤完成时更新业务结果）
         if tag == "cn_search":
@@ -885,9 +875,11 @@ class BusinessProgressTracker:
     def _build_compact_verification_clause(self) -> str:
         clauses: list[str] = []
         if self.crm_query_count > 0:
+            if self.crm_customer_total > 0:
+                clauses.append(f"已核验政企 CRM 客户档案 {self.crm_customer_total} 条")
             if self.crm_record_total > 0:
                 clauses.append(f"已核验政企 CRM 商机 {self.crm_record_total} 条")
-            else:
+            elif not self.crm_customer_total:
                 clauses.append("已完成政企 CRM 台账核验")
         if self.search_round_count > 0:
             clauses.append(f"检索五维公开情报 {self.search_round_count} 轮")
@@ -924,9 +916,11 @@ class BusinessProgressTracker:
         parts: list[str] = []
 
         if self.crm_query_count > 0:
+            if self.crm_customer_total > 0:
+                parts.append(f"已核验政企 CRM 客户档案 **{self.crm_customer_total}** 条")
             if self.crm_record_total > 0:
                 parts.append(f"已核验政企 CRM 内部商机 **{self.crm_record_total}** 条")
-            else:
+            elif not self.crm_customer_total:
                 parts.append("已完成政企 CRM 内部台账核查")
 
         if self.search_round_count > 0:
@@ -955,8 +949,14 @@ def _estimate_crm_records_from_text(text: str) -> int | None:
     if m:
         val = m.group(1) or m.group(2)
         return int(val) if val is not None else None
+    # 工具回执可能带快照标题。超长客户页按压缩前的行数计，避免只统计保留的样本。
+    if text.startswith("【政企CRM-MCP"):
+        text = text.partition("\n")[2]
     parsed = _parse_json_dict(text)
     if parsed:
+        summary = parsed.get("pageSummary")
+        if isinstance(summary, Mapping) and isinstance(summary.get("returnedRows"), int):
+            return summary["returnedRows"]
         for list_key in ("records", "data", "list", "items", "opportunities"):
             sub = parsed.get(list_key)
             if isinstance(sub, list):

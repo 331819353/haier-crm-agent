@@ -270,6 +270,32 @@ class TestMainlandChinaWebSearchAndFetch:
 class TestFeishuRealTimeRollingWorkLog:
     """验证飞书卡片 100% 真实运行日志流式终端（零预设假阶段、```text 代码块、工具执行期子步骤实时推送、thread_id 隔离与脱敏）。"""
 
+    def test_crm_progress_counts_customer_files_separately_from_opportunities(self):
+        """同一轮先查档案再查商机，确认子事件与工具回执只记一次，摘要区分两类记录。"""
+        from app.haier_crm.business_log import BusinessProgressTracker
+
+        tracker = BusinessProgressTracker()
+        tool = "opportunity_mcp_query"
+        args = {"tool_name": "query_strategic_customer_details", "arguments": {"CUS_NAME": "甲公司"}}
+        tracker.ingest_tool_start(tool, args, tool_call_id="customer")
+        tracker.ingest_live_log_event({"tag": "mcp", "message": "响应 query_strategic_customer_details -> 状态=ok", "meta": {**args, "record_count": 2}})
+        tracker.ingest_tool_end(tool, tool_call_id="customer")
+        assert tracker.crm_record_total == 0
+        assert tracker.crm_customer_total == 2
+        assert "甲公司" in tracker.render_card_markdown()
+        tracker.ingest_tool_start(tool, {"tool_name": "query_opportunity_details"}, tool_call_id="opportunity")
+        tracker.ingest_tool_end(tool, '{"items":[{},{},{}]}', tool_call_id="opportunity")
+        assert tracker.crm_query_count == 2
+        assert tracker.crm_record_total == 3
+        summary = tracker.build_final_summary_line(elapsed_seconds=1)
+        assert "客户档案 **2** 条" in summary and "内部商机 **3** 条" in summary
+
+        # 信用代码及返回行数里可能出现 401/403，这些数值不能触发登录或权限警告。
+        tracker.ingest_tool_start(tool, args, tool_call_id="credit")
+        tracker.ingest_tool_end(tool, '{"items":[{"CUS_UNIFORM_CREDIT":"91440101XXXXXXXXXX"}]}', tool_call_id="credit")
+        tracker.ingest_live_log_event({"tag": "mcp", "message": "响应 query_strategic_customer_details -> 状态=ok 记录=403条", "meta": {**args, "record_count": 403}})
+        assert tracker.crm_customer_total == 406
+
     def test_zero_canned_stage_templates_and_authentic_terminal_log_rendering_with_secret_redaction(self, monkeypatch):
         import re
         import uuid

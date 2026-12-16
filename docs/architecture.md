@@ -1,25 +1,25 @@
 # 海尔政企 CRM 战略商机智能分析飞书机器人（DeerFlow + MCP）系统架构设计
 
 > **文档版本**：v1.0  
-> **适用技能**：`strategic-opportunity-analysis` (v1.3.0)  
+> **适用技能** [`strategic-opportunity-analysis`](../deer-flow/skills/public/strategic-opportunity-analysis/SKILL.md)<br>
 > **核心底座**：ByteDance DeerFlow + 飞书官方 Python SDK (`lark-oapi`) + 海尔政企 CRM Opportunity MCP (`https://pregecrm.haier.net/crm-mcp-server/mcp`)
 
 ---
 
 ## 1. 架构目标与核心合规红线
 
-本平台面向**决策领导层（综合视角）**与**授权战略客户经理**，在飞书（单聊与项目/领导群聊）中提供基于「商机 ID」或「客户名称」触发的战略商机分析与定级服务。系统在架构层面强制落实 `strategic-opportunity-analysis/SKILL.md` 的全部安全与数据口径红线：
+本平台面向**决策领导层（综合视角）**与**授权战略客户经理**，在飞书（单聊与项目/领导群聊）中提供战略客户档案、商机明细与统计查询，支持综合研判与定级。系统在架构层面强制落实 `strategic-opportunity-analysis/SKILL.md` 的全部安全与数据口径红线：
 
 1. **零持久化单点登录凭证（Zero-Persistence SSO Token）**：
    - 海尔政企 CRM MCP 服务认证头 `Authorization: Bearer <海尔单点登录token>` 必须在运行时按**当前触发用户（`sender_open_id`）**动态注入。
    - **绝对禁止**将真实 Token 写入任何磁盘文件（`conf.yaml`、`.env`、`mcp-config.json`）、数据库/Checkpointer、日志/Traceback、LLM 上下文（Prompt / Tool Arguments / State）或机器人回复文本。
 2. **本地上传文件严格屏蔽（数据源屏蔽，Rule 5 & Step 0）**：
-   - 事实依据严格限定为两类：**海尔政企 CRM `opportunity` MCP 内部台账**（唯一内部事实源，通过统一社会信用代码聚合客户名下全量商机）+ **五维外部网络公开情报**（政策、业务、人事、标讯、竞争）。
+   - 事实依据严格限定为两类：**海尔政企 CRM `opportunity` MCP 内部台账**（唯一内部事实源，分别查询战略客户视图和商机明细表）+ **五维外部网络公开情报**（政策、业务、人事、标讯、竞争）。
    - 飞书接入层、DeerFlow 网关层、Agent 提示词层三道防线联动，**一律拦截、剥离并忽略用户在飞书会话中发送或引用的任何本地文件、图片、音视频及富文本内嵌附件**。
 3. **群组共享会话记忆 + 新会话跨会话主体物理隔离 + 意图模糊 Card 2.0 主动澄清（候选选项 + 自定义输入）+ 个人凭证严隔离**：
    - 全渠道（飞书群组与单聊）不再采用飞书子话题拆分（`reply_in_thread=False`），统一采用 **群组共享会话记忆（Chat-Scoped Active Session）** 模型：**同一个群组内当有 `@机器人` 询问时，直接基于当前询问和历史会话记忆在群内回答，并在返回消息底部附带「开启新的探讨」按钮（及 `/new`、`开启新的探讨` 指令）用于一键开启全新会话**。
    - **跨会话主体零残留（防跨会话串味）**：`config.yaml` 默认关闭 `DeerMem` 跨会话全局记忆提取与注入（`memory.enabled: false`、`injection_enabled: false`），且 `HaierComplianceMiddleware` 在模型请求边界物理剥离任何历史 `<memory>` 动态提醒块，确保开启新会话后绝不残留或默认套用上一会话的客户主体（如“山东高速”）。
-   - **意图模糊或缺少主体主动澄清**：当新会话首轮未指定具体客户名称/商机ID、仅给出宽泛行业泛称或 CRM 台账命中多个不同统一社会信用代码主体时，强制触发 `ask_clarification` 并渲染飞书 **Card Schema 2.0 主动澄清卡片**，同时提供**候选选项按钮**与**自定义文本输入表单**（支持点选、表单自定义提交及群聊/单聊文字直接回复三种闭环方式，均严格校验发起人身份与明文凭证拦截）。
+   - **意图模糊或缺少主体主动澄清**：仅在需要锁定单一客户且主体不明时，强制触发 `ask_clarification` 并渲染飞书 **Card Schema 2.0 主动澄清卡片**，同时提供**候选选项按钮**与**自定义文本输入表单**（支持点选、表单自定义提交及群聊/单聊文字直接回复三种闭环方式，均严格校验发起人身份与明文凭证拦截）。
    - 同一群组内领导与客户经理多轮 `@机器人` 协同追问共享当前活跃会话的 DeerFlow 分析记忆，但每次底层调用海尔 CRM MCP 时，**严格使用当前发言人自己的内存态 Token（认证卡片仅点击者本人可见）**，绝不跨用户借用凭证。
 4. **免公网 IP 开箱即用 + 企业级网关可扩展**：
    - 默认采用 `lark-oapi` **WebSocket 长连接（`lark.ws.Client`）** 同时接收消息事件（`im.message.receive_v1`）与交互卡片回调（`card.action.trigger`），无需公网域名、反向代理或内网穿透；同时保留可选的 **FastAPI Webhook 适配器** 供生产 DMZ 部署切换。
@@ -147,7 +147,8 @@ flowchart TB
 
 1. **存储零落盘**：Token 仅封装于自定义不可序列化值对象 `SecretToken` 中（重写 `__repr__`、`__str__`、`__reduce__`、`__getstate__`：任何打印统一输出 `"SecretToken(***REDACTED***)"`，任何 `pickle` / `json` 序列化直接抛出 `TypeError("SecretToken serialization is forbidden")`），保存在进程私有内存字典 `InMemoryTokenVault` 中。进程退出或容器重启后内存自动清零。
 2. **大模型上下文零可见（LLM-Blind Injection）**：
-   - LLM **永远不需要也不允许**知晓 Token 的存在。MCP 工具函数签名仅暴露业务查询入参（如 `opportunity_id`、`customer_name`、`credit_code`），不包含任何 `token` 或 `authorization` 参数。
+   - LLM **永远不需要也不允许**知晓 Token 的存在。MCP 工具函数签名仅暴露业务查询入参（如 `tool_name`、`arguments`、`customer_name`、`credit_code`），不包含任何 `token` 或 `authorization` 参数。
+   - `opportunity_mcp_query` 通过 `tool_name` 选择只读工具，按远端 Schema 映射筛选条件。客户档案与客户汇总指标用 `query_strategic_customer_details`，商机明细与商机维度统计用 `query_opportunity_details`。跨维度查询先用档案核对主体，再按公司全称查商机。两个结果的匹配行数与档案中的商机数分别报告。详见 [MCP 查询参考](../deer-flow/skills/public/strategic-opportunity-analysis/references/opportunity-mcp.md)。
    - Token 注入点下沉至 **DeerFlow -> Opportunity MCP 的最底层 HTTP 客户端（`httpx.AsyncClient` 自定义 `httpx.Auth` 中间件）**：每次发起 `https://pregecrm.haier.net/crm-mcp-server/mcp` 请求时，直接通过 Python `contextvars.ContextVar` 读取当前协程绑定的 `feishu_open_id`，从 `InMemoryTokenVault` 取出明文构造请求头 `Authorization: Bearer <token>`，请求完毕后局部变量随栈帧销毁。
 3. **日志与追踪全链路脱敏（`SensitiveTokenRedactionFilter`）**：
    - 在 Python 根 Logger（`logging.getLogger()`）、`lark-oapi` Logger、`httpx`/`httpcore` Logger 上统一挂载脱敏过滤器，将所有匹配 `Bearer\s+[A-Za-z0-9._\-+/=]+` 及 JWT 三段式 `eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+` 的字符串实时替换为 `[REDACTED_HAIER_TOKEN]`；强制将 `httpx` / `httpcore` 日志级别钳制在 `WARNING` 以上以杜绝 Header Dump。
@@ -300,16 +301,15 @@ sequenceDiagram
 ├── docs/
 │   ├── feishu-bot-setup-guide.md              # 飞书机器人零基础创建、6项最小权限一键导入与长连接配置说明书
 │   └── architecture.md                        # 系统架构、零持久化认证、国内公开情报与实时滚动工作日志设计文档（本文档）
-├── skills/
-│   └── strategic-opportunity-analysis/        # 原始上传技能归档副本
 └── deer-flow/                                 # DeerFlow v2.3.0 核心工程
     ├── config.yaml                            # 海尔 DeepSeek-V4-Flash 模型、国内公开情报工具、飞书通道、MCP 与护栏配置
     ├── extensions_config.json                 # 注册 HaierComplianceMiddleware 与 build_haier_crm_interceptor
     ├── skills/
     │   └── public/
     │       └── strategic-opportunity-analysis/# 对全员可见的战略用户商机智能分析公共技能包
-    │           ├── SKILL.md                   # v1.3.0 四大研判模块、评分逻辑与强制口径说明规范
+    │           ├── SKILL.md                   # 客户与商机查询分工、研判框架与口径说明
     │           ├── assets/mcp-config.json     # 仅保留占位符，严禁落盘真实 Token
+    │           ├── references/opportunity-mcp.md # 两个只读工具的筛选字段、分页规则与调用示例
     │           └── references/search-keywords.md # 五维外部公开情报关键词族与高/中/低可信度规则
     └── backend/
         ├── app/
