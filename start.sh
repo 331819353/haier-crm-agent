@@ -77,12 +77,7 @@ detect_host_ip() {
 # 由 Podman 原生构建并复用本地缓存。Compose 只操作网关，不清理历史容器或数据卷。
 start_project() {
   if [[ ! -f .env ]]; then
-    echo "请先复制 .env.example 为 .env，填写飞书、模型及海尔 IAM 配置。" >&2
-    exit 1
-  fi
-  # 只校验本机连接文件。外部实例的运行状态由数据库管理员负责。
-  if [[ ! -r "$HOME/.config/local-mock-db/connections.env" || ! -s "$HOME/.config/local-mock-db/connections.env" ]]; then
-    echo "未找到可读的外部 PostgreSQL 连接配置 connections.env。" >&2
+    echo "请先复制 .env.example 为 .env，填写外部 PostgreSQL、飞书、模型及海尔 IAM 配置。" >&2
     exit 1
   fi
   podman image ls

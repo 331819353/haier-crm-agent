@@ -8,12 +8,12 @@ config_version: 69
 log_level: info
 
 # 连接外部已有 PostgreSQL，启动时在项目 Schema 内创建表和索引。LangGraph Checkpointer 和 Store 继承 database，
-# 不单独配置 checkpointer，避免意外覆盖主库。连接串在容器启动时从密钥生成。
+# 不单独配置 checkpointer，避免意外覆盖主库。连接串和 Schema 由项目根目录 .env 提供。
 database:
   backend: postgres
   postgres_url: $DATABASE_URL
-  # 唯一的项目 Schema 配置。填写小写标识符，驱动自动在搜索路径末尾追加 public 以访问向量类型。
-  postgres_schema: feishurobot
+  # 驱动在项目 Schema 后追加 public 以访问已有的向量类型。
+  postgres_schema: $POSTGRES_SCHEMA
 
 run_events:
   backend: db

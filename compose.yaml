@@ -8,14 +8,9 @@ services:
       dockerfile: Containerfile
     restart: unless-stopped
     stop_grace_period: 30s
-    networks:
-      - mock-data
     ports:
       - "${GATEWAY_HOST:-127.0.0.1}:${GATEWAY_PORT:-8001}:${GATEWAY_PORT:-8001}"
     environment:
-      # 使用外部实例和已有数据库，网关只维护本项目 Schema 内的表、索引和迁移记录。
-      PGHOST: mock-pgvector
-      DEER_FLOW_POSTGRES_EXTERNAL: "1"
       GATEWAY_PORT: "${GATEWAY_PORT:-8001}"
       HAIER_SERVER_IP: "${HAIER_SERVER_IP:-${FEISHU_HOST_IP:-127.0.0.1}}"
       DEER_FLOW_DATE_TIMEZONE: "${DEER_FLOW_DATE_TIMEZONE:-Asia/Shanghai}"
@@ -26,13 +21,6 @@ services:
       DEER_FLOW_ENV_FILE: /run/secrets/feishu_env
     volumes:
       - ./.env:/run/secrets/feishu_env:ro
-      # 凭证只挂载到后端。源文件缺失时立即报错，禁止自动创建空目录。
-      - type: bind
-        source: ${HOME}/.config/local-mock-db/connections.env
-        target: /run/secrets/connections.env
-        read_only: true
-        bind:
-          create_host_path: false
       - ./deer-flow/config.yaml:/app/config.yaml:ro
       - ./deer-flow/extensions_config.json:/app/extensions_config.json:ro
       - ./deer-flow/skills:/app/skills:ro
@@ -50,8 +38,10 @@ services:
       start_period: 60s
 
 networks:
-  mock-data:
+  # 网关只加入 .env 指定的已有网络，不创建或管理数据服务网络。
+  default:
     external: true
+    name: ${PODMAN_NETWORK:-podman}
 
 volumes:
   runtime:

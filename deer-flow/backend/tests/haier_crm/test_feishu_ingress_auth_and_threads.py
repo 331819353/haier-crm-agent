@@ -1499,6 +1499,8 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
             )
             if env_name == "DATABASE_URL":
                 monkeypatch.setenv(env_name, "postgresql://deerflow@postgres.invalid/deerflow")
+            elif env_name == "POSTGRES_SCHEMA":
+                monkeypatch.setenv(env_name, "example_project_2")
             elif env_name.endswith("_URL") or "BASE" in env_name:
                 monkeypatch.setenv(env_name, "https://api.example.invalid/v1")
             else:
@@ -1515,8 +1517,7 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
         assert app_cfg.database.backend == "postgres"
         assert checkpoint is not None and checkpoint.type == "postgres"
         assert checkpoint.connection_string == app_cfg.database.postgres_url == "postgresql://deerflow@postgres.invalid/deerflow"
-        assert checkpoint.postgres_schema == app_cfg.database.postgres_schema
-        assert app_cfg.database.postgres_schema
+        assert checkpoint.postgres_schema == app_cfg.database.postgres_schema == "example_project_2"
         assert app_cfg.run_events.backend == "db"
         assert app_cfg.agent_storage.backend == "db"
         assert app_cfg.dedupe_storage.backend == "postgres"
@@ -1550,21 +1551,28 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
         assert hasattr(gateway_app_mod, "app")
 
     def test_gateway_reads_schema_from_project_config(self, monkeypatch):
-        """只解析配置，验证更换项目名称无需修改网关，且空值、共享区域或多段搜索路径会被拒绝。"""
+        """只解析 .env 对应的配置，验证切换连接和 Schema 不需要改代码，错误配置在连接前被拒绝。"""
+        import os
         from runpy import run_path
 
-        import yaml
-
-        monkeypatch.setenv("DEER_FLOW_POSTGRES_EXTERNAL", "1")
-        project_schema = run_path(str(REPO_ROOT / "deploy" / "gateway.py"))["project_schema"]
-        config = yaml.safe_load((DEERFLOW_ROOT / "config.yaml").read_text(encoding="utf-8"))
-        assert project_schema(config) == config["database"]["postgres_schema"]
-        config["database"]["postgres_schema"] = "example_project_2"
-        assert project_schema(config) == "example_project_2"
-        for invalid in (None, "", "public", "pg_catalog", "information_schema", "demo,public", "Demo"):
-            config["database"]["postgres_schema"] = invalid
-            with pytest.raises(SystemExit, match="database.postgres_schema"):
-                project_schema(config)
+        configure = run_path(str(REPO_ROOT / "deploy" / "gateway.py"))["configure_database"]
+        monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(DEERFLOW_ROOT / "config.yaml"))
+        monkeypatch.setenv("DEER_FLOW_POSTGRES_EXTERNAL", "0")
+        monkeypatch.setenv("POSTGRES_SCHEMA", "example_project_2")
+        url = "postgresql://app@postgres.invalid:6543/existing_database"
+        monkeypatch.setenv("DATABASE_URL", url)
+        configure()
+        assert os.environ["DEER_FLOW_POSTGRES_EXTERNAL"] == "1"
+        assert os.environ["DATABASE_URL"] == url
+        for invalid in ("", "public", "pg_catalog", "information_schema", "demo,public", "Demo"):
+            monkeypatch.setenv("POSTGRES_SCHEMA", invalid)
+            with pytest.raises(SystemExit, match="POSTGRES_SCHEMA"):
+                configure()
+        monkeypatch.setenv("POSTGRES_SCHEMA", "example_project_2")
+        for invalid in ("", "postgresql://postgres.invalid", "postgresql://postgres.invalid:bad/db", "https://invalid.example/db"):
+            monkeypatch.setenv("DATABASE_URL", invalid)
+            with pytest.raises(SystemExit, match="DATABASE_URL"):
+                configure()
 
     def test_podman_deployment_uses_external_postgres(self):
         """验证普通和开发部署都只启动网关，通过已有网络和只读凭证连接外部数据库。"""
@@ -1575,14 +1583,13 @@ class TestSimplifiedChineseComplianceAndGatewayIntegration:
         for manifest in (deployment, dev):
             assert set(manifest["services"]) == {"gateway"}
             assert not manifest["services"]["gateway"].get("depends_on")
-        assert deployment["networks"]["mock-data"]["external"] is True
+        network = deployment["networks"]["default"]
+        assert network["external"] is True and "PODMAN_NETWORK" in network["name"]
         assert set(deployment["volumes"]) == {"runtime"}
         gateway = deployment["services"]["gateway"]
-        assert gateway["networks"] == ["mock-data"]
-        assert gateway["environment"]["PGHOST"] == "mock-pgvector"
-        assert gateway["environment"]["DEER_FLOW_POSTGRES_EXTERNAL"] == "1"
-        credentials = next(m for m in gateway["volumes"] if isinstance(m, dict) and m["target"] == "/run/secrets/connections.env")
-        assert credentials["read_only"] and not credentials["bind"]["create_host_path"]
+        assert "./.env:/run/secrets/feishu_env:ro" in gateway["volumes"]
+        assert not any("connections.env" in str(mount) for mount in gateway["volumes"])
+        assert "DATABASE_URL" not in gateway["environment"]
         assert "runtime:/app/.deer-flow" in gateway["volumes"]
         assert not any("deer-flow/.deer-flow" in mount for mount in gateway["volumes"])
 
