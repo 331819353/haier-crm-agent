@@ -25,13 +25,14 @@
 
 3. **中国大陆境内权威公开情报直连检索 + 四重本地上传文件物理屏蔽**
    - **100% 中国大陆境内公开信源（零海外网站依赖）**：[`cn_web_tools.py`](deer-flow/backend/app/haier_crm/cn_web_tools.py) 默认直连中国大陆网络（`trust_env=False`），并发聚合国内搜索引擎（360搜索、必应中国国内版、百度搜索及可选博查国内搜索），硬性拦截海外网站及非大陆顶级域名，对政府官网 `.gov.cn`、中国政府采购网、中国招标投标公共服务平台、巨潮资讯网、新华网、人民网等权威渠道优先排序并自动标注中文渠道名与高/中可信度；正文提取器原生支持 `UTF-8` 与 `GB18030`/`GBK`/`GB2312` 智能解码与每一跳防 SSRF 校验。
-   - **按问题查询 CRM**。问客户类型、签约状态、合作情况或商机总数时，使用 `query_strategic_customer_details`。按阶段、金额、产业或发布日期查明细与汇总时，使用 `query_opportunity_details`。按条件列名单可直接提问，例如“科技通讯行业中，哪些战略客户有至少 5 个跟进中商机？”完整参数见 [MCP 查询参考](deer-flow/skills/public/strategic-opportunity-analysis/references/opportunity-mcp.md)。
+   - **按问题查询 CRM**。单查客户类型、签约状态、是否合作或商机总数时，使用 `query_strategic_customer_details`。按阶段、金额、产业或发布日期查明细与汇总时，使用 `query_opportunity_details`。查询合作历史时依次使用两者。按条件列名单可直接提问，例如“科技通讯行业中，哪些战略客户有至少 5 个跟进中商机？”完整参数见 [MCP 查询参考](deer-flow/skills/public/strategic-opportunity-analysis/references/opportunity-mcp.md)。
    - **四重本地上传文件屏蔽（`SKILL.md` 数据规则第 5 条）**：飞书接入层直接拦截 `file` / `image` / `media` / `audio` / `sticker` / `folder` 消息（绝不下载落盘）并剥离富文本内嵌附件；DeerFlow 运行时通过 [`HaierComplianceMiddleware`](deer-flow/backend/app/haier_crm/compliance_middleware.py) 与安全护栏禁用 `list_uploaded_files` / `view_image` 并封锁 `/mnt/user-data/uploads`，确保研判依据仅来自 **政企CRM-MCP 内部台账** 与 **中国大陆五维公开权威情报**。
 
 4. **飞书 Card 2.0 原生可视化报告引擎 + 业务友好型实时核验进度看板 + 全流程稳定收敛保障**
-   - **飞书 Card Schema 2.0 原生可视化渲染（彻底告别裸露 Markdown 源码）**：内置 GFM Markdown -> 飞书 Card 2.0 可视化编译器（`compile_markdown_to_feishu_v2_elements`），自动将报告中的 GFM 表格（`|...|`）编译为飞书原生表头加粗灰底 `table` 数据表组件，将 `> **口径说明：**` 数据溯源块、高危预警块与引用段落编译为原生灰/红/蓝分色带边框 `interactive_container` 高亮标注面板，将章节分隔与多级标题转换为原生 `hr` 分割线与结构化标题，并在卡片头部自动提取展示商机定级与风险彩色标签（`text_tag_list`）（内置单卡表格数量上限自动降级、元素级原子分页与 `230099` 安全回退，确保流式与终版报告在桌面端与移动端 100% 精美可视呈现）。
+   - **飞书经营看板**用蓝色卡头展示客户名、确权主体和投入建议。下方依次说明视角、发布日期、数据覆盖、核心提示和快照日期。第四章的风险评估不会改变卡头颜色或增加风险标签。原生卡片支持表格、口径说明和分页，遇到 `230099` 时改用基础组件保留看板信息。
    - **100% 真实事件驱动的业务可读核验进度流（零假心跳、可切换技术排障视图）**：通过按 `thread_id` 严格隔离的 [`ThreadExecutionLogBus`](deer-flow/backend/app/haier_crm/live_log.py) 与业务语义聚合器 [`BusinessProgressTracker`](deer-flow/backend/app/haier_crm/business_log.py)，将底层 CRM-MCP 查询、五维公开情报检索与权威网页精读实时转化为业务人员一眼能懂的核验步骤（如分别调取的客户档案和商机条数、五维情报分类、中国政府采购网/巨潮资讯网等权威渠道名与原文标题），并在终版报告底部自动生成「本次研判数据核验摘要」（亦支持配置 `HAIER_LIVE_LOG_STYLE=technical` 切换技术终端日志排障）。
-   - **标准四模块、强制「口径说明」与全流程必达收敛 + 六层自动上下文压缩自愈**：内置技能规范零读盘预注入、`recursion_limit: 600`、单轮工具预算硬收敛锁（`tools=[]`）与空响应自愈机制，并集成 **政企CRM-MCP超大台账全量无损统计聚合 + 中文/JSON精准Token计量 + 四级渐进式请求自动压缩 + 模型网关真实窗口动态自学习与 3 轮应急压缩重试**（[`context_guard.py`](deer-flow/backend/app/haier_crm/context_guard.py)），彻底杜绝单轮重度检索与多轮话题追问下的大模型上下文超限报错，确保复杂战略客户研判 100% 稳定一次性完整产出「1. 战略客户基本面画像 -> 2. 海尔联动分析 -> 3. 综合风险评估 -> 4. 综合定级与决策建议」四大模块及每模块下方的 `> **口径说明：**`（高危信号自动触发红色警示卡片头与置顶高亮预警；超长报告按元素边界安全分片）。
+   - **[四模块报告与阅读指南](deer-flow/backend/docs/IM_CHANNEL_CONNECTIONS.md#飞书战略客户研判报告)**。核心提示先概括已核实的合作事实。正文依次呈现战略客户基本面画像、与海尔的关系、项目机会、综合风险评估与决策建议。第二章按 [MCP 取数顺序](deer-flow/skills/public/strategic-opportunity-analysis/references/opportunity-mcp.md#历史合作取数顺序)核实客户档案与商机，先写 2.1 历史合作情况，再写 2.2 合作机会点和 2.3 切入建议。各小节附口径说明，末尾列待核实事项、来源和范围。
+   - **[报告生成与长会话处理](deer-flow/backend/app/haier_crm/context_guard.py)**。网关预置技能规范，对超长台账进行汇总和上下文压缩。工具预算耗尽或模型空响应时，依据已采集的资料作答，说明未查全的部分。
 
 5. **10+ 人瞬时高并发全链路异步隔离与连接池架构（零排队阻塞、零凭证串号、防飞书频控）**
    - **通道高并发分发与非阻塞认证**：`channels.max_concurrency` 默认扩容至 `24`（入站有界队列 `1000`），网关主事件循环默认挂载 `64+` 线程异步 I/O 池，海尔 IAMA OAuth2 授权码换票全量卸载至工作线程并复用无状态 HTTP 连接池，杜绝多用户同时登录或提问时出现排队饥饿或事件循环阻塞。

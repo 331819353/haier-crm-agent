@@ -71,27 +71,50 @@ def _load_dotenv_dict(dotenv_path: Path) -> dict[str, str]:
     return entries
 
 
+def _assert_dashboard_and_relationship_order(text: str) -> None:
+    """核对完整报告与各类收尾指令均先展示看板，再按顺序列第二章的三个小节。"""
+    fields = ("海尔视角经营看板", "确权主体", "投入建议", "视角", "发布日期", "数据覆盖", "核心提示", "快照说明", "1. 战略客户基本面画像")
+    offset = 0
+    for field in fields:
+        offset = text.index(field, offset) + len(field)
+    assert text.index("2.1 历史合作情况") < text.index("2.2 合作机会点") < text.index("2.3 切入建议")
+
+
 def _sample_four_module_report(marker: str = "山东重工集团有限公司") -> str:
+    """提供含独立口径和二级标题的报告文本，覆盖收敛、空回复恢复和历史摘要的保留路径。"""
     return (
-        f"## {marker} 战略商机智能研判报告\n\n"
+        f"# {marker} · 海尔视角经营看板\n\n"
+        f"**确权主体** {marker}（信用代码待核实）｜国有控股｜注册资本待核实\n\n"
+        "**投入建议** 重点投入\n\n"
+        "**视角** 海尔集团政企｜**发布日期** 2026-12-14｜**数据覆盖** 近半年公开标讯、本级商机\n\n"
+        "> **核心提示** 本级有智慧楼宇与工业互联网在途商机。园区改造范围与设备接口待核实。\n\n"
+        "> **快照说明** 本情报为【2026-12-13】公开数据快照。内部记录截至 2026-12-14，决策前建议重新核实。\n\n"
         "### 1. 战略客户基本面画像\n"
         "- **客户概况**：大型装备制造国有骨干企业，聚焦重卡、工程机械与智慧园区升级。\n"
         "- **高管与决策链**：集团数字化部牵头发起，分管副总与招采委员会联合审批。\n"
         "- **客户诉求特征**：重视节能降碳指标与国产化工业互联网平台兼容性。\n\n"
         "> **口径说明：** 内部台账源自「政企CRM-MCP」（数据快照日期：2026-12-14，商机台账登记金额口径）；"
         "外部公开信息源自中国政府采购网及新华网（可信度评级：高）。\n\n"
-        "### 2. 海尔联动分析\n"
-        "- **历史合作概况**：在途商机覆盖智慧楼宇与卡奥斯工业互联网，详细回款与历史丢单明细内部无该数据，建议线下核实。\n"
-        "- **战略合作方向建议**：智慧楼宇磁悬浮节能改造 + 卡奥斯设备物联平台协同切入。\n"
-        "- **项目机会梳理**：智慧园区冷站升级项目处于方案推进窗口期。\n\n"
+        "### 2. 与海尔的关系\n"
+        "#### 2.1 历史合作情况\n"
+        "在途商机涉及智慧楼宇与工业互联网，签约状态待核实。\n\n"
+        "> **口径说明：** 政企CRM-MCP（2026-12-14），仅覆盖本级商机明细，不能据此确认成交。\n\n"
+        "#### 2.2 合作机会点\n"
+        "优先核实冷站节能改造与设备联网的协同需求。\n\n"
+        "> **口径说明：** 基于 2.1 的在途产业推断，尚待核实。\n\n"
+        "#### 2.3 切入建议\n"
+        "建议客户经理约园区设备部门核实改造范围，取得设备清单后再安排勘查。\n\n"
+        "> **口径说明：** 依据 2.2 的场景提出建议，客户尚未确认时间。\n\n"
+        "### 3. 项目机会\n"
+        "智慧园区冷站升级项目处于方案推进阶段，采购窗口待核实。\n\n"
         "> **口径说明：** 内部数据源自「政企CRM-MCP」（2026-12-14 时点在途台账）；外部标讯源自山东省公共资源交易中心（可信度评级：高）。\n\n"
-        "### 3. 综合风险评估\n"
+        "### 4. 综合风险评估与决策建议\n"
         "| 风险维度 | 风险等级 | 风险表现与应对提示 |\n"
         "| --- | --- | --- |\n"
         "| 竞品锁单风险 | 中 | 需提前锁定磁悬浮能效测试排他指标 |\n"
         "| 预算资金风险 | 低 | 国企技改专项预算充足 |\n\n"
         "> **口径说明：** 综合政企CRM-MCP商机阶段快照（2026-12-14）与国内主流财经媒体公开报道（可信度评级：中）。\n\n"
-        "### 4. 综合定级与决策建议\n"
+        "#### 4.3 综合定级与行动计划\n"
         "- **商机定级**：**战略深耕**\n"
         "- **资源建议**：组建海尔智慧楼宇 + 卡奥斯联合售前专班高层拜访。\n"
         "- **关键行动节点**：本月内完成园区能耗实测与标杆工厂参访。\n\n"
@@ -132,6 +155,7 @@ class _StubbornEndlessToolCallerModel(BaseChatModel):
                     "bound_tools": list(self.bound_tool_names),
                     "has_nudge": "<haier_convergence_nudge>" in combined_sys,
                     "has_lock": "<haier_convergence_lock>" in combined_sys,
+                    "lock": combined_sys.partition("<haier_convergence_lock>")[2],
                 }
             )
         if self.bound_tool_names:
@@ -242,14 +266,28 @@ class TestReportConvergenceAndE2EStability:
 
         # 验证技能规范与五维检索词库已完整预注入，明确指示免除 read_file 读盘
         assert "无需再调用 `read_file`" in HAIER_COMPLIANCE_SYSTEM_REMINDER
-        for required_module in (
+        # 斜杠激活会去掉技能正文，直接加载和飞书预注入必须提供同一份有序报告提纲。
+        skill = (DEERFLOW_ROOT / "skills/public/strategic-opportunity-analysis/SKILL.md").read_text(encoding="utf-8-sig")
+        framework = skill.split("## 四、", 1)[1].split("\n## ", 1)[0]
+        assert framework.split("\n", 1)[1].strip() in HAIER_COMPLIANCE_SYSTEM_REMINDER
+        _assert_dashboard_and_relationship_order(framework)
+        for prompt in (skill, HAIER_COMPLIANCE_SYSTEM_REMINDER):
+            assert "顶部不放风险预警" in prompt
+            assert "置顶预警" not in prompt and "顶部必须高亮" not in prompt
+        headings = re.findall(r"^#{3,4} \d.+$", framework, re.MULTILINE)
+        assert headings == re.findall(r"^#{3,4} \d.+$", HAIER_COMPLIANCE_SYSTEM_REMINDER, re.MULTILINE)
+        assert [h for h in headings if h.startswith("### ")] == [
             "### 1. 战略客户基本面画像",
-            "### 2. 海尔联动分析",
-            "### 3. 综合风险评估",
-            "### 4. 综合定级与决策建议",
-            "> **口径说明：**",
-        ):
-            assert required_module in HAIER_COMPLIANCE_SYSTEM_REMINDER
+            "### 2. 与海尔的关系",
+            "### 3. 项目机会",
+            "### 4. 综合风险评估与决策建议",
+        ]
+        assert [h for h in headings if h.startswith("#### 2.")] == [
+            "#### 2.1 历史合作情况",
+            "#### 2.2 合作机会点",
+            "#### 2.3 切入建议",
+        ]
+        assert "> **口径说明：**" in HAIER_COMPLIANCE_SYSTEM_REMINDER
 
         # 验证 0 命中检索自动附带防死循环 guidance
         set_cn_search_provider_override(lambda q, cap: [])
@@ -318,7 +356,7 @@ class TestReportConvergenceAndE2EStability:
         final_ai = turn1_messages[-1]
         assert isinstance(final_ai, AIMessage)
         assert "The run stopped at its step limit" not in str(final_ai.content)
-        for mod_title in ("战略客户基本面画像", "海尔联动分析", "综合风险评估", "综合定级与决策建议"):
+        for mod_title in ("战略客户基本面画像", "与海尔的关系", "项目机会", "综合风险评估与决策建议"):
             assert mod_title in str(final_ai.content)
 
         # 第 1～8 次模型调用绑定了 web_search（共产生 8 轮工具调用），第 9 次进入模型前触发 turn_rounds >= 8 硬锁 -> bound_tools == []
@@ -327,6 +365,7 @@ class TestReportConvergenceAndE2EStability:
         assert any(item["has_nudge"] for item in call_history[5:8]), "第 5～7 轮必须注入软收敛提醒 <haier_convergence_nudge>"
         assert call_history[8]["bound_tools"] == [], "第 8 轮工具返回后必须硬锁定 tools=[]"
         assert call_history[8]["has_lock"] is True, "硬锁定时必须注入 <haier_convergence_lock> 强制合成指令"
+        _assert_dashboard_and_relationship_order(call_history[8]["lock"])
 
         emitted_text = "\n".join(e.formatted for e in emitted_events)
         assert "已达单轮工具收敛阈值(轮次=8, 调用=8)，锁定工具集并进入最终四模块研判报告生成" in emitted_text
@@ -390,7 +429,7 @@ class TestReportConvergenceAndE2EStability:
         final_text = str(out["messages"][-1].content)
         assert "The model completed the tool run but returned no final response" not in final_text
         assert "### 1. 战略客户基本面画像" in final_text
-        assert "### 4. 综合定级与决策建议" in final_text
+        assert "### 4. 综合风险评估与决策建议" in final_text
         assert len(inv_log) == 3
         assert inv_log[1]["has_tool_msg"] is True and inv_log[1]["has_recovery"] is False
         assert inv_log[2]["has_recovery"] is True and inv_log[2]["bound_tools"] == []
@@ -423,6 +462,8 @@ class TestReportConvergenceAndE2EStability:
         sync_res = mw.wrap_model_call(sync_req, _sync_handler)
         assert len(sync_calls) == 2
         assert sync_calls[1].tools == []
+        recovery = str(sync_calls[1].system_message.content).partition("<haier_empty_response_recovery>")[2]
+        _assert_dashboard_and_relationship_order(recovery)
         assert "同步恢复验证" in str(sync_res.result[-1].content)
 
     @pytest.mark.asyncio
@@ -608,11 +649,13 @@ class TestReportConvergenceAndE2EStability:
         # 2. 四大标准模块、四档官方定级之一与模块级「口径说明」必须全部齐全
         for required_section in (
             "战略客户基本面画像",
-            "海尔联动分析",
-            "综合风险评估",
-            "综合定级与决策建议",
+            "与海尔的关系",
+            "项目机会",
+            "综合风险评估与决策建议",
         ):
             assert required_section in report_text, f"最终报告缺失核心模块「{required_section}」"
+        _assert_dashboard_and_relationship_order(report_text)
+        assert "政企CRM-MCP" in report_text[report_text.index("2.1 历史合作情况") : report_text.index("2.2 合作机会点")]
 
         assert any(
             grade in report_text for grade in ("战略深耕", "重点跟进", "长期培育", "审慎控制投入")
@@ -631,6 +674,7 @@ class TestReportConvergenceAndE2EStability:
         ]
         assert "opportunity_mcp_query" in tool_calls_used, f"未调用内部政企CRM-MCP工具: {tool_calls_used}"
         assert "web_search" in tool_calls_used, f"未调用国内公开情报检索工具: {tool_calls_used}"
+        assert tool_calls_used.index("opportunity_mcp_query") < tool_calls_used.index("web_search")
         assert "read_file" not in tool_calls_used, f"技能与检索词库已预注入，不应再浪费步数调用 read_file: {tool_calls_used}"
 
         emitted_tags = {e.tag for e in emitted_logs}
@@ -905,7 +949,7 @@ class TestReportConvergenceAndE2EStability:
             res2 = await mw.awrap_model_call(req2, _strict_6k_gateway_handler)
             assert len(seen_attempts) == 1, f"自学习真实窗口后应前置一次命中不再撞墙，实际尝试 tokens={seen_attempts}"
             assert seen_attempts[0] <= 7500
-            assert "### 4. 综合定级与决策建议" in str(res2.result[-1].content)
+            assert "### 4. 综合风险评估与决策建议" in str(res2.result[-1].content)
         finally:
             reset_learned_provider_context_windows()
 
@@ -1569,7 +1613,7 @@ class TestReportConvergenceAndE2EStability:
             last_ai = step_res.result[-1]
             if not getattr(last_ai, "tool_calls", None):
                 locked_at_round = step
-                assert "### 4. 综合定级与决策建议" in str(last_ai.content)
+                assert "### 4. 综合风险评估与决策建议" in str(last_ai.content)
                 break
 
         # 第 1..25 次模型调用各发出 1 轮工具调用（累计满 25 轮），第 26 次进入模型前即触发 25/25 硬上限锁定 tools=[] 输出终版报告！
@@ -1689,8 +1733,11 @@ class TestCrossSessionMemoryIsolationAndProactiveClarification:
             "帮我分析一下商机",
             "看看最近有什么招标动态",
             "它的合作风险和定级怎么样？",
+            "分析一下与海尔的关系、合作机会点和切入建议",
             "--- BEGIN USER INPUT ---\n[Input encoding: HTML entities (&amp; &lt; &gt;)]\n分析一下这家公司的高管和决策链\n--- END USER INPUT ---",
             "你好，帮我做一份战略客户商机研判报告",
+            "请生成海尔视角经营看板",
+            "帮我做一份经营看板",
         ):
             reason, residual = detect_new_session_clarification_need([HumanMessage(id="u_new", content=vague_prompt)])
             assert reason == "missing_subject", f"未指定主体提问应触发 missing_subject: {vague_prompt!r} -> {(reason, residual)}"
@@ -1705,6 +1752,8 @@ class TestCrossSessionMemoryIsolationAndProactiveClarification:
         # 3. 明确客户名、常用企业简称或商机编号/信用代码 -> 直接放行，绝不过度反问
         for clear_prompt in (
             "分析一下山东高速",
+            "分析山东重工与海尔的关系",
+            "生成山东重工集团的海尔视角经营看板",
             "帮我研判青岛大学附属医院的商机",
             "国家电网近期有哪些招投标机会",
             "华为",

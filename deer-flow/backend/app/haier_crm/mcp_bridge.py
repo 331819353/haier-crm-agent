@@ -751,7 +751,7 @@ def compact_oversized_mcp_body(
         owner_parts = [f"{ow}({cnt}条)" for ow, cnt in owner_counts.most_common(10)]
 
         summary_lines = [
-            f"【全量台账无损聚合统计（已对本次返回的全部 {total_n} 条商机记录 100% 精确汇总，可直接用于「历史合作概况」统计）】",
+            f"【全量台账无损聚合统计（仅覆盖本次返回的 {total_n} 条商机，供「2.1 历史合作情况」参考，不能据此确认成交或回款）】",
             f"- 商机记录规模：{total_banner}",
             f"- 登记商机金额汇总：{amt_line}",
             f"- 客户主体识别：{', '.join(customer_names[:8]) or '见明细'}"

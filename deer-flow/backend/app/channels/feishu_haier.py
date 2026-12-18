@@ -14,7 +14,7 @@
    - 不再拆分飞书子话题（`reply_in_thread=False`），同一个飞书群组（或单聊）共享当前活跃探讨会话记忆：当群内有 `@机器人` 询问时，直接基于当前询问与群组历史会话记忆在群内回答（个人凭证仍严格按当前发言人 `sender_open_id` 隔离且仅本人可见）。
    - 每条返回回答卡片底部均附带 `开启新的探讨` 按钮（亦支持 `@机器人 /new` 或 `@机器人 开启新的探讨` 指令），点击即可一键隔离旧记忆、开启全新的探讨会话。
    - 群聊（`chat_type != "p2p"`）强制校验 `@机器人` 提及（忽略 `@所有人` 广播）。
-   - 命中高危信号（`竞品已锁单` / `关键决策人离职` / `预算取消` / `高危`）时自动将报告卡片头部切换为红色警示模板（`template="red"`）。
+   - 综合报告按经营看板展示确权主体和投入建议，正文中的风险信息不改变卡头。
    - 超 24KB 长报告多卡片分片时保护 `> **口径说明：**` 引用块完整不断裂，并在返回消息末尾卡片底部附带 `开启新的探讨` 按钮。
 """
 
@@ -67,15 +67,6 @@ BLOCKED_POST_ELEMENT_TAGS: frozenset[str] = frozenset(
         "folder",
         "emotion_img",
     }
-)
-
-# 高危风险信号识别正则（严格遵循 SKILL.md 第五章第 3 条：触发高危信号时强制在报告顶部高亮提醒）
-_NEGATED_HIGH_RISK_RE = re.compile(
-    r"(?:无|未发现|未见|未触发|不存在|暂无|未出现|非)\s*(?:任何\s*)?"
-    r"(?:高危信号|高危预警|高危风险|高危|竞品已锁单|关键决策人离职|核心决策人离职|预算取消)"
-)
-_POSITIVE_HIGH_RISK_RE = re.compile(
-    r"(?:竞品已锁单|关键决策人离职|核心决策人离职|主要领导被查|关键决策人被查|预算取消|预算已取消|项目已取消|高危信号|高危预警|触发高危|🚨\s*高危|【高危】|\[高危\]|高危)"
 )
 
 _KOUJING_MARKER = "口径说明"
@@ -705,13 +696,14 @@ def build_v2_callout_panel(
     """构建飞书 Card Schema 2.0 原生高亮标注容器面板（`interactive_container`）。
 
     飞书卡片 JSON 2.0 编译器不支持云文档的 `callout` 标签（会报错 `230099 / 200621: not support tag: callout`），
-    标准做法为使用带圆角边框与语义浅色底纹的 `interactive_container` 承载「口径说明」、高危预警及引用块。
+    标准做法为使用带圆角边框与语义浅色底纹的 `interactive_container` 承载「核心提示」「口径说明」及其他引用块。
     """
     palette: dict[str, tuple[str, str]] = {
         "grey": ("grey", "grey"),
         "red": ("red-50", "red"),
         "orange": ("orange-50", "orange"),
         "blue": ("blue-50", "blue"),
+        "summary": ("blue-50", "orange"),
         "green": ("green-50", "green"),
     }
     bg_style, border_color = palette.get(tone, ("grey", "grey"))
@@ -1209,16 +1201,8 @@ def build_compact_result_card(
 
 
 # ---------------------------------------------------------------------------
-# 研判报告卡片润色：高危红头检测、`口径说明` 无损分片与底部快捷操作栏
+# 研判报告卡片润色：经营看板、`口径说明` 无损分片与底部快捷操作栏
 # ---------------------------------------------------------------------------
-
-
-def has_high_risk_signal(text: str) -> bool:
-    """检测报告正文是否命中非否定语义的高危风险信号（依据 `SKILL.md` 第五章第 3 条）。"""
-    if not isinstance(text, str) or not text:
-        return False
-    scrubbed = _NEGATED_HIGH_RISK_RE.sub("", text)
-    return bool(_POSITIVE_HIGH_RISK_RE.search(scrubbed))
 
 
 def _line_bounds(text: str, pos: int) -> tuple[int, int]:
@@ -1302,18 +1286,12 @@ _V2_REDUNDANT_REPORT_H1_RE = re.compile(
     r"^(?:【[^】]*报告】\s*)?(?P<subject>.*?)(?:战略(?:用户)?商机|商机智能|客户商机)?(?:智能)?(?:研判|分析|评估)报告[】\s]*$"
 )
 _V2_LEADING_EMOJI_RE = re.compile(r"^[\U0001F300-\U0001FAFF\u2600-\u27BF📌📊🚨⚠️🛡️💡🔍📋🏢🔗⚖️🎯🔹▍▪⏱️🖥️📏]")
-_V2_STANDALONE_HIGH_RISK_ALERT_RE = re.compile(r"^[ \t]*(?:🚨|⚠️|\*{0,2}【?高危(?:预警|风险|信号|提示|提醒))")
 
-_OPPORTUNITY_RATING_SPECS: tuple[tuple[str, str], ...] = (
-    ("战略深耕", "blue"),
-    ("重点跟进", "turquoise"),
-    ("长期培育", "wathet"),
-    ("审慎控制投入", "orange"),
-)
+# 只匹配看板开头的独立字段，避免引用、数据行或正文中的备选方案被误当作投入建议。
+_DASHBOARD_TITLE_RE = re.compile(r"^.+?\s*·\s*海尔视角经营看板$")
+_DASHBOARD_ENTITY_RE = re.compile(r"确权主体[：:\s]+(?P<entity>.+)")
+_DASHBOARD_INVESTMENT_RE = re.compile(r"投入建议[：:\s]+(重点投入|重点跟进|长期培育|审慎控制投入|待核实)[。 ]*")
 
-_EXPLICIT_RATING_RE = re.compile(
-    r"(?:商机定级|综合定级|建议定级|定级结论|评级结论)[：:\s]*\*{0,2}【?(战略深耕|重点跟进|长期培育|审慎控制投入)】?\*{0,2}"
-)
 
 _INLINE_BADGE_COLOR_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<!'>)(可信度(?:评级)?[：:]\s*高)(?!</font>)"), "<font color='green'>\\1</font>"),
@@ -1534,81 +1512,68 @@ def _render_table_as_structured_panel(
 def extract_report_header_metadata(
     markdown_text: str,
     *,
-    is_high_risk: bool = False,
-) -> tuple[str, str | None, list[dict[str, Any]]]:
-    """提取研判报告顶部主体副标题与定级/风险彩色标签（`text_tag_list`），并剥离与卡片头重复的首行 `# ...报告` 标题。"""
-    if not isinstance(markdown_text, str) or not markdown_text.strip():
-        return markdown_text or "", None, []
-
-    lines = markdown_text.splitlines()
-    subtitle: str | None = None
-
-    # 跳过前导空白与前导元数据引用块（如源消息预览或附件屏蔽提示），检查首个正文章节标题是否为冗余总标题
-    idx = 0
-    while idx < len(lines):
-        s = lines[idx].strip()
-        if not s or s.startswith(">"):
-            idx += 1
-            continue
-        heading_match = _V2_ATX_HEADING_RE.match(lines[idx])
-        if heading_match and len(heading_match.group("hashes")) <= 2:
-            clean_title = _strip_wrapping_bold(heading_match.group("title")).strip()
-            if not _V2_NUMBERED_MODULE_TITLE_RE.match(clean_title):
-                h1_match = _V2_REDUNDANT_REPORT_H1_RE.match(clean_title)
-                if h1_match is not None:
-                    raw_subject = (h1_match.group("subject") or "").strip(" ：:-—|｜【】[]《》")
-                    if raw_subject and len(raw_subject) <= 48:
-                        subtitle = raw_subject
-                    del lines[idx]
-                    while idx < len(lines) and not lines[idx].strip():
-                        del lines[idx]
-        break
-
-    cleaned_markdown = "\n".join(lines)
-
-    # 提取四档标准商机定级胶囊标签（优先匹配「商机定级：XXX」显式声明）
-    detected_rating: tuple[str, str] | None = None
-    explicit_hit = _EXPLICIT_RATING_RE.search(cleaned_markdown)
-    if explicit_hit:
-        rating_name = explicit_hit.group(1)
-        for label, color in _OPPORTUNITY_RATING_SPECS:
-            if label == rating_name:
-                detected_rating = (label, color)
-                break
-    if detected_rating is None:
-        for label, color in _OPPORTUNITY_RATING_SPECS:
-            if label in cleaned_markdown:
-                detected_rating = (label, color)
-                break
-
+    is_streaming: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """从报告开头提取卡头和剩余正文。只读看板字段，保留消息预览、日志及第四章的完整证据。"""
+    default_title = "⏳ 海尔政企战略商机智能研判 · 实时执行中" if is_streaming else "📊 海尔政企战略商机智能研判报告"
+    header: dict[str, Any] = {
+        "template": "wathet" if is_streaming else "blue",
+        "title": {"tag": "plain_text", "content": default_title},
+    }
     tags: list[dict[str, Any]] = []
-    if detected_rating is not None:
-        tags.append(
-            {
-                "tag": "text_tag",
-                "text": {"tag": "plain_text", "content": detected_rating[0]},
-                "color": detected_rating[1],
-            }
-        )
+    if is_streaming:
+        tags.append({"tag": "text_tag", "text": {"tag": "plain_text", "content": "实时流式"}, "color": "wathet"})
+        header["text_tag_list"] = tags
 
-    if is_high_risk:
-        tags.append(
-            {
-                "tag": "text_tag",
-                "text": {"tag": "plain_text", "content": "高危风险预警"},
-                "color": "red",
-            }
-        )
-    elif _KOUJING_MARKER in cleaned_markdown or "综合风险评估" in cleaned_markdown:
-        tags.append(
-            {
-                "tag": "text_tag",
-                "text": {"tag": "plain_text", "content": "风险可控"},
-                "color": "green",
-            }
-        )
+    # 只跳过通道添加的前缀。运行日志围栏内的标题示例不能替换真实的卡头。
+    lines = (markdown_text or "").splitlines()
+    idx = 0
+    while idx < len(lines) and (not lines[idx].strip() or lines[idx].lstrip().startswith(">")):
+        idx += 1
+    if is_streaming and idx < len(lines) and lines[idx].startswith("🖥️ **Agent 实时运行日志**"):
+        idx = next((i for i in range(idx + 1, len(lines)) if lines[i].strip() == "---"), len(lines))
+    if idx < len(lines) and lines[idx].strip() == "---":
+        idx += 1
+        while idx < len(lines) and not lines[idx].strip():
+            idx += 1
+    heading = _V2_ATX_HEADING_RE.match(lines[idx]) if idx < len(lines) else None
+    if not heading or len(heading.group("hashes")) > 2:
+        return markdown_text, header
 
-    return cleaned_markdown, subtitle, tags[:3]
+    title = _strip_wrapping_bold(heading.group("title"))
+    if _DASHBOARD_TITLE_RE.fullmatch(title):
+        header["template"] = "blue"
+        header["title"]["content"] = title
+        # 仅提升连续的确权行和明确的投入建议。流式残行、未知标签或合并的长段落留在正文。
+        end = idx + 1
+        for field_re in (_DASHBOARD_ENTITY_RE, _DASHBOARD_INVESTMENT_RE):
+            while end < len(lines) and not lines[end].strip():
+                end += 1
+            if end == len(lines):
+                break
+            field_text = lines[end].replace("**", "").strip()
+            match = field_re.fullmatch(field_text)
+            if not match or len(field_text) > 120 or field_text.endswith("▉"):
+                continue
+            if field_re is _DASHBOARD_ENTITY_RE:
+                header["subtitle"] = {"tag": "plain_text", "content": f"确权主体：{match.group('entity')}"}
+            else:
+                tags.insert(0, {"tag": "text_tag", "text": {"tag": "plain_text", "content": match.group(1)}, "color": "blue"})
+                header["text_tag_list"] = tags
+            end += 1
+        del lines[idx:end]
+    else:
+        # 兼容旧版总标题。普通问答和编号章节保持原样。
+        legacy = _V2_REDUNDANT_REPORT_H1_RE.match(title)
+        if not legacy or _V2_NUMBERED_MODULE_TITLE_RE.match(title):
+            return markdown_text, header
+        subject = legacy.group("subject").strip(" ：:-—|｜【】[]《》")
+        if len(subject) > 48:
+            return markdown_text, header
+        if subject:
+            header["subtitle"] = {"tag": "plain_text", "content": subject}
+        del lines[idx]
+    return "\n".join(lines).strip("\n"), header
 
 
 def _format_v2_heading_markdown(level: int, raw_title: str) -> str:
@@ -1629,7 +1594,7 @@ def _format_v2_heading_markdown(level: int, raw_title: str) -> str:
 
 
 def _compile_blockquote_element(quote_lines: list[str], *, allow_containers: bool = True) -> dict[str, Any] | None:
-    """将剥离了全部前导 `>` 符号的引用块分类编译为「口径说明」灰底面板、高危红底警示面板或蓝底引用面板。"""
+    """按引用块的用途渲染核心提示、快照说明和数据口径，普通引用保留统一蓝色底纹。"""
     normalized_lines = [line.rstrip() for line in quote_lines]
     while normalized_lines and not normalized_lines[0].strip():
         normalized_lines.pop(0)
@@ -1639,8 +1604,15 @@ def _compile_blockquote_element(quote_lines: list[str], *, allow_containers: boo
         return None
 
     joined = "\n".join(normalized_lines).strip()
-    formatted = _sanitize_inline_markdown(joined)
+    label = joined.replace("**", "").lstrip()
+    if label.startswith(("核心提示", "快照说明")):
+        # 仅强调摘要区域，禁用关键词着色。快照说明放在摘要下方，用普通正文呈现。
+        formatted = _sanitize_inline_markdown(joined, highlight_badges=False)
+        if allow_containers and label.startswith("核心提示"):
+            return build_v2_callout_panel(formatted, tone="summary")
+        return {"tag": "markdown", "content": formatted}
 
+    formatted = _sanitize_inline_markdown(joined)
     if _KOUJING_MARKER in joined:
         if not _V2_LEADING_EMOJI_RE.match(formatted):
             formatted = f"📏 {formatted}"
@@ -1656,14 +1628,6 @@ def _compile_blockquote_element(quote_lines: list[str], *, allow_containers: boo
         )
     ):
         return build_v2_callout_panel(formatted, tone="grey") if allow_containers else {"tag": "markdown", "content": formatted}
-
-    if "正在实时生成研判报告" in joined:
-        return build_v2_callout_panel(formatted, tone="blue") if allow_containers else {"tag": "markdown", "content": formatted}
-
-    if has_high_risk_signal(joined):
-        if not _V2_LEADING_EMOJI_RE.match(formatted):
-            formatted = f"🚨 {formatted}"
-        return build_v2_callout_panel(formatted, tone="red") if allow_containers else {"tag": "markdown", "content": formatted}
 
     return build_v2_callout_panel(formatted, tone="blue") if allow_containers else {"tag": "markdown", "content": formatted}
 
@@ -1681,7 +1645,7 @@ def compile_markdown_to_feishu_v2_elements(
     1. 完整保护 ```` ```text ... ``` ```` 代码围栏（流式输出未闭合时自动补齐闭合围栏）。
     2. 一至三级章节标题前自动插入原生 `{"tag": "hr"}` 分隔线并编译为 `## 📌 ...` 视觉标题；四至六级深层子标题转为 `**▍ 子标题**`，零裸露 `###`/`####`。
     3. GFM 管道表格编译为飞书 Card 2.0 原生 `table` 组件（单卡上限默认 4 个，超限表格自动降级为无裸 `|` 的结构化键值面板；流式半截表头平滑过渡不闪烁 `|---|`）。
-    4. `> **口径说明：**`、高危预警与常规 `>` 引用块剥离全部裸 `>` 符号后编译为语义配色的 `interactive_container` 标注面板。
+    4. `> **口径说明：**`、核心提示与常规 `>` 引用块剥离全部裸 `>` 符号后编译为语义配色的 `interactive_container` 标注面板。
     5. 独立 `---` / `***` / `___` 编译为原生 `{"tag": "hr"}`。
     """
     if not isinstance(markdown_text, str):
@@ -1724,11 +1688,7 @@ def compile_markdown_to_feishu_v2_elements(
         paragraph_buf.clear()
         if not raw_para.strip():
             return
-        formatted_para = _sanitize_inline_markdown(raw_para)
-        if allow_containers and _V2_STANDALONE_HIGH_RISK_ALERT_RE.match(raw_para) and has_high_risk_signal(raw_para):
-            elements.append(build_v2_callout_panel(formatted_para, tone="red"))
-            return
-        _append_markdown_chunk(formatted_para)
+        _append_markdown_chunk(_sanitize_inline_markdown(raw_para))
 
     i = 0
     while i < total_lines:
@@ -1786,7 +1746,7 @@ def compile_markdown_to_feishu_v2_elements(
             i += 1
             continue
 
-        # 5. 引用块（> **口径说明：** / 高危告警引用 / 普通引用）：彻底剥离全部前导 `>`
+        # 5. 引用块（> **口径说明：** / 核心提示 / 普通引用）：彻底剥离全部前导 `>`
         quote_match = _V2_BLOCKQUOTE_LINE_RE.match(line)
         if quote_match is not None:
             _flush_paragraph()
@@ -1794,6 +1754,9 @@ def compile_markdown_to_feishu_v2_elements(
             while i < total_lines:
                 qm = _V2_BLOCKQUOTE_LINE_RE.match(lines[i])
                 if qm is None:
+                    break
+                # 模型有时省略引用块之间的空行，快照说明仍须与核心提示分开显示。
+                if quote_lines and qm.group("body").lstrip(" *").startswith("快照说明"):
                     break
                 quote_lines.append(qm.group("body"))
                 i += 1
@@ -1946,26 +1909,13 @@ def _build_haier_footer_elements(
 def _assemble_haier_report_card_v2(
     body_elements: list[dict[str, Any]],
     *,
-    is_high_risk: bool,
-    subtitle: str | None = None,
-    header_tags: list[dict[str, Any]] | None = None,
+    report_header: dict[str, Any],
     part_index: int | None = None,
     total_parts: int | None = None,
 ) -> str:
-    """组装完整的海尔战略商机研判报告飞书 Card Schema 2.0 JSON 字符串。"""
-    header_title = (
-        "🚨 战略商机智能研判报告（触发高危风险预警）"
-        if is_high_risk
-        else "📊 海尔政企战略商机智能研判报告"
-    )
-    header: dict[str, Any] = {
-        "template": "red" if is_high_risk else "blue",
-        "title": {"tag": "plain_text", "content": header_title},
-    }
-    if isinstance(subtitle, str) and subtitle.strip():
-        header["subtitle"] = {"tag": "plain_text", "content": subtitle.strip()}
-
-    effective_tags = list(header_tags or [])
+    """复用解析好的看板卡头，只在当前分片的副本中附加页码，确保字节预算和实际组装一致。"""
+    header = report_header.copy()
+    effective_tags = header.get("text_tag_list", [])
     if part_index is not None and total_parts is not None and total_parts > 1:
         effective_tags = effective_tags[:2] + [
             {
@@ -1992,53 +1942,17 @@ def _assemble_haier_report_card_v2(
     return json.dumps(card, ensure_ascii=False)
 
 
-def _extract_streaming_report_body_for_risk_check(markdown_text: str) -> str:
-    """在流式进度卡中仅对实际报告正文部分执行高危信号检测，避免检索关键词误触发红头告警。"""
-    stripped = (markdown_text or "").lstrip()
-    if stripped.startswith(">") and "智能研判核验进度" in stripped.split("\n", 1)[0]:
-        return ""
-    if stripped.startswith(">") and "正在实时生成研判报告" in stripped.split("\n", 1)[0]:
-        parts = re.split(r"\n[ \t]*---+[ \t]*\n", stripped, maxsplit=1)
-        return parts[1] if len(parts) > 1 else ""
-    if stripped.startswith("🖥️ **Agent 实时运行日志**"):
-        parts = re.split(r"\n[ \t]*---+[ \t]*\n", stripped, maxsplit=1)
-        return parts[1] if len(parts) > 1 else ""
-    return markdown_text
-
-
 def build_haier_streaming_card_v2(markdown_text: str) -> str:
     """构建实时运行进度与流式报告输出期（`is_final=False`）的飞书 Card Schema 2.0 卡片 JSON。
 
     与终版报告卡保持完全一致的 `"schema": "2.0"`，确保飞书 `im.v1.message.patch` 全程零版本冲突（防 `200830`）。
     """
-    risk_probe_text = _extract_streaming_report_body_for_risk_check(markdown_text)
-    is_high_risk = has_high_risk_signal(risk_probe_text) if risk_probe_text else False
-    cleaned_md, subtitle, tags = extract_report_header_metadata(markdown_text, is_high_risk=is_high_risk)
+    cleaned_md, header = extract_report_header_metadata(markdown_text, is_streaming=True)
     body_elements = compile_markdown_to_feishu_v2_elements(
         cleaned_md,
         is_streaming=True,
         max_tables=FEISHU_V2_MAX_TABLES_PER_CARD,
     )
-    header: dict[str, Any] = {
-        "template": "red" if is_high_risk else "wathet",
-        "title": {
-            "tag": "plain_text",
-            "content": "⏳ 海尔政企战略商机智能研判 · 实时执行中",
-        },
-        "text_tag_list": (
-            tags[:2]
-            + [
-                {
-                    "tag": "text_tag",
-                    "text": {"tag": "plain_text", "content": "实时流式"},
-                    "color": "wathet",
-                }
-            ]
-        )[:3],
-    }
-    if subtitle:
-        header["subtitle"] = {"tag": "plain_text", "content": subtitle}
-
     card: dict[str, Any] = {
         "schema": "2.0",
         "config": {"wide_screen_mode": True, "update_multi": True},
@@ -2070,7 +1984,7 @@ def build_haier_streaming_card_v2(markdown_text: str) -> str:
 def build_haier_final_card_content(
     formatted_markdown: str,
     *,
-    is_high_risk: bool,
+    is_high_risk: bool = False,
     include_actions: bool,
     chat_id: str,
     chat_type: str | None = None,
@@ -2078,12 +1992,9 @@ def build_haier_final_card_content(
     show_reauth_button: bool = False,
     execution_trace_summary: str | None = None,
 ) -> str:
-    """构建带高危红头、定级彩色标签、原生表格/标注面板、核验耗时摘要与底部快捷按钮的终版 Card Schema 2.0 报告卡片 JSON。"""
-    del topic_id
-    cleaned_md, subtitle, header_tags = extract_report_header_metadata(
-        formatted_markdown,
-        is_high_risk=is_high_risk,
-    )
+    """生成带经营看板、表格、口径面板与快捷按钮的终版报告。旧调用方的风险参数不参与展示。"""
+    del topic_id, is_high_risk
+    cleaned_md, header = extract_report_header_metadata(formatted_markdown)
     elements = compile_markdown_to_feishu_v2_elements(
         cleaned_md,
         is_streaming=False,
@@ -2098,12 +2009,7 @@ def build_haier_final_card_content(
                 execution_trace_summary=execution_trace_summary,
             )
         )
-    return _assemble_haier_report_card_v2(
-        elements,
-        is_high_risk=is_high_risk,
-        subtitle=subtitle,
-        header_tags=header_tags,
-    )
+    return _assemble_haier_report_card_v2(elements, report_header=header)
 
 
 def _is_koujing_container_element(el: dict[str, Any]) -> bool:
@@ -2218,7 +2124,7 @@ def _group_v2_elements_into_atomic_units(
 def split_haier_final_cards_v2(
     composed_markdown: str,
     *,
-    is_high_risk: bool,
+    is_high_risk: bool = False,
     chat_id: str,
     chat_type: str | None = None,
     topic_id: str | None = None,
@@ -2233,11 +2139,8 @@ def split_haier_final_cards_v2(
     1. 每张卡片双重 JSON 转义后的请求体体积 `<= max_card_bytes`（默认 24KB，远低于飞书 30KB `230025` 阈值）；
     2. 每张卡片内原生 `table` 组件数量 `<= 4`（低于飞书单卡 5 个表格上限），若最后一张合并截断卡仍有超额表格则自动转为结构化键值面板。
     """
-    del topic_id
-    cleaned_md, subtitle, header_tags = extract_report_header_metadata(
-        composed_markdown,
-        is_high_risk=is_high_risk,
-    )
+    del topic_id, is_high_risk  # 保留旧调用签名，所有分片均使用同一个经营看板卡头。
+    cleaned_md, header = extract_report_header_metadata(composed_markdown)
     # 先不设全局表格上限编译全量 AST，再按每张分片卡 <= 4 个原生表格与 <= 24KB 字节预算进行分装
     raw_elements = compile_markdown_to_feishu_v2_elements(
         cleaned_md,
@@ -2254,9 +2157,7 @@ def split_haier_final_cards_v2(
     shell_overhead = _double_escaped_json_bytes(
         _assemble_haier_report_card_v2(
             [{"tag": "markdown", "content": ""}],
-            is_high_risk=is_high_risk,
-            subtitle=subtitle,
-            header_tags=header_tags,
+            report_header=header,
             part_index=9,
             total_parts=9,
         )
@@ -2276,9 +2177,7 @@ def split_haier_final_cards_v2(
             trial_bucket = trial_bucket[1:]
         trial_card_str = _assemble_haier_report_card_v2(
             trial_bucket,
-            is_high_risk=is_high_risk,
-            subtitle=subtitle,
-            header_tags=header_tags,
+            report_header=header,
             part_index=1,
             total_parts=2,
         )
@@ -2311,9 +2210,7 @@ def split_haier_final_cards_v2(
     last_with_footer = [*card_element_buckets[-1], *footer_elements]
     last_card_probe = _assemble_haier_report_card_v2(
         last_with_footer,
-        is_high_risk=is_high_risk,
-        subtitle=subtitle,
-        header_tags=header_tags,
+        report_header=header,
         part_index=len(card_element_buckets),
         total_parts=max(2, len(card_element_buckets)),
     )
@@ -2345,9 +2242,7 @@ def split_haier_final_cards_v2(
         serialized_cards.append(
             _assemble_haier_report_card_v2(
                 safe_bucket,
-                is_high_risk=is_high_risk,
-                subtitle=subtitle,
-                header_tags=header_tags,
+                report_header=header,
                 part_index=idx if total_parts > 1 else None,
                 total_parts=total_parts if total_parts > 1 else None,
             )
@@ -2375,6 +2270,22 @@ def _downgrade_table_element_to_panel(table_el: dict[str, Any], *, allow_contain
     return _render_table_as_structured_panel(headers, matrix_rows, allow_containers=allow_containers)
 
 
+def _dashboard_header_details(header: dict[str, Any]) -> list[str]:
+    """将经营看板的主体与投入标签还原为可读行，供纯文本回放和基础卡片降级共用。"""
+    title = header.get("title")
+    if not isinstance(title, dict) or not _DASHBOARD_TITLE_RE.fullmatch(str(title.get("content") or "")):
+        return []
+    details: list[str] = []
+    subtitle = header.get("subtitle")
+    if isinstance(subtitle, dict) and subtitle.get("content"):
+        details.append(str(subtitle["content"]))
+    for tag in header.get("text_tag_list") or []:
+        text = tag.get("text") if isinstance(tag, dict) else None
+        if isinstance(text, dict) and tag.get("color") == "blue" and text.get("content"):
+            details.append(f"投入建议 {text['content']}")
+    return details
+
+
 def downgrade_card_v2_to_safe_markdown_card(
     card_json_or_markdown: str,
     *,
@@ -2392,36 +2303,9 @@ def downgrade_card_v2_to_safe_markdown_card(
 
     if parsed_card is None:
         raw_md = card_json_or_markdown if isinstance(card_json_or_markdown, str) else str(card_json_or_markdown or "")
-        is_high_risk = has_high_risk_signal(raw_md)
-        cleaned_md, _sub, _tags = extract_report_header_metadata(raw_md, is_high_risk=is_high_risk)
-        safe_elements = compile_markdown_to_feishu_v2_elements(
-            cleaned_md,
-            is_streaming=is_streaming,
-            max_tables=0,
-            allow_containers=False,
-        )
-        title = (
-            "⏳ 海尔政企战略商机智能研判 · 实时执行中"
-            if is_streaming
-            else (
-                "🚨 战略商机智能研判报告（触发高危风险预警）"
-                if is_high_risk
-                else "📊 海尔政企战略商机智能研判报告"
-            )
-        )
-        template = "red" if is_high_risk else ("wathet" if is_streaming else "blue")
-        return json.dumps(
-            {
-                "schema": "2.0",
-                "config": {"wide_screen_mode": True, "update_multi": True},
-                "header": {
-                    "template": template,
-                    "title": {"tag": "plain_text", "content": title},
-                },
-                "body": {"elements": safe_elements},
-            },
-            ensure_ascii=False,
-        )
+        # Markdown 和已编译卡片共用下方的基础组件回退，保留相同的看板信息。
+        cleaned_md, header = extract_report_header_metadata(raw_md, is_streaming=is_streaming)
+        parsed_card = {"header": header, "body": {"elements": [{"tag": "markdown", "content": cleaned_md}]}}
 
     # 1.0 独享卡只能在原来的可见范围内重试。转换成 2.0 共享卡会让后续的个人登录入口对全群可见。
     config = parsed_card.get("config") if isinstance(parsed_card.get("config"), dict) else {}
@@ -2440,8 +2324,12 @@ def downgrade_card_v2_to_safe_markdown_card(
         source_elements = parsed_card.get("elements") if isinstance(parsed_card.get("elements"), list) else []
 
     flattened: list[dict[str, Any]] = []
+    details = _dashboard_header_details(orig_header)
+    if details:
+        flattened.append({"tag": "markdown", "content": "\n".join(details)})
 
     def _flatten_element(el: Any) -> None:
+        """递归展开复杂组件，让标题、表格数据和底部动作在基础卡片中仍可阅读和操作。"""
         if not isinstance(el, dict):
             return
         tag = str(el.get("tag") or "")
@@ -2529,7 +2417,8 @@ def extract_card_v2_text(card_or_json: dict[str, Any] | str, *, include_choices:
     if not isinstance(card_obj, dict):
         return ""
 
-    chunks: list[str] = []
+    header = card_obj.get("header")
+    chunks = _dashboard_header_details(header) if isinstance(header, dict) else []
 
     def _walk(node: Any) -> None:
         """沿卡片布局遍历展示元素，跳过配置、按钮行为和内部标识。"""

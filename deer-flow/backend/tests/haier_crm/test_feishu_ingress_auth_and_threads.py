@@ -1372,7 +1372,7 @@ class TestHaierIAMNativeIntegration:
 
 
 class TestCommandsButtonsAndHighRiskReportCards:
-    """验证 /auth、/logout、/status、/help、「开启新的探讨」按钮与 /new 开启新会话、高危红头卡片与 >24KB 分片。"""
+    """验证 /auth、/logout、/status、/help、「开启新的探讨」按钮与 /new 开启新会话、经营看板与 >24KB 分片。"""
 
     @pytest.mark.asyncio
     async def test_commands_and_new_discussion_session_reset_via_command_and_button(self, tmp_path: Path, monkeypatch):
@@ -1513,16 +1513,19 @@ class TestCommandsButtonsAndHighRiskReportCards:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("high_risk_signal", ["竞品已锁单", "关键决策人离职", "预算取消"])
-    async def test_high_risk_report_switches_card_header_to_red_and_attaches_new_discussion_button(
+    async def test_dashboard_keeps_risk_evidence_in_body_and_new_discussion_button(
         self,
         tmp_path: Path,
         monkeypatch,
         high_risk_signal: str,
     ):
+        """通过飞书发送流程检查第四章的已知风险不改变看板颜色、标题和快捷操作。"""
         async with create_feishu_harness(tmp_path, monkeypatch) as harness:
             report_md = (
-                f"⚠️ **高危预警**：监测到该客户项目出现「{high_risk_signal}」信号，请战区负责人立即介入核实！\n\n"
+                "# 集团客户 · 海尔视角经营看板\n\n**确权主体** 集团客户本级\n\n**投入建议** 待核实\n\n"
+                "> **核心提示** 本次核实范围限于集团本级。\n\n"
                 "### 1. 战略客户基本面画像\n客户主体稳健。\n\n"
+                f"### 4. 综合风险评估与决策建议\n{high_risk_signal}，需按项目复核影响范围。\n\n"
                 "> **口径说明：** 以上商机数据均来自政企CRM-MCP（数据快照 2026-12-14）；外部风险来自中国招标投标公共服务平台（可信度：高）。"
             )
             await harness.channel.send(
@@ -1542,9 +1545,13 @@ class TestCommandsButtonsAndHighRiskReportCards:
             card_json = harness.client.replied_messages[-1]["content"]
             assert isinstance(card_json, dict)
             header = card_json.get("header") or {}
-            assert header.get("template") == "red", f"高危信号 '{high_risk_signal}' 必须切换为红色卡片头! 实际结果: {card_json}"
+            assert header["template"] == "blue"
+            assert header["title"]["content"] == "集团客户 · 海尔视角经营看板"
+            assert [tag["text"]["content"] for tag in header["text_tag_list"]] == ["待核实"]
 
             raw_card_str = harness.client.replied_messages[-1]["content_raw"]
+            assert "🚨" not in raw_card_str and "预警" not in raw_card_str
+            assert raw_card_str.index("核心提示") < raw_card_str.index("4. 综合风险") < raw_card_str.index(high_risk_signal)
             assert "口径说明：" in raw_card_str
             assert "open_haier_auth" not in raw_card_str
             assert "logout_haier_token" not in raw_card_str
@@ -1582,11 +1589,11 @@ class TestCommandsButtonsAndHighRiskReportCards:
             long_report = (
                 f"### 1. 战略客户基本面画像\n{section_padding}\n\n"
                 "> **口径说明：** 模块一内部数据来自政企CRM-MCP（数据快照 2026-12-14）。\n\n"
-                f"### 2. 海尔联动分析\n{section_padding}\n\n"
-                "> **口径说明：** 模块二外部标讯来自中国招标投标公共服务平台（可信度：高）。\n\n"
-                f"### 3. 综合风险评估\n{section_padding}\n\n"
-                "> **口径说明：** 模块三人事信息来自客户官网公告（可信度：高）。\n\n"
-                "### 4. 综合定级与决策建议\n商机定级：战略深耕。\n\n"
+                f"### 2. 与海尔的关系\n#### 2.1 历史合作情况\n{section_padding}\n\n"
+                "> **口径说明：** 模块二历史合作来自政企CRM-MCP（2026-12-14，本级档案和商机明细）。\n\n"
+                f"### 3. 项目机会\n{section_padding}\n\n"
+                "> **口径说明：** 模块三外部标讯来自中国招标投标公共服务平台（可信度：高）。\n\n"
+                "### 4. 综合风险评估与决策建议\n商机定级：战略深耕。\n\n"
                 "> **口径说明：** 模块四含推断成分，基于政企CRM-MCP与公开规划综合研判。"
             )
             await harness.channel.send(
@@ -1604,7 +1611,7 @@ class TestCommandsButtonsAndHighRiskReportCards:
             combined_cards_raw = "\n".join(r["content_raw"] for r in harness.client.replied_messages)
             for r in harness.client.replied_messages:
                 assert len(r["content_raw"].encode("utf-8")) <= 30 * 1024
-            for marker in ("模块一内部数据", "模块二外部标讯", "模块三人事信息", "模块四含推断成分"):
+            for marker in ("模块一内部数据", "模块二历史合作", "模块三外部标讯", "模块四含推断成分"):
                 assert marker in combined_cards_raw
             assert "开启新的探讨" in harness.client.replied_messages[-1]["content_raw"]
 

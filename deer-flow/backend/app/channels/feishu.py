@@ -66,7 +66,6 @@ from app.channels.feishu_haier import (
     haier_install_log_redaction,
     haier_register_auth_resume_handler,
     haier_unregister_auth_resume_handler,
-    has_high_risk_signal,
     inspect_and_sanitize_feishu_content,
     install_lark_pooled_http_transport,
     is_bot_mentioned_in_group,
@@ -302,9 +301,9 @@ def _card_text_bytes(text: str) -> int:
 
 
 def _card_text_budget() -> int:
+    """用带操作栏和执行摘要的卡片外壳估算普通正文可占用的字节数。"""
     wrapper_sample = build_haier_final_card_content(
         "",
-        is_high_risk=True,
         include_actions=True,
         chat_id="oc_" + "x" * 40,
         chat_type="group",
@@ -1595,7 +1594,6 @@ class FeishuChannel(Channel):
                 return build_haier_streaming_card_v2(sanitized)
             return build_haier_final_card_content(
                 sanitized,
-                is_high_risk=has_high_risk_signal(sanitized),
                 include_actions=False,
                 chat_id="",
             )
@@ -2275,7 +2273,6 @@ class FeishuChannel(Channel):
 
     def _build_polished_final_cards(self, msg: OutboundMessage, composed_text: str) -> list[str]:
         """构建基于 Card Schema 2.0 可视化 AST 编译、组件级无损分片与底部快捷按钮的终版研判报告卡片列表。"""
-        is_high_risk = has_high_risk_signal(composed_text)
         show_reauth = any(
             marker in composed_text
             for marker in ("401", "凭证已过期", "登录态已过期", "重新认证", "重新授权", "未认证")
@@ -2292,7 +2289,6 @@ class FeishuChannel(Channel):
         sanitized_composed = _card_markdown(_LONE_SURROGATE.sub("\ufffd", composed_text))
         return split_haier_final_cards_v2(
             sanitized_composed,
-            is_high_risk=is_high_risk,
             chat_id=msg.chat_id,
             chat_type=chat_type,
             topic_id=topic_id,

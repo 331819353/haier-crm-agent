@@ -38,7 +38,7 @@ flowchart TB
         U2["决策领导层 (User B)"]
         CardAuth["海尔 IAMA 登录卡 (仅本人可见)"]
         CardRolling["真实运行日志终端卡片 (ThreadExecutionLogBus + text 滚动窗口 + <=1 QPS 刷新)"]
-        CardReport["四模块商机研判终版报告卡片 (高危红头 + 口径说明 + 底部开启新的探讨按钮)"]
+        CardReport["四模块商机研判终版报告卡片 (经营看板 + 口径说明 + 底部开启新的探讨按钮)"]
     end
 
     subgraph Ingress["飞书接入与安全网关层 (channels)"]
@@ -241,8 +241,9 @@ sequenceDiagram
    - 在智能体执行前自动清空 `HumanMessage.additional_kwargs["files"]`、`uploaded_files` 状态字段以及 `<current_uploads>` 注入块。
 3. **第三层：工具集与沙箱路径硬拦截（`HaierComplianceMiddleware` & `config.yaml` Guardrails）**
    - 硬性禁用 `list_uploaded_files`、`view_image` 工具；拦截任何针对 `/mnt/user-data/uploads` 目录（含 `..` 路径穿越）的 `read_file` / `grep` / `glob` / `ls` / `bash` 调用，同时放行只读技能目录 `/mnt/skills/public/strategic-opportunity-analysis/...`（如读取 `references/search-keywords.md`）。
-4. **第四层：技能提示词与强制口径说明约束（`SKILL.md` 原生注入）**
-   - 即使用户在纯文本中要求「参考我上传的方案」，模型亦明确拒绝，并强制在四大研判模块下方逐一附上 `> **口径说明：**`（内部标明政企CRM-MCP快照日期与台账口径；外部同时标明具体渠道名/链接与高/中/低可信度评级；缺失字段标注 `内部无该数据，建议线下核实`）。
+4. **第四层的技能提示词与口径说明**
+   - 飞书合规中间件预注入[报告规范](../deer-flow/skills/public/strategic-opportunity-analysis/SKILL.md)，不将上传附件作为研判依据。综合报告、关系分析、历史合作查询先查客户档案，再查商机。2.1 单列内部依据，公开信息仅作补充。预算收敛和空回复恢复共用同一份[四模块提纲](../deer-flow/backend/docs/IM_CHANNEL_CONNECTIONS.md#飞书战略客户研判报告)。
+   - 各小节用 `> **口径说明：**` 标明内部快照日期与统计范围、外部渠道和可信度。档案缺字段、查询未命中、无权限和服务异常分别说明。
 
 ---
 
@@ -262,10 +263,10 @@ sequenceDiagram
      - **报告流式生成过渡（顶部紧凑 5 行窗口）**：当模型开始流式输出报告正文时，顶部保留最新 **5** 条真实日志代码块，下方实时编译已完成的标题、表格与标注面板，并对流式末尾尚未敲完的 `| ---` 半截表头平滑过渡展示表头预览，绝不闪烁裸 `|---|---|` 源码。
      - **终版报告定格（`is_final=True`）**：原地平滑切换为完整的四模块 Card Schema 2.0 可视化研判报告卡片，底部仅附业务可读的「本次研判数据核验摘要」标注面板（已移除无意义的认证与注销按钮），同时点亮原消息 `DONE` 表情。
 2. **GFM Markdown -> 飞书 Card Schema 2.0 可视化 AST 编译器（`compile_markdown_to_feishu_v2_elements`）**：
-   - **顶部冗余总标题剥离、主体副标题与彩色定级胶囊（`header.subtitle` & `header.text_tag_list`）**：自动识别并剥离与卡片头部重复的首行 `# <客户名> 战略商机智能研判报告` 标题，提取客户主体填入 `header.subtitle`；自动识别四档官方商机定级（`战略深耕` 蓝、`重点跟进` 青、`长期培育` 浅蓝、`审慎控制投入` 橙）及风险状态（`高危风险预警` 红 / `风险可控` 绿），渲染为直观的卡片头部彩色胶囊标签；命中非否定高危信号（`竞品已锁单`、`关键决策人离职/被查`、`预算取消`）时自动将 `header.template` 切换为醒目的 `"red"`。
+   - **经营看板**由 `extract_report_header_metadata` 从报告起始的「客户名 · 海尔视角经营看板」提取。标题写入 `header.title`，确权主体写入 `header.subtitle`，明确的投入建议写入蓝色 `header.text_tag_list` 标签。视角、发布日期与覆盖范围在正文首行。流式卡和分片卡共用这套规则，正文风险描述不影响卡头。基础卡片降级时把主体和投入建议还原为正文。
    - **多级标题与分隔线视觉归一化**：一至三级章节标题前自动插入原生 `{"tag": "hr"}` 分隔线（首元素除外），统一编译为飞书 Card 2.0 原生 `## 📌 ...` / `## 🔹 ...` 视觉标题；飞书卡片不支持的四至六级深层子标题（`####`～`######`）自动编译为 `**▍ 子标题**` 视觉重点行，独立 `---` / `***` / `___` 编译为原生 `{"tag": "hr"}`，彻底杜绝裸井号与裸横线。
    - **GFM 管道表格转原生 `table` 组件与 5 表上限安全降级**：解析任意 GFM 表格（保护转义竖线 `\|` 与行内代码竖线，清洗表头外层 `**`，转换单元格 `<br>` 为换行），编译为飞书 Card 2.0 原生 `{"tag": "table"}`（灰底加粗表头、`data_type="lark_md"`、`page_size<=10`）；严格遵守飞书单卡最多 5 个表格组件的硬限制，单卡上限设为 **4** 个原生 `table`，第 5 个及以上超额表格自动渲染为无裸管道符的结构化键值列表面板。
-   - **`> **口径说明：**`、高危告警与引用块转语义配色标注面板（`interactive_container`）**：飞书卡片 JSON 2.0 编译器不支持云文档 `callout` 标签（会报错 `230099 / 200621`），编译器在彻底剥离全部前导 `>` 符号后，采用带圆角边框与语义浅色底纹的 Card 2.0 原生 `interactive_container` 承载标注块——「口径说明」采用灰底灰框面板（`📏 **口径说明：** ...`），高危预警采用红底红框面板（`background_style="red-50"`, `border_color="red"`），常规引用采用浅蓝面板（`background_style="blue-50"`）。
+   - **核心提示**采用 `interactive_container` 的浅蓝底色和暖色边框，下面单列快照说明。各小节的口径说明保留灰色面板。第四章保留风险事实、影响范围及复核动作。
    - **业务友好型实时核验进度与数据核验摘要（`BusinessProgressTracker`）**：默认（`HAIER_LIVE_LOG_STYLE=business`）将底层技术探针事件实时折叠转换为业务可读的核验步骤清单（识别五维情报分类、调取商机条数、中国政府采购网/巨潮资讯网等权威渠道名与文章标题），正文流式输出期顶部自动折叠为单行状态条，终版报告底部仅展示「本次研判数据核验摘要」灰色标注面板（已彻底移除卡片底部无意义的认证与注销按钮）；运维联调时亦可通过 `HAIER_LIVE_LOG_STYLE=technical` 一键切回技术终端视图。
 3. **组件级原子无损分片（`split_haier_final_cards_v2`）与 `230099` 自动安全降级自愈（防 `230025` / `230099`）**：
    - **组件级原子分片**：按 **24KB** 双重 JSON 转义安全预算（低于飞书 30KB `230025` 上限）及单卡 **4** 个原生 `table` 上限，在章节与 AST 组件边界拆分超长报告；强制将章节标题与其首段内容、以及每个 `table` 与紧随其后的「口径说明」标注面板绑定为同一原子单元不拆散，多卡头部自动展示 `第 k/N 页` 标签。
@@ -327,7 +328,7 @@ sequenceDiagram
         │   └── channels/                      # 【模块组 B：飞书原生长连接通道、真实运行日志终端渲染与 Card 2.0 交互层】
         │       ├── commands.py                # 支持 /new 与「开启新的探讨」重置会话，以及 /auth、/logout、/status、/compact、/help
         │       ├── manager.py                 # ChannelManager 流式运行编排：订阅 ThreadExecutionLogBus 队列与 <=1 QPS 实时推送
-        │       ├── feishu_haier.py            # HaierRollingWorkLog、LocalFileShield、Card 2.0 认证卡、高危红头分片与底部「开启新的探讨」按钮
+        │       ├── feishu_haier.py            # HaierRollingWorkLog、LocalFileShield、Card 2.0 认证卡、经营看板分片与底部「开启新的探讨」按钮
         │       └── feishu.py                  # FeishuChannel 核心：bot/v3/info 自发现、群组无子话题共享会话记忆路由与新会话重置编排
         └── tests/
             └── haier_crm/                     # 【模块组 C：安全红线、国内情报过滤、真实运行日志流与飞书全链路测试套件】

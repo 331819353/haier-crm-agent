@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from app.channels.message_bus import OutboundMessage
+
 from .conftest import FakeLarkResponse, create_feishu_harness
 
 
@@ -31,10 +32,14 @@ def _strip_fenced_code_blocks(md: str) -> str:
 
 
 def _build_complex_six_table_report() -> str:
-    """构造覆盖 H1～H5 标题、6 张 GFM 表格（含 <br>、转义竖线、加粗）、口径说明、高危预警、复选框与日志围栏的真实报告。"""
+    """覆盖经营看板、六张 GFM 表格、口径说明、正文风险、复选框与日志围栏的排版。"""
     return (
-        "# 山东重工集团有限公司战略商机智能研判报告\n\n"
-        "> 🚨 **高危风险预警**：外部招标公示显示部分园区二期标段疑似竞品已锁单，需本周内高层介入复核排他技术参数！\n\n"
+        "# 山东重工集团 · 海尔视角经营看板\n\n"
+        "**确权主体** 山东重工集团有限公司（91370000690641760Y）｜国有控股｜注册资本 300 亿元\n\n"
+        "**投入建议** 重点投入\n\n"
+        "**视角** 海尔集团政企｜**发布日期** 2026-12-14｜**数据覆盖** 近半年公开标讯、近 3 个月高管变动、本级商机\n\n"
+        "> **核心提示** 本级台账登记了智慧楼宇、工业互联网商机。园区冷站改造范围待核实。\n\n"
+        "> **快照说明** 本情报为【2026-12-13】公开数据快照。内部记录截至 2026-12-14，决策前建议重新核实。\n\n"
         "```text\n"
         "[22:15:01] [mcp] POST /crm-mcp-server/mcp -> HTTP 200 | 记录=2条 (48ms)\n"
         "[22:15:03] [cn_search] 保留境内=6条 | 原始管道符号保留测试: A | B > C --- ### raw_inside_fence\n"
@@ -50,25 +55,33 @@ def _build_complex_six_table_report() -> str:
         "> - 内部来源：政企CRM-MCP（快照日期：2026-12-14，商机台账登记金额口径）。\n"
         "> - 外部来源：中国政府采购网及新华网山东频道（可信度评级：高）。\n\n"
         "---\n\n"
-        "### 2. 海尔联动分析\n"
-        "| 商机ID | 产业名称 | 商机阶段 | 负责人 |\n"
+        "### 2. 与海尔的关系\n"
+        "#### 2.1 历史合作情况\n"
+        "| 发布日期 | 主体及产业 | 阶段与状态 | 登记金额 |\n"
         "| --- | --- | --- | --- |\n"
-        "| SJ2026098812 | 海尔智慧楼宇 | 方案论证与商务谈判 | 王明 |\n"
-        "| SJ2025041109 | 卡奥斯COSMOPlat | 合同签订 | 王明 |\n\n"
+        "| 2026-09-14 | 集团本级 智慧楼宇 | 方案论证 | 待核实 |\n"
+        "| 2025-04-11 | 集团本级 工业互联网 | 商务谈判 | 待核实 |\n\n"
+        "> **口径说明：** 政企CRM-MCP（2026-12-14），仅展示本级商机，回款待核实。\n\n"
+        "#### 2.2 合作机会点\n"
         "| 协同产业组合 | 切入场景 | 预期标杆价值 |\n"
         "| --- | --- | --- |\n"
         "| 智慧楼宇+卡奥斯 | 动力车间冷站与能碳管理平台 | 省级绿色工厂样板 |\n\n"
         "> **口径说明：** 源自政企CRM-MCP在途商机聚合快照（2026-12-14），详细回款内部无该数据，建议线下核实。\n\n"
-        "### 3. 综合风险评估\n"
+        "#### 2.3 切入建议\n"
+        "约园区设备部门核实改造范围。\n\n"
+        "### 3. 项目机会\n"
+        "#### 3.1 在途商机与公开标讯\n"
+        "冷站改造的招标窗口待核实。\n\n"
+        "### 4. 综合风险评估与决策建议\n"
         "| 风险类别 | 风险等级 | 关键表现与应对举措 |\n"
         "| --- | --- | --- |\n"
-        "| 竞品锁单风险 | 高风险 | 二期标段存在排他参数倾向，需联合设计院复核能效标准 |\n"
+        "| 竞品锁单风险 | 高风险 | 二期标段是否竞品已锁单仍待核实，需联合设计院复核能效标准 |\n"
         "| 预算资金风险 | 低风险 | 国企技改专项资金已批复 |\n\n"
         "| 决策链角色 | 关注焦点 | 对接状态 |\n"
         "| --- | --- | --- |\n"
         "| 集团数字化部 | 平台开放接口与国产化适配 | 已完成首轮技术交流 |\n\n"
         "> **口径说明：** 综合政企CRM-MCP内部跟进记录与山东省公共资源交易中心公开标讯（可信度：高）。\n\n"
-        "### 4. 综合定级与决策建议\n"
+        "#### 4.3 综合定级与行动计划\n"
         "| 推进阶段 | 关键行动项 | 责任团队 |\n"
         "| --- | --- | --- |\n"
         "| 第一周 | 高层拜访与磁悬浮实测对标 | 智慧楼宇鲁中战区 |\n"
@@ -88,11 +101,9 @@ class TestFeishuCardV2VisualAstCompiler:
         from app.channels.feishu_haier import (
             FEISHU_V2_MAX_TABLES_PER_CARD,
             build_haier_final_card_content,
-            has_high_risk_signal,
         )
 
         raw_report = _build_complex_six_table_report()
-        assert has_high_risk_signal(raw_report) is True
 
         card_json = build_haier_final_card_content(
             raw_report,
@@ -112,13 +123,19 @@ class TestFeishuCardV2VisualAstCompiler:
         body_elements = card["body"]["elements"]
         assert isinstance(body_elements, list) and len(body_elements) >= 10
 
-        # 2. 校验卡片头部：冗余 H1 已剥离为副标题，且提取出「战略深耕」与「高危风险预警」彩色胶囊标签
+        # 看板只提升明确的主体和投入建议。正文定级和风险事实留在原章节。
         header = card["header"]
-        assert header["template"] == "red"
-        assert header["subtitle"]["content"] == "山东重工集团有限公司"
-        tag_texts = [t["text"]["content"] for t in header.get("text_tag_list", [])]
-        assert "战略深耕" in tag_texts
-        assert "高危风险预警" in tag_texts
+        assert header["template"] == "blue"
+        assert header["title"]["content"] == "山东重工集团 · 海尔视角经营看板"
+        assert header["subtitle"]["content"] == "确权主体：山东重工集团有限公司（91370000690641760Y）｜国有控股｜注册资本 300 亿元"
+        assert [(tag["text"]["content"], tag["color"]) for tag in header["text_tag_list"]] == [("重点投入", "blue")]
+        assert "数据覆盖" in body_elements[0]["content"]
+        assert "核心提示" in body_elements[1]["elements"][0]["content"]
+        assert (body_elements[1]["background_style"], body_elements[1]["border_color"]) == ("blue-50", "orange")
+        assert "快照说明" in body_elements[2]["content"]
+        assert card_json.count("海尔视角经营看板") == 1 and card_json.count("重点投入") == 1
+        assert "竞品已锁单" in card_json and "战略深耕" in card_json
+        assert "🚨" not in card_json and "高危风险预警" not in card_json
 
         all_nodes = _walk_v2_nodes(body_elements)
         all_tags = {n.get("tag") for n in all_nodes if isinstance(n.get("tag"), str)}
@@ -140,10 +157,10 @@ class TestFeishuCardV2VisualAstCompiler:
         assert "<br>" not in json.dumps(first_table, ensure_ascii=False)
         assert "｜" in first_table["rows"][1]["col_1"], "转义竖线 \\| 必须安全保留为全角竖线而不破坏分列"
 
-        # 5. 校验口径说明（灰底）、高危预警（红底）与普通引用（蓝底）三类 interactive_container 标注面板，且卡片底部仅包含「开启新的探讨」按钮（无冗余认证或注销按钮）
+        # 核查口径说明和引用块的颜色及底部操作栏，风险词不触发红色面板。
         containers = [el for el in body_elements if el.get("tag") == "interactive_container"]
         bg_styles = {c.get("background_style") for c in containers}
-        assert {"grey", "red-50", "blue-50"}.issubset(bg_styles)
+        assert {"grey", "blue-50"}.issubset(bg_styles) and "red-50" not in bg_styles
 
         callback_buttons = [n for n in all_nodes if n.get("tag") == "button"]
         assert len(callback_buttons) == 1, f"终版报告卡底部应仅包含『开启新的探讨』按钮: {callback_buttons}"
@@ -157,6 +174,10 @@ class TestFeishuCardV2VisualAstCompiler:
         assert "☑️" in combined_md_with_fences and "☐" in combined_md_with_fences
 
         non_fenced_md = _strip_fenced_code_blocks(combined_md_with_fences)
+        # 在实际卡片中，内部依据须跟随历史合作表，独立于后面的机会判断和切入动作。
+        history = non_fenced_md.index("2.1 历史合作情况")
+        basis = non_fenced_md.index("仅展示本级商机")
+        assert history < basis < non_fenced_md.index("2.2 合作机会点") < non_fenced_md.index("2.3 切入建议")
         assert not re.search(r"(?m)^[ \t]*#{3,6}[ \t]+", non_fenced_md), f"残留裸露的 ###/#### 标题源码:\n{non_fenced_md}"
         assert not re.search(r"(?m)^[ \t]*>", non_fenced_md), f"残留裸露的 > 引用源码:\n{non_fenced_md}"
         assert not re.search(r"(?m)^[ \t]*-{3,}[ \t]*$", non_fenced_md), f"残留裸露的 --- 分隔线源码:\n{non_fenced_md}"
@@ -164,6 +185,48 @@ class TestFeishuCardV2VisualAstCompiler:
         assert "- [ ]" not in non_fenced_md and "- [x]" not in non_fenced_md
         # 第 5、6 张超额表格的内容（如「第一周」「鲁中战区」）必须通过结构化面板无损保留
         assert "鲁中战区" in non_fenced_md and "**推进阶段**：第一周" in non_fenced_md
+
+    @pytest.mark.parametrize("conclusion", ["风险结论 待核实", "无法确认风险可控", "**风险结论** 风险可控", "高危信号 预算取消"])
+    def test_body_never_sets_header_tags(self, conclusion):
+        """正文的正负风险描述、备选定级与引用均不应变成卡头判断。"""
+        from app.channels.feishu_haier import build_haier_final_card_content, extract_card_v2_text
+
+        report = f"### 4. 综合风险评估与决策建议\n{conclusion}\n\n> 尚不能确认是否需要战略深耕。"
+        card = json.loads(build_haier_final_card_content(report, include_actions=False, chat_id="oc_risk"))
+        assert card["header"]["template"] == "blue"
+        assert not card["header"].get("text_tag_list")
+        assert conclusion in extract_card_v2_text(card)
+
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "> 🔄 **正在实时生成研判报告**\n\n---\n\n",
+            "🖥️ **Agent 实时运行日志**\n```text\n# 日志 · 海尔视角经营看板\n```\n\n---\n\n",
+            "> 原问题涉及预算取消，是否重点投入？\n\n",
+        ],
+    )
+    def test_dashboard_stream_and_plain_markdown_fallback(self, prefix):
+        """进度卡和纯文本降级都保留主体、覆盖期及客观提示，第四章的风险事实仍可读。"""
+        from app.channels.feishu_haier import build_haier_streaming_card_v2, downgrade_card_v2_to_safe_markdown_card, extract_card_v2_text
+
+        report = (
+            prefix + "# 测试集团 · 海尔视角经营看板\n\n**确权主体：** 测试集团本级\n\n**投入建议** 待核实\n\n"
+            "**数据覆盖** 内部记录未查全\n\n> **核心提示** 签约日期待核实。\n> **快照说明** 公开资料截至本月。\n\n"
+            "### 4. 综合风险评估与决策建议\n> 预算取消，影响范围待核实。"
+        )
+        stream = build_haier_streaming_card_v2(report)
+        elements = json.loads(stream)["body"]["elements"]
+        summary = next(i for i, elem in enumerate(elements) if "核心提示" in str(elem))
+        assert elements[summary]["tag"] == "interactive_container"
+        assert "快照说明" in elements[summary + 1]["content"]
+        for raw in (stream, downgrade_card_v2_to_safe_markdown_card(report, is_streaming=True), downgrade_card_v2_to_safe_markdown_card(stream)):
+            header = json.loads(raw)["header"]
+            assert header["template"] == "blue"
+            assert header["title"]["content"] == "测试集团 · 海尔视角经营看板"
+            assert "高危" not in raw and "red-50" not in raw and "🚨" not in raw
+            body = extract_card_v2_text(raw)
+            assert "确权主体：测试集团本级" in body and "投入建议 待核实" in body
+            assert body.index("数据覆盖") < body.index("核心提示") < body.index("快照说明") < body.index("4. 综合风险") < body.rindex("预算取消")
 
     def test_streaming_card_v2_handles_unclosed_code_fence_half_typed_table_and_size_cap(self):
         from app.channels.feishu_haier import (
@@ -187,11 +250,7 @@ class TestFeishuCardV2VisualAstCompiler:
         assert fence_md.count("```") == 2, f"未闭合的流式代码围栏必须自动闭合: {fence_md}"
 
         # 2. 流式半截 GFM 表头（刚好停在 `| --- ▉`）平滑渲染预览，绝不闪烁裸 `| ---`
-        half_table_stream = (
-            "### 2. 海尔联动分析\n"
-            "| **商机ID** | **产业名称** | **商机金额** |\n"
-            "| :--- | :--- ▉"
-        )
+        half_table_stream = "### 2. 与海尔的关系\n#### 2.1 历史合作情况\n| **发布日期** | **产业名称** | **登记金额** |\n| :--- | :--- ▉"
         half_card_raw = build_haier_streaming_card_v2(half_table_stream)
         half_card = json.loads(half_card_raw)
         assert half_card["schema"] == "2.0"
@@ -218,7 +277,7 @@ class TestFeishuCardV2VisualAstCompiler:
             split_haier_final_cards_v2,
         )
 
-        sections: list[str] = ["# 超大规模集团客户战略商机深度研判报告"]
+        sections = ["# 分页客户 · 海尔视角经营看板", "**确权主体** 分页客户本级", "**投入建议** 重点跟进", "> **核心提示** 对接角色待核实。"]
         for idx in range(1, 8):
             detail_filler = "；".join(
                 f"重点子项目{idx}-{sub}涉及智慧楼宇磁悬浮节能改造、卡奥斯工业互联网产线物联及园区能碳双控平台建设"
@@ -233,7 +292,7 @@ class TestFeishuCardV2VisualAstCompiler:
                 f"| 协同产线-{idx} | 海尔智慧楼宇+卡奥斯 | 具备标杆复制价值 |\n\n"
                 f"> **口径说明：** 模块{idx}内部台账源自政企CRM-MCP（2026-12-14），外部标讯源自中国政府采购网（可信度：高）。"
             )
-        sections.append("- **商机定级**：**重点跟进**")
+        sections.append("预算取消的影响范围待核实。")
         oversized_report = "\n\n".join(sections)
 
         cards_raw = split_haier_final_cards_v2(
@@ -251,7 +310,10 @@ class TestFeishuCardV2VisualAstCompiler:
             assert parsed["schema"] == "2.0"
             assert parsed["config"]["update_multi"] is True
             tag_labels = [t["text"]["content"] for t in parsed["header"].get("text_tag_list", [])]
-            assert f"第 {part_no}/{len(cards_raw)} 页" in tag_labels
+            assert parsed["header"]["template"] == "blue"
+            assert parsed["header"]["title"]["content"] == "分页客户 · 海尔视角经营看板"
+            assert tag_labels == ["重点跟进", f"第 {part_no}/{len(cards_raw)} 页"]
+            assert ("核心提示" in raw) == (part_no == 1)
 
             elems = parsed["body"]["elements"]
             table_cnt = sum(1 for el in elems if el.get("tag") == "table")
@@ -349,6 +411,9 @@ class TestFeishuCardV2VisualAstCompiler:
             )
             assert "| ---" not in _strip_fenced_code_blocks(reply_md)
             assert "重卡与动力总成" in reply_md
+            assert downgraded_reply["header"]["title"]["content"] == "山东重工集团 · 海尔视角经营看板"
+            assert "确权主体" in reply_md and "投入建议 重点投入" in reply_md
+            assert reply_md.index("数据覆盖") < reply_md.index("核心提示") < reply_md.index("快照说明")
 
             # 2. _update_card 230099 自动降级重试
             await harness.channel._update_card("om_existing_card_01", complex_md, raw_card_content=False)

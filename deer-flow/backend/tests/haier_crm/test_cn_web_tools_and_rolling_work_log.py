@@ -737,7 +737,7 @@ class TestFeishuRealTimeRollingWorkLog:
         alpha_report = (
             "### 1. 战略客户基本面画像\n山东重工集团经营稳健。\n\n"
             "> **口径说明：** 来自政企CRM-MCP（数据快照 2026-12-14）。\n\n"
-            "### 4. 综合定级与决策建议\n商机定级：战略深耕。\n\n"
+            "### 4. 综合风险评估与决策建议\n商机定级：战略深耕。\n\n"
             "> **口径说明：** 综合政企CRM-MCP与中国政府采购网公开信息。"
         )
         beta_report = (
