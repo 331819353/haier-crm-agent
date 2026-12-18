@@ -619,7 +619,7 @@ def build_haier_exclusive_card(*, login_url: str | None = None, feishu_domain: s
 def build_haier_auth_success_card(*, exclusive_open_id: str | None = None) -> dict[str, Any]:
     """用不含链接和凭证的回执替换登录按钮，独享卡只更新已核对的提问人视图。"""
     header = {"template": "green", "title": {"tag": "plain_text", "content": "海尔认证已完成"}}
-    elements = [{"tag": "markdown", "content": "您可以在当前会话继续提问。"}]
+    elements = [{"tag": "markdown", "content": "登录有效期内，您可以直接在私聊、其他群和新探讨中提问。"}]
     if exclusive_open_id:
         return {
             "open_ids": [exclusive_open_id],
@@ -1122,7 +1122,7 @@ def build_help_card(
                         "- **一键开启新会话**：每条返回消息底部均附带 **「开启新的探讨」** 按钮，点击该按钮（或发送 `/new`、`开启新的探讨`）即可隔离旧记忆、开启全新的探讨会话。\n\n"
                         "**2. 常用指令**\n"
                         "- `/new`（或点击卡片底部 `开启新的探讨`、发送 `开启新的探讨` / `/reset` / `新建会话`）：开启全新的探讨会话\n"
-                        "- `/auth`：在当前会话获取仅本人可见的海尔认证链接\n"
+                        "- 在同一机器人登录一次，有效期内可在私聊、群聊和新探讨中直接提问。发送 `/auth` 可主动更新登录。\n"
                         "- `/logout`（或 `注销凭证`、`退出登录`）：立即从运行内存中擦除个人凭证\n"
                         "- `/status`（或 `状态`）：查看个人凭证有效状态（脱敏）与当前活跃会话信息\n"
                         "- `/compact`（或 `压缩上下文`、`压缩会话`）：主动将当前会话早期历史消息压缩为摘要（系统亦已内置全自动上下文压缩护栏）\n"

@@ -1929,6 +1929,23 @@ class FeishuChannel(Channel):
             self._haier_auth_targets.popitem(last=False)
         self._haier_auth_targets[open_id] = (chat_id, chat_type, message_id)
 
+    def _reuse_haier_login(self, open_id: str, pending_request_id: str | None, message_id: str) -> bool:
+        """检查同一发言人在任意聊天完成的登录，不延长令牌有效期。
+
+        发卡期间调用方可能持有当前聊天的锁，必须交回主循环续跑。原问题只可由本人取出一次，
+        入队前再次检查登录态和探讨绑定，避免与注销、切换探讨或另一个回调冲突。
+        """
+        vault = haier_get_token_vault()
+        if vault is None or vault.get_secret(open_id) is None:
+            return False
+        if not pending_request_id:
+            return True
+        return self._schedule_haier_side_effect(
+            self._resume_pending_haier_query(operator_open_id=open_id, pending_request_id=pending_request_id),
+            name="reuse_haier_login",
+            msg_id=message_id,
+        )
+
     async def _send_haier_auth_challenge(
         self,
         *,
@@ -1943,28 +1960,32 @@ class FeishuChannel(Channel):
         if not self._api_client or not sender_open_id or not chat_id or not source_message_id:
             return
         self._remember_haier_auth_target(sender_open_id, chat_id, chat_type, source_message_id)
+        # 手动更新凭证和明文凭证安全提醒仍按用户的明确操作处理。
+        automatic = reason in {"missing", "expired"}
         # 每个登录入口只绑定实际投递的那张卡。同一用户同时收到多张卡或主动 /auth 时也不会串卡。
         private_card_id: str | None = None
 
         def finish_private_card() -> None:
             """在通道主循环异步替换单聊按钮或删除定向临时卡，不等待飞书网络请求。"""
+            nonlocal private_card_id
             if not self._running or not private_card_id:
                 return
+            # 登录回调和投递完成都可能触发收卡，同一张卡只处理一次。
+            card_id, private_card_id = private_card_id, None
             update: Coroutine[Any, Any, Any]
             if chat_type == "p2p":
                 receipt = json.dumps(build_haier_auth_success_card(), ensure_ascii=False)
-                update = self._update_card(private_card_id, receipt, raw_card_content=True)
+                update = self._update_card(card_id, receipt, raw_card_content=True)
             else:
-                update = self._delete_ephemeral_card(private_card_id)
-            self._schedule_haier_side_effect(update, name="finish_haier_auth_card", msg_id=private_card_id)
+                update = self._delete_ephemeral_card(card_id)
+            self._schedule_haier_side_effect(update, name="finish_haier_auth_card", msg_id=card_id)
 
         sso_url = None
         if chat_type != "topic":
             sso_url = await haier_get_sso_authorize_url(sender_open_id, pending_request_id, on_authenticated=finish_private_card)
-        if reason == "expired":
-            vault = haier_get_token_vault()
-            if vault is not None and vault.get_secret(sender_open_id) is not None:
-                return
+        # 链接签发和飞书网络调用期间，发言人可能在另一个群或私聊登录。
+        if automatic and self._reuse_haier_login(sender_open_id, pending_request_id, source_message_id):
+            return
         if chat_type != "topic":
             card = build_haier_auth_card_v2(
                 pending_request_id=pending_request_id,
@@ -1974,16 +1995,20 @@ class FeishuChannel(Channel):
             )
             if chat_type == "p2p":
                 private_card_id = await self._reply_card(source_message_id, json.dumps(card, ensure_ascii=False), raw_card_content=True, reply_in_thread=False)
+            else:
+                # 飞书临时卡只支持普通群，按 chat_id 和 open_id 定向发送，不支持指定父消息。
+                try:
+                    private_card_id = await self._send_ephemeral_card(chat_id=chat_id, open_id=sender_open_id, card_dict=card)
+                except Exception as exc:
+                    logger.warning("[Feishu][HaierAuth] 群内临时卡不可用，改用原消息下的独享卡 (%s)", type(exc).__name__)
+            delivered = chat_type == "p2p" or bool(private_card_id)
+            if private_card_id == "ephemeral-sent":
+                private_card_id = None
+            if automatic and self._reuse_haier_login(sender_open_id, pending_request_id, source_message_id):
+                finish_private_card()
                 return
-
-            # 飞书临时卡只支持普通群，按 chat_id 和 open_id 定向发送，不支持指定父消息。
-            try:
-                eph_id = await self._send_ephemeral_card(chat_id=chat_id, open_id=sender_open_id, card_dict=card)
-                if eph_id != "ephemeral-sent":
-                    private_card_id = eph_id
+            if delivered:
                 return
-            except Exception as exc:
-                logger.warning("[Feishu][HaierAuth] 群内临时卡不可用，改用原消息下的独享卡 (%s)", type(exc).__name__)
 
         # 初次公开回复不得包含用户标识、票据、登录链接或问题内容，个人内容只从独享卡回调返回。
         card_id = await self._reply_card(
@@ -2025,10 +2050,24 @@ class FeishuChannel(Channel):
         """在独享卡的同步回调内校验归属，只将新签发的个人链接展示给原提问人。"""
         with self._thread_lock:
             entry = self._haier_exclusive_cards.get(card_id or "")
-        if not entry or entry[0] <= time.monotonic() or chat_id != entry[1]:
+        if not card_id or not entry or entry[0] <= time.monotonic() or chat_id != entry[1]:
             return self._card_action_toast("此操作已失效，请重新提问", toast_type="warning")
         if operator != entry[2]:
             return self._card_action_toast("仅提问者可继续处理", toast_type="warning")
+
+        # 先校验卡片归属，再复用其他聊天里的登录。不能为已被 /new 撤销的旧问题再次索要登录。
+        request_id = entry[3]
+        if request_id:
+            pending = haier_get_pending_query_store()
+            if pending is None or pending.pending_chat_id(request_id, operator) != chat_id:
+                return self._card_action_toast("此问题已处理或已失效，请重新提问", toast_type="warning")
+            if self._reuse_haier_login(operator, request_id, card_id):
+                with self._thread_lock:
+                    self._haier_exclusive_cards.pop(card_id, None)
+                return self._card_action_toast(
+                    "登录仍然有效，正在继续处理原问题",
+                    card_dict=build_haier_auth_success_card(exclusive_open_id=operator),
+                )
 
         def finish_exclusive_card() -> None:
             """完成后收起原入口。只有飞书回传了更新令牌时才能定向更新个人视图。"""

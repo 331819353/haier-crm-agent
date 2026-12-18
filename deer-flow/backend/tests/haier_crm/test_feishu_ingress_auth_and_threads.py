@@ -557,6 +557,142 @@ class TestCard20AuthOpenButtonPrivacyWipeAndAutoResume:
             assert not harness.drain_inbound_messages()
 
     @pytest.mark.asyncio
+    async def test_one_login_follows_sender_across_chats_and_discussions_until_expiry(self, tmp_path, monkeypatch):
+        """私聊完成一次换票，跨群、跨话题及新探讨继续使用本人凭证，其他用户和过期请求均须认证。"""
+        import time
+
+        from app.channels.manager import ChannelManager
+        from app.haier_crm import get_token_vault
+        from app.haier_crm.mcp_bridge import _PerCallBearerAuth, _resolve_sender_secret
+
+        _configure_iam(monkeypatch)
+        vault = get_token_vault()
+        now = time.time()
+        monkeypatch.setattr(vault, "_clock", lambda: now)
+        issued = make_test_jwt()
+        async with create_feishu_harness(tmp_path, monkeypatch) as harness:
+            manager = ChannelManager(harness.bus, harness.store)
+
+            async def send(chat_id, chat_type, text, user="ou_owner"):
+                """向目标聊天发送带有独立飞书话题编号的消息，走完整的入站鉴权。"""
+                await harness.deliver_message(
+                    make_feishu_message_event(
+                        chat_id=chat_id, chat_type=chat_type, sender_open_id=user, thread_id=f"omt_{uuid.uuid4().hex}",
+                        content={"text": text if chat_type == "p2p" else f"@_user_1 {text}"},
+                        mentions=[] if chat_type == "p2p" else [{"open_id": "ou_haier_bot"}],
+                    )
+                )
+
+            await send("oc_dm", "p2p", "/auth")
+            await _complete_iam_login(monkeypatch, _auth_url(harness.client.replied_messages[0]["content"]), issued, expect_resume=False)
+            await harness.drain()
+            expiry = vault.get_status("ou_owner")["expires_at"]
+            assert expiry == now + 90
+            now = expiry - 1
+            for index, (chat, kind) in enumerate([("oc_a", "group"), ("oc_a", "group"), ("oc_b", "group"), ("oc_c", "topic"), ("oc_dm", "p2p")]):
+                if index == 1:
+                    await send("oc_a", "group", "/new")
+                await send(chat, kind, "查询商机 SJ2121")
+                (inbound,) = harness.drain_inbound_messages()
+                assert (inbound.chat_id, inbound.user_id) == (chat, "ou_owner")
+                _, config, context = manager._resolve_run_params(inbound, f"thread_{index}")
+                assert issued not in str((config, context))
+                auth = _PerCallBearerAuth(*_resolve_sender_secret(context))
+                async with httpx.AsyncClient(auth=auth, transport=httpx.MockTransport(lambda _: httpx.Response(200))) as client:
+                    response = await client.post("https://crm.invalid/mcp")
+                    assert response.request.headers["Authorization"] == f"Bearer {issued}"
+                assert vault.get_status("ou_owner")["expires_at"] == expiry
+            assert not any("ephemeral/v1/send" in r["uri"] for r in harness.client.raw_requests)
+            assert sum("haier_sso_oauth_btn" in str(c) for c in _all_sent_cards(harness.client)) == 1
+            await send("oc_a", "group", "查询商机 SJ2121", user="ou_peer")
+            assert not harness.drain_inbound_messages()
+            now = expiry
+            await send("oc_b", "group", "查询商机 SJ2121")
+            assert not harness.drain_inbound_messages()
+            prompts = [r["body"]["open_id"] for r in harness.client.raw_requests if "ephemeral/v1/send" in r["uri"]]
+            assert prompts == ["ou_peer", "ou_owner"]
+
+    @pytest.mark.asyncio
+    async def test_continue_in_topic_reuses_login_from_another_chat(self, tmp_path, monkeypatch):
+        """点击旧话题卡前已在私聊登录时，只恢复该卡的原问题，不再签发第二个登录入口。"""
+        _configure_iam(monkeypatch)
+        async with create_feishu_harness(tmp_path, monkeypatch) as harness:
+            await harness.deliver_message(
+                make_feishu_message_event(
+                    chat_id="oc_topic", msg_id="om_question", chat_type="topic", sender_open_id="ou_owner",
+                    content={"text": "@_user_1 查询商机 SJ2121"}, mentions=[{"open_id": "ou_haier_bot"}],
+                )
+            )
+            (question_card,) = harness.client.replied_messages
+            await harness.deliver_message(
+                make_feishu_message_event(chat_id="oc_dm", chat_type="p2p", sender_open_id="ou_owner", content={"text": "/auth"})
+            )
+            await _complete_iam_login(monkeypatch, _auth_url(harness.client.replied_messages[-1]["content"]), make_test_jwt(), expect_resume=False)
+            await harness.drain()
+            assert not harness.drain_inbound_messages()
+
+            async def click(user):
+                """从飞书卡片回传原按钮，模拟不同用户点击及重复投递。"""
+                return await harness.deliver_card_action(
+                    make_feishu_card_action_event(
+                        operator_open_id=user, open_chat_id="oc_topic", open_message_id=question_card["message_id"],
+                        action_value=question_card["content"]["elements"][1]["actions"][0]["value"],
+                    )
+                )
+
+            assert (await click("ou_peer")).toast.type == "warning"
+            assert not harness.drain_inbound_messages()
+            response = await click("ou_owner")
+            (resumed,) = harness.drain_inbound_messages()
+            assert (resumed.user_id, resumed.chat_id, resumed.thread_ts) == ("ou_owner", "oc_topic", "om_question")
+            assert response.card.data["config"]["update_multi"] is False
+            assert not any(node.get("tag") == "button" for node in _walk_card_elements(response.card.data))
+            assert (await click("ou_owner")).toast.type == "warning"
+            assert not harness.drain_inbound_messages()
+
+    @pytest.mark.asyncio
+    async def test_login_during_other_group_card_delivery_resumes_once(self, tmp_path, monkeypatch):
+        """普通群登录卡发出但尚未返回时私聊登录成功，撤回迟到的临时卡并继续当前问题。"""
+        import threading
+
+        from app.haier_crm import get_pending_query_store
+
+        _configure_iam(monkeypatch)
+        async with create_feishu_harness(tmp_path, monkeypatch) as harness:
+            await harness.deliver_message(
+                make_feishu_message_event(chat_id="oc_dm", chat_type="p2p", sender_open_id="ou_owner", content={"text": "/auth"})
+            )
+            login_url = _auth_url(harness.client.replied_messages[0]["content"])
+            started, release = asyncio.Event(), threading.Event()
+            loop = asyncio.get_running_loop()
+            request = harness.client.request
+
+            def delay_delivery(req):
+                """阻塞飞书接口返回，让另一会话的真实认证回调先完成。"""
+                result = request(req)
+                if req.uri.endswith("/ephemeral/v1/send"):
+                    loop.call_soon_threadsafe(started.set)
+                    assert release.wait(timeout=10)
+                return result
+
+            monkeypatch.setattr(harness.client, "request", delay_delivery)
+            event = make_feishu_message_event(
+                chat_id="oc_group", chat_type="group", msg_id="om_waiting", sender_open_id="ou_owner",
+                content={"text": "@_user_1 查询商机 SJ2121"}, mentions=[{"open_id": "ou_haier_bot"}],
+            )
+            delivery = asyncio.create_task(harness.deliver_message(event))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                await _complete_iam_login(monkeypatch, login_url, make_test_jwt(), expect_resume=False)
+            finally:
+                release.set()
+                await delivery
+            assert [msg.thread_ts for msg in harness.drain_inbound_messages()] == ["om_waiting"]
+            assert len(get_pending_query_store()) == 0
+            deletes = [r["body"]["message_id"] for r in harness.client.raw_requests if r["uri"].endswith("/ephemeral/v1/delete")]
+            assert deletes == ["om_eph_0002"]
+
+    @pytest.mark.asyncio
     async def test_group_ephemeral_iam_login_wipes_card_and_autoresumes_pending_query(
         self,
         tmp_path: Path,
