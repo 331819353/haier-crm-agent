@@ -24,6 +24,8 @@ HAIER_FEISHU_NEW_SESSION_COMMANDS: frozenset[str] = frozenset(
         "新商机",
         "新探讨",
         "开启新的探讨",
+        # 兼容输入法转换后的完整口令，所有回复仍使用简体中文。
+        "\u958b\u555f新的探\u8a0e",
         "开启新商机分析",
     }
 )

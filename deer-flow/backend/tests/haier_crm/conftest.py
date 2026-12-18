@@ -969,7 +969,10 @@ async def create_feishu_harness(
 
     bus = MessageBus()
     bus.open_inbound()
-    store = JsonChannelStore(tmp_path / f"feishu_store_{uuid.uuid4().hex[:8]}.json")
+    # 集成用例可传入项目 PostgreSQL 的事务会话，断言与通道必须共用同一份绑定。
+    store = (extra_config or {}).get("channel_store")
+    if store is None:
+        store = JsonChannelStore(tmp_path / f"feishu_store_{uuid.uuid4().hex[:8]}.json")
     cfg: dict[str, Any] = {
         "app_id": "cli_haier_test_app",
         "app_secret": "haier_test_app_secret",

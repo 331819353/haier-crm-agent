@@ -43,6 +43,7 @@ test-feishu:
 .PHONY: test-feishu-pg
 test-feishu-pg:
 	FEISHU_TEST_PG=1 PYTHONPATH=. PYTHONIOENCODING=utf-8 PYTHONUTF8=1 uv run --locked --extra postgres pytest -m "integration and not live" \
+		tests/haier_crm/test_feishu_ingress_auth_and_threads.py \
 		tests/test_agent_storage_backend.py tests/test_agent_store_sql.py tests/test_managed_subagent_store.py \
 		tests/test_agent_display_name.py tests/test_custom_agent.py \
 		tests/test_feishu_card_delivery.py tests/test_feishu_card_interaction.py \

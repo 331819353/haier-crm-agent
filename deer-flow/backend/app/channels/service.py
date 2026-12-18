@@ -766,6 +766,9 @@ class ChannelService:
         try:
             config = dict(config)
             config["channel_store"] = self.store
+            if name == "feishu":
+                # 飞书卡片需要等网关完成 /new 换绑，才能确认成功。
+                config["start_new_conversation"] = self.manager.start_new_conversation
             if name == "buzz" and "seen_event_store_path" not in config:
                 # Durable processed-event ids for the Buzz connector's replay
                 # guard. Wired here (like channel_store) rather than defaulted

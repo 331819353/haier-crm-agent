@@ -1802,6 +1802,8 @@ class ChannelManager:
         # they wait, so failure or cancellation of the current creator cannot let
         # a late caller bypass an already-queued creator through a new lock generation.
         self._thread_create_locks = AsyncKeyedLockTable[tuple[str, str, str | None]]()
+        # 只保护本进程尚在总线排队的旧消息。跨进程的当前绑定以数据库为准。
+        self._conversation_starts: OrderedDict[str, float] = OrderedDict()
         # Per-thread run locks for channels that want in-manager serialization
         # instead of surfacing the runtime's generic busy reply.
         self._serialized_thread_runs: dict[tuple[str, str], _SerializedThreadRunState] = {}
@@ -3210,6 +3212,31 @@ class ChannelManager:
                     return agent_model.strip(), "agent"
         return None, None
 
+    async def start_new_conversation(self, msg: InboundMessage) -> str | None:
+        """为通道切换探讨，返回被替换的线程编号供通道撤销旧卡。
+
+        按钮回调不走指令队列，需要执行与 /new 相同的身份校验。
+        换绑和首问建线程共用同一把锁，避免未完成的首问在切换后重新占用绑定。
+        """
+        msg = _apply_effective_owner(msg)
+        if await self._get_bound_identity_rejection(msg) is not None:
+            raise PermissionError("无法核实会话身份")
+        async with self._thread_create_locks.hold((msg.channel_name, msg.chat_id, msg.topic_id)):
+            old_thread_id = await self._lookup_thread_id(msg)
+            thread_id, minted = await self._create_gateway_thread(self._get_client(), msg)
+            if not minted or not thread_id or thread_id == old_thread_id:
+                raise RuntimeError("网关没有返回全新线程")
+            # 在新绑定对队列消费者可见之前设好时间界限，覆盖其他工作协程正在读取绑定的情况。
+            self._conversation_starts[thread_id] = msg.created_at
+            if len(self._conversation_starts) > IN_PROCESS_CACHE_MAX_ENTRIES:
+                self._conversation_starts.popitem(last=False)
+            await self._store_thread_id(msg, thread_id)
+            if await self._lookup_thread_id(msg) != thread_id:
+                raise RuntimeError("无法确认新线程绑定")
+            self._remember_thread_agent(thread_id, None)
+            logger.info("[Manager] 已切换探讨: chat_id=%s thread_id=%s", msg.chat_id, thread_id)
+            return old_thread_id
+
     async def _create_thread(
         self,
         client,
@@ -3408,6 +3435,10 @@ class ChannelManager:
         # key without a topic suffix.
         if expected_thread_id is None:
             thread_id, created = await self._get_or_create_thread(client, msg)
+            if msg.created_at < self._conversation_starts.get(thread_id, 0):
+                # 已取得旧线程的运行仍在旧线程完成，尚未分配线程的旧问题不能成为新探讨的首问。
+                await self._send_error(msg, "此问题所属的探讨已结束。如需继续，请在新探讨中重新提问。")
+                return
         else:
             thread_id, created = expected_thread_id, False
         if not created:

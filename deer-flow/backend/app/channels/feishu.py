@@ -15,6 +15,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Coroutine
 from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import PurePosixPath
@@ -89,6 +90,7 @@ from app.channels.message_bus import (
 from app.channels.notification_groups import is_feishu_notification_group, notification_group_display_name
 from app.channels.sandbox_files import sync_file_to_thread_sandbox
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
+from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
 from deerflow.uploads.manager import (
@@ -166,6 +168,8 @@ class _ParsedMessage:
     blocked_attachment_only: bool = False
     stripped_attachment_count: int = 0
     sender_name: str | None = None
+    # 异步路由和总线排队可能跨越 /new，保留接收时刻以确定问题属于哪一次探讨。
+    received_at: float = field(default_factory=time.time, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -489,6 +493,8 @@ class FeishuChannel(Channel):
         self._event_deduplicator = FeishuEventDeduplicator()
         # 只在当前单进程网关内跟踪未完成的问题。认证失效时沿原提问路由回复，不另开机器人私聊。
         self._haier_active_queries: OrderedDict[str, tuple[float, InboundMessage]] = OrderedDict()
+        # 只在本进程内协调同一聊天的切换和入队。持久化绑定由网关负责，其他群不必等待。
+        self._haier_session_locks = AsyncKeyedLockTable[str]()
         # 空闲时只保留最近会话的路由信息，过期提醒不重放已经结束的查询。
         self._haier_auth_targets: OrderedDict[str, tuple[str, str | None, str]] = OrderedDict()
         self._haier_expiry_task: asyncio.Task | None = None
@@ -2076,6 +2082,7 @@ class FeishuChannel(Channel):
                 inbound.user_id,
                 {
                     "msg_id": msg_id,
+                    "created_at": inbound.created_at,
                     "chat_id": inbound.chat_id,
                     "user_id": inbound.user_id,
                     "text": inbound.text,
@@ -2264,6 +2271,17 @@ class FeishuChannel(Channel):
         )
 
     async def _remember_card_delivery(self, msg: OutboundMessage, request: ClarificationCardRequest | None, card_message_id: str | None, *, topic_id: str | None) -> None:
+        """投递期间可能已切换探讨。迟到的旧澄清卡不能重新注册按钮和文字追问入口。"""
+        if self._haier_crm_enabled and request and topic_id:
+            probe = InboundMessage(self.name, msg.chat_id, msg.metadata.get("user_id", ""), "", topic_id=topic_id, connection_id=msg.connection_id)
+            try:
+                async with self._haier_session_locks.hold(msg.chat_id):
+                    if not await self._haier_card_is_current(probe):
+                        return
+            except Exception as exc:
+                # 卡片已送达，查询失败时不能因重试而重复发卡。
+                logger.warning("[Feishu] 无法核实澄清卡所属探讨: chat_id=%s error=%s", msg.chat_id, type(exc).__name__)
+                return
         # Admit callbacks immediately after the SDK returns. Auxiliary message
         # aliases may involve slow storage, but the thread alias is already bound.
         if request and topic_id:
@@ -2323,10 +2341,7 @@ class FeishuChannel(Channel):
             self._haier_crm_enabled
             and msg.is_final
             and not card_request
-            and (
-                raw_msg_text == "New conversation started."
-                or (isinstance(msg.metadata, dict) and msg.metadata.get("haier_new_session_ack"))
-            )
+            and raw_msg_text == "New conversation started."
         )
         effective_text = msg.text
         if self._haier_crm_enabled and msg.is_final and not is_haier_new_session_ack:
@@ -2648,45 +2663,50 @@ class FeishuChannel(Channel):
         pending_store = haier_get_pending_query_store()
         if pending_store is None:
             return False
-        pending = pending_store.pop(pending_request_id, operator_open_id)
-        if not isinstance(pending, dict):
+        chat_id = pending_store.pending_chat_id(pending_request_id, operator_open_id)
+        if not chat_id:
             return False
+        # 切换与回调共用同一把锁，避免先取走旧问题，再将它提交给新线程。
+        async with self._haier_session_locks.hold(chat_id):
+            pending = pending_store.pop(pending_request_id, operator_open_id)
+            if not isinstance(pending, dict):
+                return False
 
-        msg_id = self._non_empty_str(pending.get("msg_id")) or "resumed-query"
-        chat_id = self._non_empty_str(pending.get("chat_id"))
-        query_text = pending.get("text")
-        if not (chat_id and isinstance(query_text, str) and query_text.strip()):
-            return False
+            msg_id = self._non_empty_str(pending.get("msg_id")) or "resumed-query"
+            query_text = pending.get("text")
+            if not (isinstance(query_text, str) and query_text.strip()):
+                return False
 
-        resumed_metadata = dict(pending.get("metadata") or {})
-        if self._haier_crm_enabled:
-            resumed_metadata.setdefault(HAIER_ROLLING_WORK_LOG_METADATA_KEY, True)
-        resumed_inbound = self._make_inbound(
-            chat_id=chat_id,
-            user_id=operator_open_id,
-            text=query_text,
-            msg_type=InboundMessageType.CHAT,
-            thread_ts=self._non_empty_str(pending.get("thread_ts")) or msg_id,
-            files=[],
-            metadata=resumed_metadata,
-        )
-        resumed_inbound.topic_id = self._non_empty_str(pending.get("topic_id"))
-        resumed_inbound.connection_id = self._non_empty_str(pending.get("connection_id"))
-        resumed_inbound.owner_user_id = self._non_empty_str(pending.get("owner_user_id"))
-        resumed_inbound.workspace_id = self._non_empty_str(pending.get("workspace_id"))
+            resumed_metadata = dict(pending.get("metadata") or {})
+            if self._haier_crm_enabled:
+                resumed_metadata.setdefault(HAIER_ROLLING_WORK_LOG_METADATA_KEY, True)
+            resumed_inbound = self._make_inbound(
+                chat_id=chat_id,
+                user_id=operator_open_id,
+                text=query_text,
+                msg_type=InboundMessageType.CHAT,
+                thread_ts=self._non_empty_str(pending.get("thread_ts")) or msg_id,
+                files=[],
+                metadata=resumed_metadata,
+            )
+            resumed_inbound.topic_id = self._non_empty_str(pending.get("topic_id"))
+            resumed_inbound.connection_id = self._non_empty_str(pending.get("connection_id"))
+            resumed_inbound.owner_user_id = self._non_empty_str(pending.get("owner_user_id"))
+            resumed_inbound.workspace_id = self._non_empty_str(pending.get("workspace_id"))
+            if isinstance(pending.get("created_at"), (float, int)):
+                resumed_inbound.created_at = pending["created_at"]
 
-        logger.info(
-            "[Feishu][HaierAuth] 认证完成，自动续跑挂起的商机研判请求: chat_id=%s open_id=%s topic_id=%s",
-            chat_id,
-            operator_open_id,
-            resumed_inbound.topic_id,
-        )
-        await self._prepare_inbound(
-            msg_id,
-            resumed_inbound,
-            source_message_ids=pending.get("source_message_ids"),
-        )
-        return True
+            logger.info(
+                "[Feishu][HaierAuth] 认证完成，自动续跑挂起的商机研判请求: chat_id=%s open_id=%s topic_id=%s",
+                chat_id,
+                operator_open_id,
+                resumed_inbound.topic_id,
+            )
+            return await self._admit_inbound(
+                msg_id,
+                resumed_inbound,
+                source_message_ids=pending.get("source_message_ids"),
+            )
 
     async def _on_external_haier_auth_completed(self, open_id: str, pending_request_id: str) -> bool:
         """供 `/api/haier-auth/callback` 网页或企业单点登录回调触发的挂起商机查询自动续跑钩子。"""
@@ -2720,6 +2740,45 @@ class FeishuChannel(Channel):
             pending_request_id=normalized_req_id,
         )
 
+    def _retire_haier_conversation(self, probe: InboundMessage, old_thread_id: str | None) -> None:
+        """切换成功后撤销旧问题的续跑权和澄清入口，保留其他连接、个人登录态及历史记录。"""
+        if old_thread_id:
+            self.on_thread_replaced(old_thread_id)
+        pending = haier_get_pending_query_store()
+        if pending is not None:
+            pending.discard_conversation(probe.chat_id, probe.connection_id)
+        for msg_id, (_, inbound) in list(self._haier_active_queries.items()):
+            if (inbound.chat_id, inbound.connection_id) == (probe.chat_id, probe.connection_id):
+                self._haier_active_queries.pop(msg_id)
+        with self._thread_lock:
+            for key in list(self._pending_clarifications):
+                if key[0] != probe.chat_id:
+                    continue
+                remaining = [item for item in self._pending_clarifications[key] if item.get("connection_id") != probe.connection_id]
+                if remaining:
+                    self._pending_clarifications[key] = remaining
+                else:
+                    del self._pending_clarifications[key]
+            for key in list(self._reply_thread_anchors):
+                if key[0] == probe.chat_id:
+                    del self._reply_thread_anchors[key]
+
+    async def _replace_haier_conversation(self, probe: InboundMessage) -> None:
+        """优先通过网关换绑全新线程。独立通道只能解除未绑定身份的路由，必须回读确认。"""
+        await self._attach_connection_identity(probe)
+        start_conversation = self.config.get("start_new_conversation")
+        if start_conversation is not None:
+            old_thread_id = await start_conversation(probe)
+        else:
+            store = self.config.get("channel_store")
+            if store is None or probe.connection_id:
+                raise RuntimeError("会话管理器不可用")
+            old_thread_id = await lookup_thread_id(probe, repo=self._connection_repo, store=store)
+            await store.remove(self.name, probe.chat_id)
+            if await lookup_thread_id(probe, repo=self._connection_repo, store=store) is not None:
+                raise RuntimeError("原会话绑定仍然存在")
+        self._retire_haier_conversation(probe, old_thread_id)
+
     async def _reset_haier_chat_session(
         self,
         *,
@@ -2728,6 +2787,7 @@ class FeishuChannel(Channel):
         chat_type: str | None,
         source_message_id: str | None = None,
         from_card_button: bool = False,
+        requested_at: float | None = None,
     ) -> None:
         """隔离重置当前群组或私聊的活跃会话绑定并开启新的探讨（同时支撑回复底部「开启新的探讨」按钮与 `/new` 指令）。"""
         normalized_chat_type = (
@@ -2735,69 +2795,24 @@ class FeishuChannel(Channel):
             if isinstance(chat_type, str) and chat_type.strip()
             else (self._lookup_message_chat_type(source_message_id) or "group")
         )
-        store = self.config.get("channel_store")
         probe = InboundMessage(
             channel_name=self.name,
             chat_id=chat_id,
             user_id=operator_open_id,
-            text="",
+            text="/new",
+            msg_type=InboundMessageType.COMMAND,
             topic_id=None,
+            metadata={"chat_type": normalized_chat_type},
+            created_at=requested_at if requested_at is not None else time.time(),
         )
-        if self._connection_repo is not None:
-            try:
-                await self._attach_connection_identity(probe)
-            except Exception:
-                logger.debug("[Feishu] 开启新的探讨跳过连接身份查询", exc_info=True)
-
-        old_thread_id: str | None = None
-        if store is not None or self._connection_repo is not None:
-            try:
-                old_thread_id = await lookup_thread_id(probe, repo=self._connection_repo, store=store)
-            except Exception:
-                logger.debug("[Feishu] 开启新的探讨跳过旧会话查询", exc_info=True)
-
-        if store is not None:
-            try:
-                await store.remove(self.name, chat_id)
-                if self._connection_repo is not None:
-                    await store.remove("feishu-unbound", chat_id)
-            except Exception:
-                logger.warning("[Feishu] 清理会话存储旧绑定失败: chat_id=%s", chat_id, exc_info=True)
-
-        if old_thread_id:
-            self.on_thread_replaced(old_thread_id)
-
-        with self._thread_lock:
-            stale_pending_keys = [k for k in self._pending_clarifications if k[0] == chat_id]
-            for k in stale_pending_keys:
-                self._pending_clarifications.pop(k, None)
-            stale_anchor_keys = [k for k in self._reply_thread_anchors if k[0] == chat_id]
-            for k in stale_anchor_keys:
-                self._reply_thread_anchors.pop(k, None)
-
-        if probe.connection_id and self._connection_repo is not None:
-            inbound = self._make_inbound(
-                chat_id=chat_id,
-                user_id=operator_open_id,
-                text="/new",
-                msg_type=InboundMessageType.COMMAND,
-                thread_ts=None if from_card_button else source_message_id,
-                metadata={
-                    "message_id": source_message_id,
-                    "chat_type": normalized_chat_type,
-                    "topic_id": None,
-                    "user_id": operator_open_id,
-                    "haier_new_session_ack": True,
-                },
-            )
-            inbound.topic_id = None
-            inbound.connection_id = probe.connection_id
-            inbound.owner_user_id = probe.owner_user_id
-            inbound.workspace_id = probe.workspace_id
-            await self._publish_inbound_or_drop(inbound)
-            return
-
-        confirm_card = build_new_session_started_card(chat_type=normalized_chat_type)
+        try:
+            async with self._haier_session_locks.hold(chat_id):
+                await self._replace_haier_conversation(probe)
+        except Exception as exc:
+            logger.warning("[Feishu] 无法确认探讨切换: chat_id=%s error=%s", chat_id, type(exc).__name__)
+            confirm_card = self._encode_runtime_card_content("无法确认切换结果。请稍后发送 `/new` 重试，收到确认卡后再提问。", is_streaming=False)
+        else:
+            confirm_card = build_new_session_started_card(chat_type=normalized_chat_type)
         if from_card_button or not source_message_id:
             await self._create_card(chat_id, confirm_card, raw_card_content=True)
         else:
@@ -2862,18 +2877,21 @@ class FeishuChannel(Channel):
                 or self._lookup_message_chat_type(open_message_id)
                 or "group"
             )
-            self._schedule_haier_side_effect(
+            scheduled = self._schedule_haier_side_effect(
                 self._reset_haier_chat_session(
                     chat_id=target_chat_id,
                     operator_open_id=operator_open_id,
                     chat_type=chat_type_hint,
                     source_message_id=open_message_id,
                     from_card_button=True,
+                    requested_at=time.time(),
                 ),
                 name="new_opportunity_session",
                 msg_id=open_message_id or target_chat_id,
             )
-            return self._card_action_toast("✅ 已开启新的探讨，请直接 @机器人 提问", toast_type="success")
+            if not scheduled:
+                return self._card_action_toast("未能开启新探讨，请稍后发送 /new 重试", toast_type="error")
+            return self._card_action_toast("正在开启新的探讨，请等确认卡送达后再提问", toast_type="info")
 
         if action_name == "open_haier_auth":
             # 旧版群卡无法验证独享属性，禁止直接更新个人链接，只允许群内定向卡。
@@ -3136,25 +3154,26 @@ class FeishuChannel(Channel):
         # re-read misses and every click is rejected as unbound.
         inbound.workspace_id = entry.get("chat_id")
 
-        if self._haier_crm_enabled:
-            # 登录中断时保留原澄清响应和卡片编号，恢复时才收起澄清卡。
-            if not card_message_id:
-                return
-            inbound.metadata[_PENDING_CARD_METADATA_KEY] = card_message_id
-            if not await self._require_haier_login(card_message_id, inbound):
-                self._forget_pending_card_clarification(entry)
-                return
-            inbound.metadata.pop(_PENDING_CARD_METADATA_KEY, None)
+        async with self._haier_session_locks.hold(inbound.chat_id) if self._haier_crm_enabled else nullcontext():
+            if self._haier_crm_enabled:
+                # 登录中断时保留原澄清响应和卡片编号，恢复时才收起澄清卡。
+                if not card_message_id or not await self._haier_card_is_current(inbound):
+                    return
+                inbound.metadata[_PENDING_CARD_METADATA_KEY] = card_message_id
+                if not await self._require_haier_login(card_message_id, inbound):
+                    self._forget_pending_card_clarification(entry)
+                    return
+                inbound.metadata.pop(_PENDING_CARD_METADATA_KEY, None)
 
-        published = await self._publish_inbound_or_drop(inbound)
-        if not published:
-            logger.error("[Feishu] card answer dropped by intake queue; card left clickable but the entry is consumed (request_id=%s)", entry["request_id"])
-            return
+            published = await self._publish_inbound_or_drop(inbound)
+            if not published:
+                logger.error("[Feishu] card answer dropped by intake queue; card left clickable but the entry is consumed (request_id=%s)", entry["request_id"])
+                return
 
-        if self._haier_crm_enabled and card_message_id:
-            self._track_haier_query(card_message_id, inbound)
-            # 原子预启动后续研判的实时核验进度卡片（回复在澄清卡下方），避免与原澄清卡状态更新互相覆盖
-            self._ensure_running_card_started(card_message_id, metadata=inbound_meta)
+            if self._haier_crm_enabled and card_message_id:
+                self._track_haier_query(card_message_id, inbound)
+                # 原子预启动后续研判的实时核验进度卡片（回复在澄清卡下方），避免与原澄清卡状态更新互相覆盖
+                self._ensure_running_card_started(card_message_id, metadata=inbound_meta)
 
         self._forget_pending_card_clarification(entry)
         if card_message_id:
@@ -3535,6 +3554,8 @@ class FeishuChannel(Channel):
                 metadata=metadata,
             )
             inbound.topic_id = routing.topic_id
+            if self._haier_crm_enabled:
+                inbound.created_at = parsed.received_at
             inbound.connection_id = routing.connection_id
             inbound.owner_user_id = routing.owner_user_id
             inbound.workspace_id = routing.workspace_id
@@ -3744,44 +3765,69 @@ class FeishuChannel(Channel):
     ) -> None:
         """在入站消息发布前执行按发言人隔离的海尔单点登录鉴权门禁与飞书交互状态初始化。"""
         try:
-            if not await self._require_haier_login(msg_id, inbound, source_message_ids):
-                return
-
-            clarification_card_id = inbound.metadata.pop(_PENDING_CARD_METADATA_KEY, None)
-            if self._card_interaction_enabled and not clarification_card_id and inbound.msg_type == InboundMessageType.CHAT:
-                # Ordinary answers retire only the current thread's buttons;
-                # older cards cannot redirect a fresh /new conversation.
-                thread_id = await lookup_thread_id(inbound, repo=self._connection_repo, store=self.config.get("channel_store"))
-                pending = self._consume_pending_clarification(inbound.chat_id, inbound.user_id, reply_to_ids=[f"feishu-card:{thread_id}"], connection_id=inbound.connection_id, owner_user_id=inbound.owner_user_id) if thread_id else None
-                if pending:
-                    clarification_card_id = pending.get("card_message_id")
-                    inbound.metadata[RESOLVED_FROM_PENDING_CLARIFICATION_METADATA_KEY] = True
-            reaction_message_ids = source_message_ids or [msg_id]
-            for reaction_message_id in reaction_message_ids:
-                reaction_task = asyncio.create_task(self._add_reaction(reaction_message_id, "OK"))
-                self._track_background_task(reaction_task, name="add_reaction", msg_id=reaction_message_id)
-            self._ensure_running_card_started(msg_id, metadata=inbound.metadata)
-            if reservation is None:
-                await self.bus.publish_inbound(inbound)
-                published = True
-            else:
-                published = self._commit_reserved_inbound(reservation, inbound)
-            if published and self._haier_crm_enabled and inbound.msg_type == InboundMessageType.CHAT:
-                self._track_haier_query(msg_id, inbound)
-            if published and clarification_card_id:
-                self._card_registry.discard_card(inbound.chat_id, inbound.user_id, clarification_card_id)
-                if self._haier_crm_enabled:
-                    resolved_via_chat = build_haier_clarification_resolved_card_v2(
-                        answer_text=inbound.text,
-                        via_mode="chat_reply",
-                    )
-                    retire_task = asyncio.create_task(
-                        self._safe_retire_clarification_card_ui(clarification_card_id, resolved_via_chat)
-                    )
-                    self._track_background_task(retire_task, name="retire_clarification_card", msg_id=clarification_card_id)
+            async with self._haier_session_locks.hold(inbound.chat_id) if self._haier_crm_enabled else nullcontext():
+                await self._admit_inbound(msg_id, inbound, source_message_ids=source_message_ids, reservation=reservation)
         finally:
             if reservation is not None:
                 reservation.release()
+
+    async def _haier_card_is_current(self, inbound: InboundMessage) -> bool:
+        """卡片别名只在原探讨内有效。按聊天主绑定核对，防止延迟点击、引用或登录回调复活旧线程。"""
+        if not inbound.topic_id or not inbound.topic_id.startswith("feishu-card:"):
+            return True
+        store = self.config.get("channel_store")
+        if store is None and not inbound.connection_id:
+            return True
+        thread_id = await lookup_thread_id(replace(inbound, topic_id=None), repo=self._connection_repo, store=store)
+        return bool(thread_id and inbound.topic_id == f"feishu-card:{thread_id}")
+
+    async def _admit_inbound(
+        self,
+        msg_id: str,
+        inbound: InboundMessage,
+        *,
+        source_message_ids: list[str] | None = None,
+        reservation: InboundReservation | None = None,
+    ) -> bool:
+        """在当前探讨内核验澄清来源和登录态，仅在实际入队后返回成功。调用方持有聊天锁。"""
+        if self._haier_crm_enabled and not await self._haier_card_is_current(inbound):
+            return False
+        if not await self._require_haier_login(msg_id, inbound, source_message_ids):
+            return False
+
+        clarification_card_id = inbound.metadata.pop(_PENDING_CARD_METADATA_KEY, None)
+        if self._card_interaction_enabled and not clarification_card_id and inbound.msg_type == InboundMessageType.CHAT:
+            # Ordinary answers retire only the current thread's buttons;
+            # older cards cannot redirect a fresh /new conversation.
+            thread_id = await lookup_thread_id(inbound, repo=self._connection_repo, store=self.config.get("channel_store"))
+            pending = self._consume_pending_clarification(inbound.chat_id, inbound.user_id, reply_to_ids=[f"feishu-card:{thread_id}"], connection_id=inbound.connection_id, owner_user_id=inbound.owner_user_id) if thread_id else None
+            if pending:
+                clarification_card_id = pending.get("card_message_id")
+                inbound.metadata[RESOLVED_FROM_PENDING_CLARIFICATION_METADATA_KEY] = True
+        reaction_message_ids = source_message_ids or [msg_id]
+        for reaction_message_id in reaction_message_ids:
+            reaction_task = asyncio.create_task(self._add_reaction(reaction_message_id, "OK"))
+            self._track_background_task(reaction_task, name="add_reaction", msg_id=reaction_message_id)
+        self._ensure_running_card_started(msg_id, metadata=inbound.metadata)
+        if reservation is None:
+            await self.bus.publish_inbound(inbound)
+            published = True
+        else:
+            published = self._commit_reserved_inbound(reservation, inbound)
+        if published and self._haier_crm_enabled and inbound.msg_type == InboundMessageType.CHAT:
+            self._track_haier_query(msg_id, inbound)
+        if published and clarification_card_id:
+            self._card_registry.discard_card(inbound.chat_id, inbound.user_id, clarification_card_id)
+            if self._haier_crm_enabled:
+                resolved_via_chat = build_haier_clarification_resolved_card_v2(
+                    answer_text=inbound.text,
+                    via_mode="chat_reply",
+                )
+                retire_task = asyncio.create_task(
+                    self._safe_retire_clarification_card_ui(clarification_card_id, resolved_via_chat)
+                )
+                self._track_background_task(retire_task, name="retire_clarification_card", msg_id=clarification_card_id)
+        return published
 
     async def _send_file_shield_notice(self, parsed: _ParsedMessage) -> None:
         """回复本地文件数据源屏蔽合规提示卡片（全程绝不下载任何用户附件）。"""
@@ -3820,6 +3866,7 @@ class FeishuChannel(Channel):
                 chat_type=parsed.chat_type,
                 source_message_id=parsed.msg_id,
                 from_card_button=False,
+                requested_at=parsed.received_at,
             )
             return
 

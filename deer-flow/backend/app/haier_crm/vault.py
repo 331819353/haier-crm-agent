@@ -394,6 +394,15 @@ class PendingQueryStore:
             )
         return request_id
 
+    def pending_chat_id(self, pending_request_id: str, expected_open_id: str) -> str | None:
+        """先定位登录回调所属的聊天，等待该聊天的切换完成后再通过 pop 校验并消费。"""
+        with self._lock:
+            entry = self._entries.get(pending_request_id)
+            if entry is None or entry.open_id != expected_open_id or self._clock() >= entry.expires_at:
+                return None
+            chat_id = entry.payload.get("chat_id")
+            return chat_id if isinstance(chat_id, str) and chat_id else None
+
     def pop(self, pending_request_id: str, expected_open_id: str) -> dict[str, Any] | None:
         """原子校验归属人与有效期并取出挂起查询。
 
@@ -427,6 +436,16 @@ class PendingQueryStore:
                 if entry.open_id == open_id and entry.payload.get("chat_id") == chat_id:
                     return entry.request_id
         return None
+
+    def discard_conversation(self, chat_id: str, connection_id: str | None) -> None:
+        """在与登录回调取件相同的锁内撤销旧探讨的挂起问题，保留其他群组、连接及个人登录态。"""
+        with self._lock:
+            stale = [
+                key for key, entry in self._entries.items()
+                if entry.payload.get("chat_id") == chat_id and entry.payload.get("connection_id") == connection_id
+            ]
+            for key in stale:
+                del self._entries[key]
 
     def _purge_expired_locked(self, now: float) -> int:
         expired = [k for k, v in self._entries.items() if now >= v.expires_at]

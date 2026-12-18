@@ -123,8 +123,9 @@ _CRM_LIST_QUERY_RE = re.compile(
 _GENERIC_SUBJECTLESS_PHRASE_RE = re.compile(
     r"(?:"
     r"你好|您好|嗨|哈喽|在吗|在不在|请问|麻烦|劳烦|请帮我|帮我|帮忙|请|我想|想要|我要|需要|能否|可以|能不能|"
-    r"这家公司|这个公司|该公司|那家公司|这家企业|这个企业|该企业|这家集团|这个集团|该集团|"
-    r"这家客户|这个客户|该客户|那个客户|这家单位|这个单位|该单位|这家医院|这个医院|这所学校|这所大学|"
+    r"刚才|刚刚|上次|上一轮|上一家|上一个|之前|前面|提到过|提到|问过|"
+    r"这家公司|这个公司|该公司|那家公司|这家企业|这个企业|该企业|那家企业|这家集团|这个集团|该集团|"
+    r"这家客户|这个客户|该客户|那个客户|那家客户|这家单位|这个单位|该单位|这家医院|这个医院|这所学校|这所大学|"
     r"这个商机|这条商机|该商机|这个项目|该项目|它的|他的|她的|其|它|这个|那个|某家|某个|"
     r"深入|全面|详细|重点|快速|简单|重新|继续|进一步|系统地|系统|综合|整体|完整|"
     r"分析一下|研判一下|查询一下|查一下|看一下|梳理一下|评估一下|调研一下|了解一下|介绍一下|汇总一下|"
@@ -219,7 +220,7 @@ HAIER_COMPLIANCE_SYSTEM_REMINDER = """
 零、前置意图与目标主体明确性核验（信息缺失或意图模糊时强制调用 `ask_clarification` 主动澄清）
 - **严禁跨会话脑补或默认沿用历史客户主体（最高优先级红线）**：
   只从**当前会话（当前 `thread`）**的用户输入提取客户名称、信用代码、商机 ID 或查询条件。
-  **绝对禁止**从跨会话记忆（`<memory>`）、系统提示词示例或主观猜测中默认套用任何历史客户（例如绝不能在新会话未指定主体时自行假设为之前问过的“山东高速”或其他客户）！
+  禁止从其他会话、系统示例或主观猜测中选择客户。新会话中“它”“刚才那家”等指代没有明确对象时，先请用户提供客户名称或信用代码。
 - 按条件列名单或统计时，允许同时命中多家企业，不要求指定单一客户。以下主体澄清仅适用于需要锁定一家客户的请求。
 - **必须立即调用 `ask_clarification` 主动发起澄清的三大场景（调用时同轮不得调用其他查询工具）**：
   1. **缺少明确目标主体（`clarification_type="missing_info"`）**：
@@ -228,7 +229,7 @@ HAIER_COMPLIANCE_SYSTEM_REMINDER = """
   2. **主体指代模糊、仅含宽泛行业泛称或命中多个独立法人主体（`clarification_type="ambiguous_requirement"`）**：
      - 用户仅输入无法锁定单一主体的行业/地域泛称（如“分析一下高速的商机”“查一下医院项目”“看看能源集团”）；
      - 或首轮调用 `opportunity_mcp_query` 后，内部台账命中了 **2 个及以上不同「统一社会信用代码」的独立集团/企业主体**，且根据用户输入无法唯一判定目标对象：
-     -> 必须暂停外部五维检索，立即调用 `ask_clarification`，在 `options` 中列出 2～6 个具体候选客户全称（若有 CRM 台账命中，优先列出真实命中的客户全称及产业/商机数提示）供用户一键点选，
+     -> 必须暂停外部五维检索，立即调用 `ask_clarification`。仅当本次查询实际命中多个客户时，才在 `options` 中列出 2～6 个具体候选客户全称及产业/商机数提示。只有行业泛称时，提供细分方向或输入名称等选项，
      同时支持用户在卡片自定义输入框中填写其他精确名称或信用代码。
   3. **分析诉求或范围存在多重歧义（`clarification_type="approach_choice"` 或 `"ambiguous_requirement"`）**：
      当用户的表述存在多种截然不同的业务理解且缺少关键约束时，调用 `ask_clarification` 提供 2～4 个明确选项供用户点选或自定义输入澄清。
@@ -530,22 +531,23 @@ def _append_to_system_message(
     )
 
 
-def _strip_uploads_block_from_content(content: Any) -> tuple[Any, bool]:
-    """移除 ``UploadsMiddleware`` 注入到用户消息正文中的 ``<current_uploads>...</current_uploads>`` 段落。"""
+def _strip_injected_blocks(content: Any, pattern: re.Pattern[str]) -> tuple[Any, bool]:
+    """清理框架注入的文本段。兼容字符串和分块内容，保留其他文本、非文本块及原始消息。"""
     if isinstance(content, str):
-        cleaned, count = _CURRENT_UPLOADS_BLOCK_RE.subn("", content)
+        cleaned, count = pattern.subn("", content)
         return (cleaned, True) if count > 0 else (content, False)
     if isinstance(content, list):
         changed = False
         new_blocks: list[Any] = []
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                cleaned_text, count = _CURRENT_UPLOADS_BLOCK_RE.subn("", block["text"])
+            text = block.get("text") if isinstance(block, dict) and block.get("type") == "text" else block
+            if isinstance(text, str):
+                cleaned_text, count = pattern.subn("", text)
                 if count > 0:
                     changed = True
                     if not cleaned_text.strip():
                         continue
-                    new_blocks.append({**block, "text": cleaned_text})
+                    new_blocks.append({**block, "text": cleaned_text} if isinstance(block, dict) else cleaned_text)
                     continue
             new_blocks.append(block)
         return (new_blocks, True) if changed else (content, False)
@@ -624,16 +626,13 @@ def _strip_cross_session_memory_from_request_messages(
         if isinstance(msg, HumanMessage) and is_dyn_reminder and msg_id.endswith("__memory"):
             changed = True
             continue
-        raw_txt = _extract_message_plain_text(getattr(msg, "content", "")).strip()
-        if is_dyn_reminder and "<memory>" in raw_txt.lower():
-            if isinstance(msg.content, str):
-                stripped_txt, count = _MEMORY_BLOCK_RE.subn("", msg.content)
-                if count > 0:
-                    changed = True
-                    if not stripped_txt.strip() or stripped_txt.strip() == "<system-reminder></system-reminder>":
-                        continue
-                    cleaned.append(msg.model_copy(update={"content": stripped_txt}))
+        if is_dyn_reminder or isinstance(msg, SystemMessage):
+            content, stripped = _strip_injected_blocks(msg.content, _MEMORY_BLOCK_RE)
+            if stripped:
+                changed = True
+                if not content or (isinstance(content, str) and content.strip() in {"", "<system-reminder></system-reminder>"}):
                     continue
+                msg = msg.model_copy(update={"content": content})
         cleaned.append(msg)
     return cleaned, changed
 
@@ -712,7 +711,7 @@ def _build_proactive_clarification_hint(reason: str, residual: str) -> str:
             f"【前置主动澄清强制提示】当前为全新探讨会话的首轮提问，用户仅提及了宽泛行业/类别词「{residual}」，"
             '尚未指定唯一明确的目标客户全称或信用代码。请**立即且仅调用 `ask_clarification` 工具**（`clarification_type="ambiguous_requirement"`）主动发起澄清：\n'
             f"1. 在 `question` 中礼貌请用户确认具体要研判哪一家「{residual}」领域客户或提供信用代码；\n"
-            f"2. 在 `options` 中提供 3～4 个该领域常见的代表性政企客户或细分方向选项（飞书卡片会自动同时附带自定义输入框，方便用户点选或直接输入任意客户全称/信用代码）；\n"
+            "2. 在 `options` 中提供细分方向、按名称或按信用代码查询等选项，不猜测具体客户。飞书卡片同时提供自定义输入框。\n"
             "3. 本轮严禁猜测历史会话客户，严禁同时调用 `opportunity_mcp_query` 或 `web_search`！\n"
             "</haier_clarification_hint>"
         )
@@ -740,7 +739,7 @@ def _sanitize_human_messages(messages: list[BaseMessage]) -> tuple[list[BaseMess
         if "files" in kwargs:
             kwargs.pop("files", None)
             kwargs_changed = True
-        new_content, content_changed = _strip_uploads_block_from_content(msg.content)
+        new_content, content_changed = _strip_injected_blocks(msg.content, _CURRENT_UPLOADS_BLOCK_RE)
         if kwargs_changed or content_changed:
             changed = True
             sanitized.append(
@@ -1239,12 +1238,21 @@ class HaierComplianceMiddleware(AgentMiddleware[HaierComplianceState]):
             clarify_reason, clarify_residual = detect_new_session_clarification_need(effective_messages)
 
         base_sys = request.system_message
+        # 独立系统消息不在 request.messages 里，需要单独移除跨会话记忆。
+        if base_sys is not None and _is_cross_session_memory_disabled():
+            content, stripped = _strip_injected_blocks(base_sys.content, _MEMORY_BLOCK_RE)
+            if stripped:
+                base_sys = base_sys.model_copy(update={"content": content})
         updated_sys = _append_to_system_message(
             base_sys,
             HAIER_COMPLIANCE_SYSTEM_REMINDER,
             marker_key=_HAIER_COMPLIANCE_MARKER_KEY,
         )
         if clarify_reason is not None:
+            # 首问未明确主体时只开放澄清，防止模型按猜测的客户发起查询。后续轮次重新计算。
+            overrides["tools"] = [tool for tool in effective_tools if getattr(tool, "name", None) == "ask_clarification"]
+            if getattr(request, "tool_choice", None) is not None:
+                overrides["tool_choice"] = None
             updated_sys = _append_to_system_message(
                 updated_sys,
                 _build_proactive_clarification_hint(clarify_reason, clarify_residual),
@@ -1282,7 +1290,7 @@ class HaierComplianceMiddleware(AgentMiddleware[HaierComplianceState]):
                 marker_key=_HAIER_CONVERGENCE_NUDGE_MARKER_KEY,
             )
 
-        if updated_sys is not base_sys:
+        if updated_sys is not request.system_message:
             overrides["system_message"] = updated_sys
 
         return request.override(**overrides) if overrides else request

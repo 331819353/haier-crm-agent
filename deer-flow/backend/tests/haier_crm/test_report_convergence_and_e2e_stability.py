@@ -1733,6 +1733,9 @@ class TestCrossSessionMemoryIsolationAndProactiveClarification:
             "帮我分析一下商机",
             "看看最近有什么招标动态",
             "它的合作风险和定级怎么样？",
+            "刚才那家公司的合作历史呢？",
+            "上一轮的客户呢？",
+            "它和海尔的历史合作情况呢？",
             "分析一下与海尔的关系、合作机会点和切入建议",
             "--- BEGIN USER INPUT ---\n[Input encoding: HTML entities (&amp; &lt; &gt;)]\n分析一下这家公司的高管和决策链\n--- END USER INPUT ---",
             "你好，帮我做一份战略客户商机研判报告",
@@ -1780,6 +1783,7 @@ class TestCrossSessionMemoryIsolationAndProactiveClarification:
         from types import SimpleNamespace
 
         from app.haier_crm import HaierComplianceMiddleware
+        from app.haier_crm.mcp_bridge import opportunity_mcp_query_tool
         from deerflow.tools.builtins.clarification_tool import ask_clarification_tool
 
         mw = HaierComplianceMiddleware()
@@ -1789,7 +1793,10 @@ class TestCrossSessionMemoryIsolationAndProactiveClarification:
         polluted_new_session_msgs: list[BaseMessage] = [
             SystemMessage(
                 id="turn1",
-                content="<system-reminder>\n<current_date>2026-12-15, Tuesday</current_date>\n</system-reminder>",
+                content=[
+                    {"type": "text", "text": "<current_date>2026-12-15, Tuesday</current_date>"},
+                    {"type": "text", "text": "<memory>旧探讨的条件</memory>"},
+                ],
                 additional_kwargs={"hide_from_ui": True, "dynamic_context_reminder": True},
             ),
             HumanMessage(
@@ -1811,9 +1818,9 @@ class TestCrossSessionMemoryIsolationAndProactiveClarification:
         req = ModelRequest(
             model=fake_model,
             messages=polluted_new_session_msgs,
-            system_message=SystemMessage(content="基础系统提示"),
+            system_message=SystemMessage(content="基础系统提示\n<memory>旧探讨的客户</memory>"),
             tool_choice=None,
-            tools=[ask_clarification_tool],
+            tools=[ask_clarification_tool, opportunity_mcp_query_tool],
             response_format=None,
             state={"messages": polluted_new_session_msgs},
             runtime=SimpleNamespace(context={"thread_id": "new_clean_thread_001"}),
@@ -1860,6 +1867,15 @@ class TestCrossSessionMemoryIsolationAndProactiveClarification:
 
         # 2. 验证系统提示词已注入前置主动澄清强提示 <haier_clarification_hint> 与禁止跨会话脑补主体的第零章规范
         sys_text = str(sent_req.system_message.content)
+        # 系统指令同样会发给模型，不能以反例的方式把具体客户名放回新会话。
+        assert "山东高速" not in sys_text
+        assert "基础系统提示" in sys_text and "旧探讨的客户" not in sys_text
+        assert [tool.name for tool in sent_req.tools] == ["ask_clarification"]
+        # 用户指定了客户以后，查询工具和本次探讨明确提供的名称应保留。
+        named = req.override(messages=[HumanMessage(content="分析山东高速")])
+        await mw.awrap_model_call(named, _inspect_handler)
+        assert opportunity_mcp_query_tool in captured_outbound[-1].tools
+        assert captured_outbound[-1].messages[-1].content == "分析山东高速"
         assert "<haier_clarification_hint>" in sys_text
         assert "ask_clarification" in sys_text
         assert "严禁跨会话脑补或默认沿用历史客户主体" in sys_text

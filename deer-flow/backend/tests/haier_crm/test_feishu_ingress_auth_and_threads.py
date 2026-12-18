@@ -427,7 +427,7 @@ class TestStrictGroupMentionAndThreadPerOpportunity:
             )
             assert btn_resp is not None
             btn_toast = getattr(getattr(btn_resp, "toast", None), "content", "") or ""
-            assert "已开启新的探讨" in btn_toast
+            assert "正在" in btn_toast and "已开启" not in btn_toast
 
             # 旧会话绑定已被清除，群内收到「✅ 已开启新的探讨」确认卡
             assert await harness.store.get_thread_id("feishu", "oc_group_sales") is None
@@ -901,6 +901,9 @@ class TestCard20AuthOpenButtonPrivacyWipeAndAutoResume:
         vault.put("ou_owner", make_test_jwt())
         vault.invalidate("ou_owner", vault.get_secret("ou_owner"))
         async with create_feishu_harness(tmp_path, monkeypatch) as harness:
+            # 与真实澄清卡一致，当前聊天和卡片必须同属一个仍然有效的探讨。
+            await harness.store.set_thread_id("feishu", "oc_origin", "thread1")
+            await harness.store.set_thread_id("feishu", "oc_origin", "thread1", topic_id="feishu-card:thread1")
             entry = {
                 "card_message_id": "om_clarify", "chat_id": "oc_origin", "chat_type": "group",
                 "originator_open_id": "ou_owner", "topic_id": "feishu-card:thread1", "thread_id": "thread1",
@@ -1465,7 +1468,7 @@ class TestCommandsButtonsAndHighRiskReportCards:
             assert vault.get_secret("ou_cmd_user") is None
 
             # 6. 群组共享会话模式下：发送 /new、/reset、新建会话、开启新的探讨 均立即重置该群组旧会话绑定并返回「已开启新的探讨」确认卡
-            for new_cmd in ("/new", "/reset", "新建会话", "开启新的探讨"):
+            for new_cmd in ("/new", "/reset", "新建会话", "开启新的探讨", "\u958b\u555f新的探\u8a0e"):
                 await harness.store.set_thread_id(
                     "feishu",
                     "oc_group_reset_test",
@@ -1507,9 +1510,147 @@ class TestCommandsButtonsAndHighRiskReportCards:
             )
             assert await harness.store.get_thread_id("feishu", "oc_group_reset_test") is None
             btn_toast = getattr(getattr(btn_resp, "toast", None), "content", "") or ""
-            assert "已开启新的探讨" in btn_toast
+            assert "正在" in btn_toast and "已开启" not in btn_toast
             assert len(harness.client.created_messages) > before_created
             assert "已开启新的探讨" in harness.client.created_messages[-1]["content_raw"]
+
+    @pytest.mark.asyncio
+    async def test_reset_retires_waiting_questions_only_in_the_selected_chat(self, tmp_path, monkeypatch):
+        """两个群有待登录的问题。其他群员重置第一群后，旧登录链接仍能认证，但只允许第二群续跑。"""
+        from app.haier_crm import get_pending_query_store, get_token_vault
+
+        _configure_iam(monkeypatch)
+        async with create_feishu_harness(tmp_path, monkeypatch) as harness:
+            for chat in ("oc_one", "oc_two"):
+                await harness.deliver_message(
+                    make_feishu_message_event(
+                        chat_id=chat, sender_open_id="ou_asker", chat_type="group",
+                        content={"text": "@_user_1 分析之前的客户"}, mentions=[{"key": "@_user_1", "open_id": "ou_haier_bot"}],
+                    )
+                )
+            links = [_auth_url(card) for card in _all_sent_cards(harness.client)]
+            assert len(links) == 2 and len(get_pending_query_store()) == 2
+            await harness.deliver_card_action(
+                make_feishu_card_action_event(
+                    operator_open_id="ou_colleague", open_chat_id="oc_one", action_value={"action": "new_opportunity_session"},
+                )
+            )
+            await _complete_iam_login(monkeypatch, links[0], make_test_jwt(), expect_resume=False)
+            assert not harness.drain_inbound_messages()
+            assert get_token_vault().get_secret("ou_asker") is not None
+            await _complete_iam_login(monkeypatch, links[1], make_test_jwt())
+            assert [msg.chat_id for msg in harness.drain_inbound_messages()] == ["oc_two"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.integration
+    async def test_reset_rebinds_before_followup_and_rejects_late_card(self, tmp_path, monkeypatch, feishu_run_sessions):
+        """经过真实 SDK 和 PostgreSQL 绑定验证切换。新问题不能抢跑，迟到的旧澄清不能恢复旧线程。"""
+        from langgraph_sdk._async import LangGraphClient
+
+        from app.channels.feishu_card_interaction import ClarificationCardRequest
+        from app.channels.manager import ChannelManager
+        from app.channels.message_bus import PENDING_CLARIFICATION_METADATA_KEY, InboundMessage
+        from app.channels.store import SqlChannelStore
+        from app.haier_crm import get_token_vault
+
+        store = SqlChannelStore(feishu_run_sessions)
+        await store.set_thread_id("feishu", "oc_one", "old")
+        await store.set_thread_id("feishu", "oc_other", "other")
+        await store.set_thread_id("feishu", "oc_one", "old", topic_id="feishu-card:old")
+        started, release, attempted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        get_token_vault().put("ou_member", make_test_jwt())
+        queued = InboundMessage("feishu", "oc_one", "ou_member", "切换前排队的旧问题", thread_ts="om_queued")
+
+        async def gateway(request: httpx.Request) -> httpx.Response:
+            """只替换网关网络边界，暂停创建线程以还原刚点击按钮就追问的顺序。"""
+            assert request.method == "POST" and request.url.path == "/threads"
+            body = json.loads(request.content)
+            assert "thread_id" not in body
+            assert body["metadata"]["channel_source"]["chat_id"] == "oc_one"
+            started.set()
+            await release.wait()
+            return httpx.Response(200, json={"thread_id": "fresh"})
+
+        async with create_feishu_harness(tmp_path, monkeypatch, extra_config={"channel_store": store}) as harness:
+            manager = ChannelManager(harness.bus, store)
+            harness.channel.config["start_new_conversation"] = manager.start_new_conversation
+            async with httpx.AsyncClient(transport=httpx.MockTransport(gateway), base_url="http://gateway.test") as client:
+                manager._client = LangGraphClient(client)
+                event = make_feishu_card_action_event(open_chat_id="oc_one", action_value={"action": "new_opportunity_session"})
+                response = await asyncio.to_thread(harness.channel._on_card_action, event)
+                assert response.toast.type == "info"
+
+                async def followup() -> None:
+                    """等待网关切换时提交普通问题，入队前必须等待切换完成。"""
+                    attempted.set()
+                    await harness.channel._prepare_inbound("om_fresh", InboundMessage("feishu", "oc_one", "ou_member", "它的合作历史呢？", thread_ts="om_fresh"))
+
+                task = None
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    assert not harness.client.created_messages
+                    assert await store.get_thread_id("feishu", "oc_one") == "old"
+                    task = asyncio.create_task(followup())
+                    await attempted.wait()
+                    assert harness.bus.inbound_queue.empty()
+                finally:
+                    release.set()
+                    if task is not None:
+                        await task
+                    await harness.drain()
+                assert "已开启新的探讨" in harness.client.created_messages[-1]["content_raw"]
+                assert await store.get_thread_id("feishu", "oc_one") == "fresh"
+                assert await store.get_thread_id("feishu", "oc_other") == "other"
+                # 切换前已在总线排队的问题不得作为新线程的首问执行。
+                await manager._handle_chat(queued)
+                assert "探讨已结束" in harness.client.replied_messages[-1]["content_raw"]
+                [first] = harness.drain_inbound_messages()
+                assert await manager._get_or_create_thread(manager._client, first) == ("fresh", False)
+                _, config, context = manager._resolve_run_params(first, "fresh")
+                assert config["configurable"]["thread_id"] == context["thread_id"] == "fresh"
+                # 飞书延迟确认送达旧卡时，按钮和文字回复都不能再次关联到旧探讨。
+                await harness.channel._remember_card_delivery(
+                    OutboundMessage(
+                        "feishu", "oc_one", "old", "请选择客户", thread_ts="om_old",
+                        metadata={"user_id": "ou_member", PENDING_CLARIFICATION_METADATA_KEY: True},
+                    ),
+                    ClarificationCardRequest(
+                        request_id="old_clarification", source="ask_clarification", question="请选择客户",
+                        options=("之前的客户",), option_ids=("choice",), callback_token="late",
+                    ),
+                    "om_late",
+                    topic_id="feishu-card:old",
+                )
+                assert harness.channel._card_registry.get_pending_entry("late") is None
+                assert not harness.channel._pending_clarifications
+                # 即使按钮点击在切换前已经通过初步校验，最终入队时仍须检查当前绑定。
+                await harness.channel._resolve_card_click(
+                    {"chat_id": "oc_one", "card_message_id": "om_late", "thread_id": "old", "topic_id": "feishu-card:old",
+                     "request_id": "old_clarification", "source": "ask_clarification", "originator_open_id": "ou_member"},
+                    option_id="choice", option_value="之前的客户", operator_open_id="ou_member",
+                )
+                assert not harness.drain_inbound_messages()
+                assert await manager._get_or_create_thread(manager._client, InboundMessage("feishu", "oc_one", "ou_other", "展开说说")) == ("fresh", False)
+
+    @pytest.mark.asyncio
+    async def test_reset_failure_never_confirms_success(self, tmp_path, monkeypatch):
+        """解绑失败时，原绑定和待登录问题均应保留，避免误报已隔离。"""
+        from unittest.mock import AsyncMock
+
+        from app.haier_crm import get_pending_query_store
+
+        async with create_feishu_harness(tmp_path, monkeypatch) as harness:
+            await harness.store.set_thread_id("feishu", "oc_one", "old")
+            pending = get_pending_query_store()
+            request_id = pending.put("ou_asker", {"chat_id": "oc_one", "text": "旧问题"})
+            failure = AsyncMock(side_effect=TimeoutError("store unavailable"))
+            monkeypatch.setattr(harness.store, "remove", failure)
+            await harness.deliver_message(make_feishu_message_event(chat_id="oc_one", chat_type="p2p", content={"text": "/new"}))
+            failure.assert_awaited_once()
+            assert await harness.store.get_thread_id("feishu", "oc_one") == "old"
+            assert pending.latest_request_id("ou_asker", "oc_one") == request_id
+            reply = harness.client.replied_messages[-1]["content_raw"]
+            assert "已开启" not in reply and "/new" in reply
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("high_risk_signal", ["竞品已锁单", "关键决策人离职", "预算取消"])
